@@ -1,14 +1,9 @@
 # Private research notes
 docs/
 
-# Dependencies & build output
-node_modules/
-dist/
-
-# Tauri / Rust build targets & executables
+# Rust build targets & executables
 target/
-src-tauri/target/
-src-tauri/gen/
+target-*/
 crates/*/target/
 *.exe
 *.msi

@@ -1,0 +1,63 @@
+//! Interfaz de Oniri en módulos por panel. Cada archivo añade métodos `impl OniriApp`
+//! (los módulos hijos ven los campos privados de `OniriApp`) y su propio estado de UI.
+//! Especificación visual: crates/oniri-desktop/UI_SPEC.md
+
+mod appearance_ui;
+mod canvas_ui;
+mod color;
+mod dock;
+mod edit_menu;
+mod filters;
+mod io_ui;
+mod tool_gradient;
+mod tool_ruler;
+mod tool_liquify;
+mod brush_props;
+mod tool_blend;
+mod tool_decoration;
+mod tool_text;
+mod tool_select;
+mod tool_shape;
+mod tool_transform;
+mod layers;
+mod menubar;
+mod rail;
+mod timeline;
+mod titlebar;
+
+/// Estado de interfaz agrupado por panel (cada panel es dueño de su struct).
+#[derive(Default)]
+pub(crate) struct UiState {
+    pub dock: dock::DockUi,
+    pub color: color::ColorUi,
+    pub layers: layers::LayersUi,
+    pub timeline: timeline::TimelineUi,
+    pub menubar: menubar::MenubarUi,
+    pub rail: rail::RailUi,
+    pub select: tool_select::SelectUi,
+    pub transform: tool_transform::TransformUi,
+    pub filters: filters::FiltersUi,
+    pub shape: tool_shape::ShapeUi,
+    pub io: io_ui::IoUi,
+    pub gradient: tool_gradient::GradientUi,
+    pub ruler: tool_ruler::RulerUi,
+    pub liquify: tool_liquify::LiquifyUi,
+    pub blend: tool_blend::BlendUi,
+    pub decoration: tool_decoration::DecorationUi,
+    pub text: tool_text::TextUi,
+    pub edit: edit_menu::EditMenuUi,
+    pub canvas: canvas_ui::CanvasUi,
+    pub appearance: appearance_ui::AppearanceUi,
+    pub titlebar: titlebar::TitlebarUi,
+}
+
+pub(crate) use appearance_ui::PanelDim;
+
+pub(crate) mod prelude {
+    #![allow(unused_imports)]
+    pub(crate) use crate::brush::{BrushPreset, BrushSettings};
+    pub(crate) use crate::document::{BlendMode, Document};
+    pub(crate) use crate::theme::{self, palette as pal, Icon};
+    pub(crate) use crate::{CanvasView, OniriApp, ToolMode};
+    pub(crate) use eframe::egui;
+}

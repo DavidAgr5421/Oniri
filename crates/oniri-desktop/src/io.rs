@@ -1,0 +1,555 @@
+//! Proyecto nativo `.oniri` v3 (ZIP; se lee también v2) y exportación (secuencia PNG, GIF).
+//!
+//! Estructura del ZIP: `manifest.json`, `preview.png` y una entrada binaria por superficie:
+//! `surf/<capa>/static.bin` o `surf/<capa>/cel_<cel>.bin` = lista de (u32 LE índice de tesela,
+//! 16384 bytes RGBA) solo de teselas reservadas. Desde v3, la máscara de capa/carpeta (alfa =
+//! cantidad de ocultación) se guarda igual en `layers/<capa>/mask.bin`; las carpetas no tienen
+//! superficies. Los campos nuevos del manifest (`folder`, `parent`, `expanded`, `mask`,
+//! `mask_enabled`) llevan `#[serde(default)]`, así que los v2 cargan sin cambios.
+
+use crate::document::{BlendMode, Cel, Document, Layer};
+use crate::tiles::{TiledSurface, TILE_BYTES};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::io::{Read, Write};
+use std::path::Path;
+use std::time::Instant;
+use zip::write::SimpleFileOptions;
+use zip::{CompressionMethod, ZipArchive, ZipWriter};
+
+const FORMAT: &str = "oniri-desktop";
+const VERSION: u32 = 3;
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Serialize, Deserialize)]
+struct CelMeta {
+    id: u32,
+    name: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct LayerMeta {
+    id: u32,
+    name: String,
+    visible: bool,
+    opacity: f32,
+    blend: usize,
+    clip_below: bool,
+    lock_alpha: bool,
+    locked: bool,
+    reference: bool,
+    draft: bool,
+    color_tag: Option<[u8; 3]>,
+    paper: Option<[u8; 3]>,
+    animated: bool,
+    next_cel: u32,
+    exposure: Vec<(i32, Option<u32>)>,
+    cels: Vec<CelMeta>,
+    #[serde(rename = "static")]
+    has_static: bool,
+    #[serde(default)]
+    folder: bool,
+    #[serde(default)]
+    parent: Option<u32>,
+    #[serde(default = "default_true")]
+    expanded: bool,
+    #[serde(default)]
+    mask: bool,
+    #[serde(default = "default_true")]
+    mask_enabled: bool,
+    /// Datos de una capa de texto editable (los píxeles van en `static`).
+    #[serde(default)]
+    text: Option<crate::document::TextData>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Manifest {
+    format: String,
+    version: u32,
+    width: u32,
+    height: u32,
+    fps: u32,
+    total_frames: i32,
+    frame: i32,
+    active: usize,
+    layers: Vec<LayerMeta>,
+}
+
+fn err<E: std::fmt::Display>(ctx: &'static str) -> impl Fn(E) -> String {
+    move |e| format!("{ctx}: {e}")
+}
+
+fn encode_surface(s: &TiledSurface) -> Vec<u8> {
+    let mut out = Vec::with_capacity(s.allocated_tiles() * (TILE_BYTES + 4));
+    for t in s.allocated_indices() {
+        out.extend_from_slice(&(t as u32).to_le_bytes());
+        out.extend_from_slice(s.tile(t).unwrap());
+    }
+    out
+}
+
+fn decode_surface(w: u32, h: u32, data: &[u8]) -> Result<TiledSurface, String> {
+    let mut s = TiledSurface::new(w, h);
+    let rec = TILE_BYTES + 4;
+    if data.len() % rec != 0 {
+        return Err("superficie corrupta".into());
+    }
+    for c in data.chunks_exact(rec) {
+        let t = u32::from_le_bytes([c[0], c[1], c[2], c[3]]) as usize;
+        if t >= s.tile_count() {
+            return Err("índice de tesela fuera de rango".into());
+        }
+        s.replace_tile(t, Some(c[4..].to_vec().into_boxed_slice()));
+    }
+    Ok(s)
+}
+
+fn blend_table(folder: bool) -> &'static [BlendMode] {
+    if folder {
+        &BlendMode::ALL_FOLDER
+    } else {
+        &BlendMode::ALL
+    }
+}
+
+fn preview_png(doc: &Document) -> Option<Vec<u8>> {
+    let img = image::RgbaImage::from_raw(doc.width, doc.height, doc.composite.clone())?;
+    let pw = doc.width.clamp(1, 512);
+    let ph = ((doc.height as u64 * pw as u64) / doc.width.max(1) as u64).max(1) as u32;
+    let small = image::imageops::thumbnail(&img, pw, ph);
+    let mut buf = Vec::new();
+    small.write_to(&mut std::io::Cursor::new(&mut buf), image::ImageFormat::Png).ok()?;
+    Some(buf)
+}
+
+/// Guarda el proyecto. Devuelve los milisegundos empleados.
+pub fn save_project(path: &Path, doc: &Document, fps: u32, total_frames: i32) -> Result<f32, String> {
+    let t0 = Instant::now();
+    let layers: Vec<LayerMeta> = doc
+        .layers
+        .iter()
+        .map(|l| LayerMeta {
+            id: l.id,
+            name: l.name.clone(),
+            visible: l.visible,
+            opacity: l.opacity,
+            blend: blend_table(l.folder).iter().position(|b| *b == l.blend).unwrap_or(0),
+            clip_below: l.clip_below,
+            lock_alpha: l.lock_alpha,
+            locked: l.locked,
+            reference: l.reference,
+            draft: l.draft,
+            color_tag: l.color_tag,
+            paper: l.paper,
+            animated: l.animated,
+            next_cel: l.next_cel,
+            exposure: l.exposure.iter().map(|(k, v)| (*k, *v)).collect(),
+            cels: l.cels.iter().map(|(id, c)| CelMeta { id: *id, name: c.name.clone() }).collect(),
+            has_static: l.static_surf.is_some(),
+            folder: l.folder,
+            parent: l.parent,
+            expanded: l.expanded,
+            mask: l.mask.is_some(),
+            mask_enabled: l.mask_enabled,
+            text: l.text.clone(),
+        })
+        .collect();
+    let manifest = Manifest {
+        format: FORMAT.into(),
+        version: VERSION,
+        width: doc.width,
+        height: doc.height,
+        fps,
+        total_frames,
+        frame: doc.frame,
+        active: doc.active,
+        layers,
+    };
+    // Se escribe a un temporal y se renombra para no corromper el archivo previo si falla.
+    let mut tmp_name = path.as_os_str().to_owned();
+    tmp_name.push(".tmp");
+    let tmp = std::path::PathBuf::from(tmp_name);
+    let res = (|| -> Result<(), String> {
+        let file = std::fs::File::create(&tmp).map_err(err("crear archivo"))?;
+        let mut zw = ZipWriter::new(std::io::BufWriter::new(file));
+        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated).compression_level(Some(1));
+        zw.start_file("manifest.json", opts).map_err(err("zip"))?;
+        zw.write_all(&serde_json::to_vec(&manifest).map_err(err("manifest"))?).map_err(err("zip"))?;
+        if let Some(p) = preview_png(doc) {
+            zw.start_file("preview.png", opts).map_err(err("zip"))?;
+            zw.write_all(&p).map_err(err("zip"))?;
+        }
+        for l in &doc.layers {
+            if let Some(s) = &l.static_surf {
+                zw.start_file(format!("surf/{}/static.bin", l.id), opts).map_err(err("zip"))?;
+                zw.write_all(&encode_surface(s)).map_err(err("zip"))?;
+            }
+            if let Some(m) = &l.mask {
+                zw.start_file(format!("layers/{}/mask.bin", l.id), opts).map_err(err("zip"))?;
+                zw.write_all(&encode_surface(m)).map_err(err("zip"))?;
+            }
+            for (cid, c) in &l.cels {
+                zw.start_file(format!("surf/{}/cel_{}.bin", l.id, cid), opts).map_err(err("zip"))?;
+                // Un cel frío se descomprime solo mientras se codifica (sin picos de RAM).
+                zw.write_all(&encode_surface(&c.to_hot())).map_err(err("zip"))?;
+            }
+        }
+        zw.finish().map_err(err("zip"))?.flush().map_err(err("zip"))?;
+        std::fs::rename(&tmp, path).map_err(err("renombrar"))
+    })();
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    res?;
+    Ok(t0.elapsed().as_secs_f32() * 1000.0)
+}
+
+fn read_entry<R: Read + std::io::Seek>(zip: &mut ZipArchive<R>, name: &str) -> Result<Vec<u8>, String> {
+    let mut f = zip.by_name(name).map_err(|e| format!("falta {name}: {e}"))?;
+    let mut v = Vec::with_capacity(f.size() as usize);
+    f.read_to_end(&mut v).map_err(err("leer zip"))?;
+    Ok(v)
+}
+
+/// Carga un proyecto. Devuelve (documento, fps, total_frames, ms).
+pub fn load_project(path: &Path) -> Result<(Document, u32, i32, f32), String> {
+    let t0 = Instant::now();
+    let file = std::fs::File::open(path).map_err(err("abrir"))?;
+    let mut zip = ZipArchive::new(std::io::BufReader::new(file)).map_err(err("zip inválido"))?;
+    let m: Manifest = serde_json::from_slice(&read_entry(&mut zip, "manifest.json")?).map_err(err("manifest"))?;
+    if m.format != FORMAT {
+        return Err("no es un proyecto de Oniri".into());
+    }
+    if m.version > VERSION {
+        return Err(format!("versión {} no soportada", m.version));
+    }
+    if m.width == 0 || m.height == 0 || m.width > 16384 || m.height > 16384 {
+        return Err("tamaño de documento inválido".into());
+    }
+    let mut layers = Vec::with_capacity(m.layers.len());
+    let mut hot_total = 0usize;
+    for lm in m.layers {
+        let mut l = Layer::new(lm.id, lm.name, lm.animated);
+        l.visible = lm.visible;
+        l.opacity = lm.opacity;
+        let fallback = if lm.folder { BlendMode::PassThrough } else { BlendMode::Normal };
+        l.blend = blend_table(lm.folder).get(lm.blend).copied().unwrap_or(fallback);
+        l.folder = lm.folder;
+        l.parent = lm.parent;
+        l.expanded = lm.expanded;
+        l.mask_enabled = lm.mask_enabled;
+        l.text = lm.text;
+        if lm.mask {
+            let d = read_entry(&mut zip, &format!("layers/{}/mask.bin", lm.id))?;
+            l.mask = Some(decode_surface(m.width, m.height, &d)?);
+        }
+        l.clip_below = lm.clip_below;
+        l.lock_alpha = lm.lock_alpha;
+        l.locked = lm.locked;
+        l.reference = lm.reference;
+        l.draft = lm.draft;
+        l.color_tag = lm.color_tag;
+        l.paper = lm.paper;
+        l.next_cel = lm.next_cel;
+        l.exposure = lm.exposure.into_iter().collect::<BTreeMap<_, _>>();
+        if lm.has_static && !lm.folder {
+            let d = read_entry(&mut zip, &format!("surf/{}/static.bin", lm.id))?;
+            l.static_surf = Some(decode_surface(m.width, m.height, &d)?);
+        }
+        for c in lm.cels {
+            let d = read_entry(&mut zip, &format!("surf/{}/cel_{}.bin", lm.id, c.id))?;
+            let mut cel = Cel::new(c.name, decode_surface(m.width, m.height, &d)?);
+            // Superado el presupuesto de cels calientes, el resto se comprime al cargar.
+            hot_total += cel.hot_bytes();
+            if hot_total > crate::document::DEFAULT_CEL_BUDGET {
+                cel.pack();
+            }
+            l.cels.insert(c.id, cel);
+        }
+        layers.push(l);
+    }
+    let mut doc = Document::from_layers(m.width, m.height, layers, m.active, m.frame);
+    doc.composite_dirty();
+    Ok((doc, m.fps.max(1), m.total_frames.max(1), t0.elapsed().as_secs_f32() * 1000.0))
+}
+
+// ---------------------------------------------------------------------------
+// Exportación
+// ---------------------------------------------------------------------------
+
+/// Oculta las capas borrador y el papel cebolla, ejecuta `f` y restaura todo.
+fn with_export_state<T>(doc: &mut Document, f: impl FnOnce(&mut Document) -> Result<T, String>) -> Result<T, String> {
+    let saved_frame = doc.frame;
+    let drafts: Vec<(usize, bool)> =
+        doc.layers.iter().enumerate().filter(|(_, l)| l.draft).map(|(i, l)| (i, l.visible)).collect();
+    for (i, _) in &drafts {
+        doc.layers[*i].visible = false;
+    }
+    let onion = doc.onion.enabled;
+    doc.onion.enabled = false;
+    let r = f(doc);
+    doc.onion.enabled = onion;
+    for (i, v) in drafts {
+        doc.layers[i].visible = v;
+    }
+    doc.set_frame(saved_frame);
+    doc.mark_all_dirty();
+    doc.composite_dirty();
+    r
+}
+
+fn render_frame(doc: &mut Document, f: i32) {
+    doc.set_frame(f);
+    doc.mark_all_dirty();
+    doc.composite_dirty();
+}
+
+/// Exporta `base_name_0001.png`, ... Devuelve los milisegundos empleados.
+pub fn export_png_sequence(dir: &Path, base_name: &str, doc: &mut Document, total_frames: i32) -> Result<f32, String> {
+    let t0 = Instant::now();
+    std::fs::create_dir_all(dir).map_err(err("crear carpeta"))?;
+    with_export_state(doc, |doc| {
+        for f in 1..=total_frames.max(1) {
+            render_frame(doc, f);
+            let path = dir.join(format!("{base_name}_{f:04}.png"));
+            image::save_buffer(&path, &doc.composite, doc.width, doc.height, image::ExtendedColorType::Rgba8)
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+        }
+        Ok(())
+    })?;
+    Ok(t0.elapsed().as_secs_f32() * 1000.0)
+}
+
+/// Exporta un GIF animado en bucle infinito. Devuelve los milisegundos empleados.
+pub fn export_gif(path: &Path, doc: &mut Document, total_frames: i32, fps: u32) -> Result<f32, String> {
+    use image::codecs::gif::{GifEncoder, Repeat};
+    use image::{Delay, Frame, RgbaImage};
+    let t0 = Instant::now();
+    let file = std::fs::File::create(path).map_err(err("crear archivo"))?;
+    let mut enc = GifEncoder::new_with_speed(std::io::BufWriter::new(file), 10);
+    enc.set_repeat(Repeat::Infinite).map_err(err("gif"))?;
+    let delay_ms = (1000.0 / fps.max(1) as f32).round() as u32;
+    with_export_state(doc, |doc| {
+        for f in 1..=total_frames.max(1) {
+            render_frame(doc, f);
+            let img = RgbaImage::from_raw(doc.width, doc.height, doc.composite.clone()).ok_or("búfer inválido")?;
+            let frame = Frame::from_parts(img, 0, 0, Delay::from_numer_denom_ms(delay_ms, 1));
+            enc.encode_frame(frame).map_err(err("gif"))?;
+        }
+        Ok(())
+    })?;
+    Ok(t0.elapsed().as_secs_f32() * 1000.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tiles::TILE;
+
+    fn paint(s: &mut TiledSurface, x: u32, y: u32, c: [u8; 4]) {
+        let t = s.tile_index(x, y);
+        let tile = s.tile_mut_or_create(t);
+        let i = (((y % TILE) * TILE + x % TILE) * 4) as usize;
+        tile[i..i + 4].copy_from_slice(&c);
+    }
+
+    fn sample_doc(w: u32, h: u32) -> Document {
+        let mut doc = Document::new(w, h);
+        {
+            let l = &mut doc.layers[1];
+            l.name = "Anim".into();
+            l.blend = BlendMode::Multiply;
+            l.opacity = 0.5;
+            l.draft = true;
+            l.color_tag = Some([1, 2, 3]);
+            let mut a = TiledSurface::new(w, h);
+            paint(&mut a, 10, 10, [255, 0, 0, 255]);
+            let mut b = TiledSurface::new(w, h);
+            paint(&mut b, w - 1, h - 1, [0, 255, 0, 200]);
+            l.cels.insert(1, Cel::new("uno".into(), a));
+            l.cels.insert(2, Cel::new("dos".into(), b));
+            l.next_cel = 3;
+            l.exposure.insert(1, Some(1));
+            l.exposure.insert(3, None); // hueco
+            l.exposure.insert(5, Some(2));
+        }
+        doc.add_layer(false);
+        let l = doc.layers.last_mut().unwrap();
+        l.name = "Estática".into();
+        l.blend = BlendMode::Screen;
+        l.lock_alpha = true;
+        let mut s = TiledSurface::new(w, h);
+        paint(&mut s, 70, 5, [9, 8, 7, 255]);
+        l.static_surf = Some(s);
+        doc.mark_all_dirty();
+        doc.composite_dirty();
+        doc
+    }
+
+    #[test]
+    fn roundtrip() {
+        let doc = sample_doc(200, 150);
+        let dir = std::env::temp_dir().join(format!("oniri_io_test_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("t.oniri");
+        save_project(&p, &doc, 24, 10).unwrap();
+        let (d2, fps, tf, _) = load_project(&p).unwrap();
+        assert_eq!((fps, tf), (24, 10));
+        assert_eq!(d2.layers.len(), doc.layers.len());
+        for (a, b) in doc.layers.iter().zip(d2.layers.iter()) {
+            assert_eq!(
+                (a.id, &a.name, a.blend, a.opacity, a.draft, a.color_tag, a.paper, a.lock_alpha, a.animated, a.next_cel),
+                (b.id, &b.name, b.blend, b.opacity, b.draft, b.color_tag, b.paper, b.lock_alpha, b.animated, b.next_cel)
+            );
+            assert_eq!(a.exposure, b.exposure);
+            assert_eq!(a.cels.len(), b.cels.len());
+            for (id, c) in &a.cels {
+                let c2 = &b.cels[id];
+                assert_eq!(c.name, c2.name);
+                assert_eq!(c.surf().to_rgba(), c2.surf().to_rgba());
+            }
+            assert_eq!(a.static_surf.as_ref().map(|s| s.to_rgba()), b.static_surf.as_ref().map(|s| s.to_rgba()));
+        }
+        assert_eq!(d2.layers[1].cel_at(3), None);
+        assert_eq!(d2.layers[1].cel_at(6), Some(2));
+        assert_eq!(doc.composite, d2.composite);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Documento con carpeta (Multiply, plegada, con máscara), capas con máscara (una apagada).
+    fn tree_doc(w: u32, h: u32) -> Document {
+        let mut doc = sample_doc(w, h);
+        let base = doc.layers.len() - 1;
+        doc.active = base;
+        doc.group_active_into_folder(); // carpeta sobre la capa estática
+        let outer = doc.active;
+        doc.layers[outer].blend = BlendMode::Multiply;
+        doc.layers[outer].opacity = 0.8;
+        doc.layers[outer].expanded = false;
+        doc.add_layer(false);
+        let new_idx = doc.active;
+        let folder_idx = doc.layers.iter().position(|l| l.folder).unwrap();
+        doc.move_layer_into(new_idx, folder_idx).unwrap(); // hija de la carpeta
+        let inner = doc.active;
+        doc.layers[inner].name = "Dentro".into();
+        let mut s = TiledSurface::new(w, h);
+        paint(&mut s, 3, 4, [200, 100, 50, 255]);
+        paint(&mut s, 100, 100, [10, 200, 50, 255]);
+        doc.layers[inner].static_surf = Some(s);
+        let mut m = TiledSurface::new(w, h);
+        paint(&mut m, 3, 4, [0, 0, 0, 255]);
+        paint(&mut m, 100, 100, [0, 0, 0, 128]);
+        doc.layers[inner].mask = Some(m);
+        let mut m2 = TiledSurface::new(w, h);
+        paint(&mut m2, 70, 5, [0, 0, 0, 255]);
+        doc.layers[1].mask = Some(m2);
+        doc.layers[1].mask_enabled = false;
+        let mut m3 = TiledSurface::new(w, h);
+        paint(&mut m3, 100, 100, [0, 0, 0, 255]);
+        let outer = doc.layers.iter().position(|l| l.folder).unwrap();
+        doc.layers[outer].mask = Some(m3);
+        doc.mark_all_dirty();
+        doc.composite_dirty();
+        doc
+    }
+
+    #[test]
+    fn roundtrip_folders_and_masks() {
+        let mut doc = tree_doc(200, 150);
+        // Segunda carpeta (pass-through) anidada: agrupa "Dentro" dentro de otra carpeta.
+        doc.active = doc.layers.iter().position(|l| l.name == "Dentro").unwrap();
+        doc.group_active_into_folder();
+        let nested = doc.active;
+        assert_eq!(doc.layers[nested].blend, BlendMode::PassThrough);
+        doc.mark_all_dirty();
+        doc.composite_dirty();
+        assert_eq!(doc.layers.iter().filter(|l| l.folder).count(), 2);
+        assert!((0..doc.layers.len()).any(|i| doc.depth(i) == 2));
+        let dir = std::env::temp_dir().join(format!("oniri_io_tree_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("t.oniri");
+        save_project(&p, &doc, 24, 10).unwrap();
+        let (d2, _, _, _) = load_project(&p).unwrap();
+        assert_eq!(d2.layers.len(), doc.layers.len());
+        for (i, (a, b)) in doc.layers.iter().zip(d2.layers.iter()).enumerate() {
+            assert_eq!(
+                (a.id, &a.name, a.blend, a.opacity, a.folder, a.parent, a.expanded, a.mask_enabled),
+                (b.id, &b.name, b.blend, b.opacity, b.folder, b.parent, b.expanded, b.mask_enabled)
+            );
+            assert_eq!(doc.depth(i), d2.depth(i));
+            assert_eq!(a.mask.as_ref().map(|s| s.to_rgba()), b.mask.as_ref().map(|s| s.to_rgba()));
+            assert_eq!(a.static_surf.as_ref().map(|s| s.to_rgba()), b.static_surf.as_ref().map(|s| s.to_rgba()));
+        }
+        assert!(d2.layers.iter().any(|l| l.folder && l.blend == BlendMode::PassThrough));
+        assert!(d2.layers.iter().any(|l| l.folder && l.blend == BlendMode::Multiply && !l.expanded));
+        assert!(d2.layers.iter().any(|l| l.mask.is_some() && !l.mask_enabled));
+        assert_eq!(doc.composite, d2.composite);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn export_composites_folders_and_masks() {
+        let mut doc = tree_doc(128, 128);
+        let mut plain = tree_doc(128, 128);
+        for d in [&mut doc, &mut plain] {
+            d.layers[1].draft = false; // los borradores se excluyen al exportar
+        }
+        for l in plain.layers.iter_mut() {
+            l.mask = None;
+        }
+        let dir = std::env::temp_dir().join(format!("oniri_exp_tree_{}", std::process::id()));
+        export_png_sequence(&dir, "t", &mut doc, 1).unwrap();
+        export_png_sequence(&dir, "u", &mut plain, 1).unwrap();
+        let a = image::open(dir.join("t_0001.png")).unwrap().to_rgba8();
+        let b = image::open(dir.join("u_0001.png")).unwrap().to_rgba8();
+        // El export usa el compositor del documento (con carpetas y máscaras).
+        assert_eq!(a.as_raw(), &doc.composite);
+        assert_ne!(a.as_raw(), b.as_raw());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn export_restores_state() {
+        let mut doc = sample_doc(128, 64);
+        doc.set_frame(2);
+        let dir = std::env::temp_dir().join(format!("oniri_exp_test_{}", std::process::id()));
+        export_png_sequence(&dir, "s", &mut doc, 3).unwrap();
+        assert!(dir.join("s_0003.png").exists());
+        assert_eq!(doc.frame, 2);
+        assert!(doc.layers[1].draft && doc.layers[1].visible);
+        let gif = dir.join("a.gif");
+        export_gif(&gif, &mut doc, 3, 12).unwrap();
+        assert!(std::fs::metadata(&gif).unwrap().len() > 0);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn timing_1080p() {
+        let mut doc = Document::new(1920, 1080);
+        let (w, h) = (1920, 1080);
+        let l = &mut doc.layers[1];
+        for k in 0..6u32 {
+            let mut s = TiledSurface::new(w, h);
+            for t in 0..s.tile_count() / 3 {
+                let tile = s.tile_mut_or_create(t);
+                for (i, p) in tile.chunks_exact_mut(4).enumerate() {
+                    p.copy_from_slice(&[(i as u32 * 7 + k) as u8, (i / 64) as u8, 40, 255]);
+                }
+            }
+            l.cels.insert(k + 1, Cel::new(k.to_string(), s));
+            l.exposure.insert(k as i32 + 1, Some(k + 1));
+        }
+        l.next_cel = 7;
+        doc.mark_all_dirty();
+        doc.composite_dirty();
+        let p = std::env::temp_dir().join(format!("oniri_big_{}.oniri", std::process::id()));
+        let ms_s = save_project(&p, &doc, 12, 6).unwrap();
+        let (d2, _, _, ms_l) = load_project(&p).unwrap();
+        println!("1080p save {ms_s:.0} ms, load {ms_l:.0} ms, {} bytes", std::fs::metadata(&p).unwrap().len());
+        assert_eq!(d2.layers[1].cels.len(), 6);
+        std::fs::remove_file(&p).ok();
+    }
+}

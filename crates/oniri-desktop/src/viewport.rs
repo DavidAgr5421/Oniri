@@ -6,6 +6,13 @@ pub struct ViewportState {
     pub pan: egui::Vec2,
     pub zoom: f32,
     pub rotation_rad: f32,
+    /// Volteo horizontal de la vista (espejo no destructivo, como "Voltear horizontal" de CSP).
+    pub flip_x: bool,
+    /// Volteo vertical de la vista.
+    pub flip_y: bool,
+    /// Cuadrícula sobre el lienzo (Ver > Cuadrícula) y su paso en px de documento.
+    pub show_grid: bool,
+    pub grid_px: f32,
 }
 
 impl Default for ViewportState {
@@ -14,6 +21,10 @@ impl Default for ViewportState {
             pan: egui::Vec2::ZERO,
             zoom: 1.0,
             rotation_rad: 0.0,
+            flip_x: false,
+            flip_y: false,
+            show_grid: false,
+            grid_px: 64.0,
         }
     }
 }
@@ -30,6 +41,21 @@ impl ViewportState {
         self.zoom = scale_w.min(scale_h).clamp(0.05, 50.0);
         self.pan = egui::Vec2::ZERO;
         self.rotation_rad = 0.0;
+    }
+
+    /// Signo de espejo por eje (se aplica en espacio de documento centrado, antes del zoom).
+    #[inline]
+    fn mirror(&self, v: egui::Vec2) -> egui::Vec2 {
+        egui::vec2(if self.flip_x { -v.x } else { v.x }, if self.flip_y { -v.y } else { v.y })
+    }
+
+    /// Zoom por pasos centrado en `pivot` (pantalla). `factor` > 1 acerca.
+    pub fn zoom_step(&mut self, factor: f32, pivot: egui::Pos2, center: egui::Pos2) {
+        let old = self.zoom;
+        let new = (old * factor).clamp(0.05, 64.0);
+        let rel = pivot - (center + self.pan);
+        self.pan += rel * (1.0 - new / old);
+        self.zoom = new;
     }
 
     /// Convierte una coordenada de pantalla (píxeles de ventana) a coordenadas del documento (0..doc_w, 0..doc_h)
@@ -49,7 +75,7 @@ impl ViewportState {
         let unrotated = egui::vec2(rel.x * cos - rel.y * sin, rel.x * sin + rel.y * cos);
 
         // 3. Deshacer el zoom
-        let unscaled = unrotated / self.zoom;
+        let unscaled = self.mirror(unrotated / self.zoom);
 
         // 4. Centrar relativo al documento
         let doc_x = unscaled.x + doc_w * 0.5;
@@ -63,6 +89,15 @@ impl ViewportState {
         }
     }
 
+    /// Como `screen_to_doc` pero sin recortar: un trazo que sale del lienzo sigue siendo continuo
+    /// (los sellos ya se recortan contra el documento).
+    pub fn screen_to_doc_unclamped(&self, screen_pos: egui::Pos2, center: egui::Pos2, doc_w: f32, doc_h: f32) -> egui::Pos2 {
+        let rel = screen_pos - (center + self.pan);
+        let (sin, cos) = (-self.rotation_rad).sin_cos();
+        let unrotated = self.mirror(egui::vec2(rel.x * cos - rel.y * sin, rel.x * sin + rel.y * cos) / self.zoom);
+        egui::pos2(unrotated.x + doc_w * 0.5, unrotated.y + doc_h * 0.5)
+    }
+
     /// Convierte coordenadas del documento a coordenadas de pantalla para renderizado
     pub fn doc_to_screen(
         &self,
@@ -72,7 +107,7 @@ impl ViewportState {
         doc_h: f32,
     ) -> egui::Pos2 {
         let centered = egui::vec2(doc_pos.x - doc_w * 0.5, doc_pos.y - doc_h * 0.5);
-        let scaled = centered * self.zoom;
+        let scaled = self.mirror(centered) * self.zoom;
 
         let cos = self.rotation_rad.cos();
         let sin = self.rotation_rad.sin();
@@ -124,7 +159,10 @@ mod tests {
         let viewport = ViewportState {
             pan: egui::vec2(50.0, -30.0),
             zoom: 2.0,
-            rotation_rad: 0.0,
+            rotation_rad: 0.3,
+            flip_x: true,
+            flip_y: false,
+            ..Default::default()
         };
         let center = egui::pos2(500.0, 400.0);
         let doc_w = 1920.0;
