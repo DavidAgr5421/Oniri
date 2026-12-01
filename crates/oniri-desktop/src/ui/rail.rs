@@ -175,6 +175,21 @@ pub(crate) fn paint_glyph(p: &Painter, rect: Rect, g: Glyph, col: Color32) {
     }
 }
 
+/// Damero que representa el color transparente.
+pub(crate) fn paint_checker(p: &Painter, rect: Rect, cell: f32) {
+    p.rect_filled(rect, 0.0, Color32::from_gray(235));
+    let cols = (rect.width() / cell).ceil() as i32;
+    let rows = (rect.height() / cell).ceil() as i32;
+    for j in 0..rows {
+        for i in 0..cols {
+            if (i + j) % 2 == 1 {
+                let r = Rect::from_min_size(rect.min + vec2(i as f32 * cell, j as f32 * cell), Vec2::splat(cell));
+                p.rect_filled(r.intersect(rect), 0.0, Color32::from_gray(140));
+            }
+        }
+    }
+}
+
 struct Tool {
     key: &'static str,
     tip: &'static str,
@@ -260,7 +275,13 @@ impl OniriApp {
         matches!(self.brush_settings.preset.group(), G::Acuarela | G::Tinta | G::Aerografo)
     }
 
-    fn select_tool(&mut self, idx: usize) {
+    /// Resincroniza el picker del riel con la muestra activa (tras cambios externos de color).
+    pub(crate) fn sync_rail_picker(&mut self) {
+        let cur = if self.ui.rail.secondary_active { self.secondary_color } else { self.brush_color };
+        self.ui.rail.picker = egui::ecolor::Hsva::from_rgb(cur);
+    }
+
+    pub(crate) fn select_tool(&mut self, idx: usize) {
         match idx {
             2 => {
                 if !self.is_pen_preset() {
@@ -294,6 +315,9 @@ impl OniriApp {
             15 => self.tool_mode = ToolMode::Blend,
             16 => self.tool_mode = ToolMode::Text,
             _ => {}
+        }
+        if matches!(idx, 2 | 3 | 5) {
+            self.follow_dock_group();
         }
     }
 
@@ -362,6 +386,8 @@ impl OniriApp {
         let prim = Rect::from_min_size(area.min, Vec2::splat(22.0));
         let sec = Rect::from_min_size(area.min + vec2(14.0, 14.0), Vec2::splat(22.0));
         let swap = Rect::from_min_size(area.min + vec2(24.0, 0.0), Vec2::splat(12.0));
+        // Casilla de color transparente, en el hueco bajo el principal.
+        let clear = Rect::from_min_size(area.min + vec2(0.0, 24.0), Vec2::splat(12.0));
         let to_c = |c: [f32; 3]| {
             Color32::from_rgb((c[0] * 255.0 + 0.5) as u8, (c[1] * 255.0 + 0.5) as u8, (c[2] * 255.0 + 0.5) as u8)
         };
@@ -369,21 +395,32 @@ impl OniriApp {
         let r_sec = ui.interact(sec, base.with("sec"), Sense::click());
         let r_prim = ui.interact(prim, base.with("prim"), Sense::click());
         let r_swap = ui.interact(swap, base.with("swap"), Sense::click());
+        let r_clear = ui.interact(clear, base.with("clear"), Sense::click());
+        let transparent = self.transparent_ink;
         let sec_active = self.ui.rail.secondary_active;
         {
             let p = ui.painter();
             let rad = CornerRadius::same(3);
             // El secundario se pinta primero; el principal queda encima.
-            for (rect, col, act) in [(sec, self.secondary_color, sec_active), (prim, self.brush_color, !sec_active)] {
+            for (rect, col, act) in [(sec, self.secondary_color, sec_active && !transparent), (prim, self.brush_color, !sec_active && !transparent)] {
                 p.rect_filled(rect, rad, to_c(col));
                 let stroke = if act { Stroke::new(2.0, pal::ACTIVE_BORDER()) } else { Stroke::new(1.0, pal::BORDER()) };
                 p.rect_stroke(rect, rad, stroke, egui::StrokeKind::Inside);
             }
             let sc = if r_swap.hovered() { pal::TEXT() } else { pal::TEXT_DIM() };
             paint_glyph(p, swap, Glyph::Swap, sc);
+            paint_checker(p, clear, 3.0);
+            let stroke = if transparent { Stroke::new(2.0, pal::ACTIVE_BORDER()) } else { Stroke::new(1.0, pal::BORDER()) };
+            p.rect_stroke(clear, CornerRadius::ZERO, stroke, egui::StrokeKind::Outside);
+        }
+        if r_clear.clicked() {
+            self.transparent_ink = !self.transparent_ink;
         }
         let popup_id = base.with("popup");
         let clicked_sec = r_sec.clicked() && !r_prim.clicked();
+        if r_prim.clicked() {
+            self.transparent_ink = false;
+        }
         if r_prim.clicked() || clicked_sec {
             let was_open = ui.memory(|m| m.is_popup_open(popup_id));
             let same = clicked_sec == sec_active;
@@ -399,11 +436,12 @@ impl OniriApp {
             });
         }
         if r_swap.clicked() {
-            std::mem::swap(&mut self.brush_color, &mut self.secondary_color);
+            self.swap_colors();
         }
         r_prim.clone().on_hover_text("Color principal");
         r_sec.on_hover_text("Color secundario");
-        r_swap.on_hover_text("Intercambiar colores");
+        r_swap.on_hover_text("Intercambiar colores (X)");
+        r_clear.on_hover_text("Color transparente (C)");
 
         let mut hsva = self.ui.rail.picker;
         let mut changed = false;
@@ -420,6 +458,7 @@ impl OniriApp {
             },
         );
         if changed {
+            self.transparent_ink = false;
             self.ui.rail.picker = hsva;
             let rgb = hsva.to_rgb();
             if self.ui.rail.secondary_active {

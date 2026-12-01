@@ -2,17 +2,21 @@
 
 mod appearance;
 mod brush;
+mod canvas_texture;
+mod clipboard;
 mod brush_engine;
 mod io;
 mod io_clip;
 mod document;
 mod metrics;
+mod pen;
 mod theme;
 mod tiles;
 mod ui;
 mod viewport;
 
 use brush::{BrushPreset, BrushSettings, StrokeTracker};
+use brush_engine::TipShape;
 use document::{BlendMode, Document};
 use eframe::egui;
 use metrics::Metrics;
@@ -71,6 +75,97 @@ impl OniriApp {
     }
 }
 
+/// Redimensionado del pincel en curso (Ctrl+Alt+arrastrar).
+#[derive(Clone, Copy, Debug)]
+struct BrushResize {
+    /// Punto de pantalla donde se pulsó (ancla del cursor).
+    start: egui::Pos2,
+    start_size: f32,
+}
+
+/// ¿El trazo borra? `(goma || tinta transparente) ^ máscara`; la herramienta Difuminar nunca.
+fn stroke_erase(blend_tool: bool, eraser_preset: bool, transparent: bool, editing_mask: bool) -> bool {
+    !blend_tool && ((eraser_preset || transparent) ^ editing_mask)
+}
+
+/// Un evento `Touch` (lápiz o dedo) del frame, ya combinado con la muestra propia del lápiz.
+#[derive(Clone, Copy, Debug)]
+struct TouchPoint {
+    id: egui::TouchId,
+    phase: egui::TouchPhase,
+    /// Posición en pantalla.
+    pos: egui::Pos2,
+    /// Presión efectiva (con la curva global si es un lápiz).
+    pressure: f32,
+    /// Presión cruda de la muestra propia del lápiz mientras toca (`None`: dedo o sin muestra).
+    raw: Option<f32>,
+    /// Inclinación con la dirección en pantalla.
+    tilt: pen::StrokeTilt,
+    /// Extremo borrador del lápiz.
+    eraser: bool,
+}
+
+/// Datos del lápiz del trazo en curso (por defecto: ratón, sin inclinación ni borrador).
+#[derive(Clone, Copy, Debug, Default)]
+struct PenStroke {
+    /// Puntero que dibuja (`None` = ratón o trazo generado).
+    touch: Option<egui::TouchId>,
+    /// Inclinación más reciente, con la dirección en el documento.
+    tilt: pen::StrokeTilt,
+    eraser: bool,
+}
+
+/// Tamaño durante Ctrl+Alt+arrastrar: `dx` es el desplazamiento horizontal en pantalla.
+fn resized_brush_size(start_size: f32, dx: f32) -> f32 {
+    (start_size + dx * 0.5).clamp(1.0, 200.0)
+}
+
+/// Contorno cerrado del cursor como desplazamientos en px de documento respecto al centro, con la
+/// misma geometría de punta que el motor (rectángulo o elipse, grosor y rotación base).
+/// `min_radius` (px de documento) garantiza un tamaño visible en pantalla.
+fn brush_outline(shape: TipShape, diameter: f32, thickness: f32, rotation_deg: f32, min_radius: f32) -> Vec<egui::Vec2> {
+    let r = (diameter * 0.5).max(min_radius);
+    let thick = thickness.clamp(0.05, 1.0);
+    let (sn, cs) = rotation_deg.to_radians().sin_cos();
+    let rot = |u: f32, v: f32| egui::vec2(u * cs - v * sn, u * sn + v * cs);
+    if shape == TipShape::Square {
+        let b = (r * thick).max(0.8).max(min_radius * 0.5);
+        vec![rot(-r, -b), rot(r, -b), rot(r, b), rot(-r, b)]
+    } else {
+        let b = (r * thick).max(min_radius * 0.5);
+        const N: usize = 64;
+        (0..N)
+            .map(|i| {
+                let a = i as f32 / N as f32 * std::f32::consts::TAU;
+                rot(a.cos() * r, a.sin() * b)
+            })
+            .collect()
+    }
+}
+
+/// Contornos del cursor: la silueta real en las puntas de imagen y de patrón; la figura
+/// geométrica en el resto. Usa la misma transformación que el motor (grosor y luego giro).
+fn cursor_loops(shape: TipShape, diameter: f32, thickness: f32, rotation_deg: f32, min_radius: f32) -> Vec<Vec<egui::Vec2>> {
+    let loops: &[Vec<[f32; 2]>] = match shape {
+        TipShape::Image(t) => brush_engine::tip::tip_outline(t),
+        TipShape::Pattern(t) => brush_engine::decoration::pattern_outline(t),
+        _ => &[],
+    };
+    if loops.is_empty() {
+        return vec![brush_outline(shape, diameter, thickness, rotation_deg, min_radius)];
+    }
+    let r = (diameter * 0.5).max(min_radius);
+    let b = (r * thickness.clamp(0.05, 1.0)).max(min_radius * 0.5);
+    let (sn, cs) = rotation_deg.to_radians().sin_cos();
+    loops
+        .iter()
+        .map(|l| l.iter().map(|p| {
+            let (u, v) = (p[0] * r, p[1] * b);
+            egui::vec2(u * cs - v * sn, u * sn + v * cs)
+        }).collect())
+        .collect()
+}
+
 /// Modo benchmark (`--bench [segundos] [salida.json]`): simula un lápiz a 240 Hz dibujando
 /// trazos continuos sobre varias capas, mide y escribe un JSON con las métricas.
 struct Bench {
@@ -86,6 +181,9 @@ struct Bench {
 
 pub struct OniriApp {
     doc: Document,
+    /// Primer frame de la línea de tiempo (`MIN_START_FRAME..=1`; < 1 = pre-roll).
+    start_frame: i32,
+    /// Último frame de la línea de tiempo (la duración es `total_frames - start_frame + 1`).
     total_frames: i32,
     fps: u32,
     is_playing: bool,
@@ -96,6 +194,10 @@ pub struct OniriApp {
     brush_color: [f32; 3],
     /// Color secundario (widget de color del riel) y colores recientes.
     secondary_color: [f32; 3],
+    /// Ranura de color transparente (tecla C): el trazo de Pincel/Goma borra con su punta.
+    transparent_ink: bool,
+    /// Redimensionado del pincel en curso (Ctrl+Alt+arrastrar).
+    brush_resize: Option<BrushResize>,
     recent_colors: Vec<[f32; 3]>,
     /// Opciones y motor del relleno (el motor reserva sus búferes al primer uso).
     fill_opts: document::FillOptions,
@@ -103,6 +205,17 @@ pub struct OniriApp {
     /// Última presión del lápiz y si la entrada actual viene de un lápiz (no ratón).
     pen_pressure: f32,
     pen_active: bool,
+    /// Ajustes globales del lápiz (`pen.json`).
+    pub(crate) pen_settings: pen::PenSettings,
+    /// Última muestra del lápiz, también al flotar (`None` hasta la primera).
+    pub(crate) pen_live: Option<pen::PenSample>,
+    /// Muestras del lápiz recibidas en este frame, en orden (búfer reutilizado).
+    pub(crate) pen_frame: Vec<pen::PenEntry>,
+    /// Eventos `Touch` del frame ya resueltos (búfer reutilizado).
+    touch_points: Vec<TouchPoint>,
+    /// Último puntero reconocido como sensible a la presión.
+    pressure_touch: Option<egui::TouchId>,
+    pen_stroke: PenStroke,
     /// Estado de los paneles de la interfaz.
     ui: ui::UiState,
     /// Apariencia configurable (Ventana › Apariencia): colores, tipografía, disposición.
@@ -115,8 +228,7 @@ pub struct OniriApp {
     last_canvas_rect: egui::Rect,
     /// Centro del panel del lienzo en el último frame (pivote del zoom por menú/atajo).
     last_canvas_center: egui::Pos2,
-    canvas_texture: Option<egui::TextureHandle>,
-    upload_scratch: Vec<u8>,
+    canvas_texture: canvas_texture::CanvasTexture,
 
     metrics: Metrics,
     show_metrics: bool,
@@ -138,8 +250,9 @@ impl OniriApp {
             doc.layers[doc.active].blend = BlendMode::AddGlow;
             doc.active = 1;
         }
-        Self {
+        let mut app = Self {
             doc,
+            start_frame: 1,
             total_frames: 24,
             fps: 12,
             is_playing: false,
@@ -149,24 +262,33 @@ impl OniriApp {
             brush_color: [0.12, 0.11, 0.18],
             secondary_color: [1.0, 1.0, 1.0],
             recent_colors: Vec::new(),
+            transparent_ink: false,
+            brush_resize: None,
             ui: ui::UiState::default(),
             appearance,
             fill_opts: document::FillOptions::default(),
             fill_engine: None,
             pen_pressure: 1.0,
             pen_active: false,
+            pen_settings: pen::PenSettings::default(),
+            pen_live: None,
+            pen_frame: Vec::with_capacity(pen::CAPACITY),
+            touch_points: Vec::new(),
+            pressure_touch: None,
+            pen_stroke: PenStroke::default(),
             stroke_tracker: StrokeTracker::default(),
             viewport: ViewportState::default(),
             viewport_initialized: false,
             last_canvas_rect: egui::Rect::NOTHING,
             last_canvas_center: egui::Pos2::ZERO,
-            canvas_texture: None,
-            upload_scratch: Vec::new(),
+            canvas_texture: Default::default(),
             metrics: Metrics::new(),
             show_metrics: bench.is_some(),
             bench,
             status_msg: "Listo".to_string(),
-        }
+        };
+        app.mark_saved();
+        app
     }
 
     /// Añade el color actual al inicio de los recientes (sin duplicados, máx. 12).
@@ -175,6 +297,22 @@ impl OniriApp {
         self.recent_colors.retain(|r| r != &c);
         self.recent_colors.insert(0, c);
         self.recent_colors.truncate(12);
+    }
+
+    /// ¿Se dibuja con transparente? Solo afecta a Pincel/Goma: figuras y Difuminar (que también
+    /// pasan por `stroke_begin`) usan el color real.
+    pub(crate) fn ink_transparent(&self) -> bool {
+        self.transparent_ink && matches!(self.tool_mode, ToolMode::Brush | ToolMode::Eraser)
+    }
+
+    /// Intercambia principal y secundario (tecla X y botones). En transparente solo vuelve al color.
+    pub(crate) fn swap_colors(&mut self) {
+        if self.transparent_ink {
+            self.transparent_ink = false;
+        } else {
+            std::mem::swap(&mut self.brush_color, &mut self.secondary_color);
+        }
+        self.sync_rail_picker();
     }
 
     pub(crate) fn color_u8(&self) -> [u8; 4] {
@@ -191,8 +329,11 @@ impl OniriApp {
     pub(crate) fn stroke_begin(&mut self, pos: egui::Pos2, pressure: f32) {
         if let Err(e) = self.doc.begin_stroke() {
             self.status_msg = e.to_string();
+            self.pen_stroke = PenStroke::default();
             return;
         }
+        self.stroke_tracker.engine.tilt = self.pen_stroke.tilt.amount;
+        self.stroke_tracker.engine.azimuth = self.pen_stroke.tilt.azimuth;
         let pos = self.ruler_begin_stroke(pos); // gancho regla: ajuste al inicio
         let t0 = Instant::now();
         self.stroke_tracker.begin(pos, pressure);
@@ -200,7 +341,9 @@ impl OniriApp {
         // Herramienta Difuminar: parámetros propios; si no, gancho de mezcla de color del pincel.
         let blend_params = self.blend_stroke_setup(pos);
         // En máscara: el pincel revela (borra ocultación) y el borrador oculta.
-        let erase = blend_params.is_none() && (self.brush_settings.preset.is_eraser() ^ self.doc.editing_mask());
+        // El extremo borrador del lápiz cuenta como goma.
+        let eraser = self.brush_settings.preset.is_eraser() || self.pen_stroke.eraser;
+        let erase = stroke_erase(blend_params.is_some(), eraser, self.ink_transparent(), self.doc.editing_mask());
         let dirty = {
             let tracker = &mut self.stroke_tracker;
             let params = blend_params.as_ref().unwrap_or(&self.brush_settings.params);
@@ -238,6 +381,7 @@ impl OniriApp {
             self.doc.end_stroke();
         }
         self.stroke_tracker.reset();
+        self.pen_stroke = PenStroke::default();
     }
 
     fn stamp_emitted(&mut self, count: usize) {
@@ -253,7 +397,12 @@ impl OniriApp {
         {
             let engine = &mut self.stroke_tracker.engine;
             let Some(mut canvas) = self.doc.stroke_canvas() else { return };
-            for p in points.chunks_exact(3) {
+            // El estabilizador no transporta la inclinación: se reparte entre los puntos emitidos,
+            // desde la ya aplicada hasta la de la última muestra.
+            let from = pen::StrokeTilt { amount: engine.tilt, azimuth: engine.azimuth };
+            for (i, p) in points.chunks_exact(3).enumerate() {
+                let tilt = from.lerp(self.pen_stroke.tilt, (i + 1) as f32 / count as f32);
+                (engine.tilt, engine.azimuth) = (tilt.amount, tilt.azimuth);
                 if let Some(r) = engine.move_to(&mut canvas, egui::pos2(p[0], p[1]), p[2]) {
                     dirty = Some(document::rect_union(dirty, r));
                 }
@@ -270,13 +419,12 @@ impl OniriApp {
 
     fn sync_canvas_texture(&mut self, ctx: &egui::Context) {
         // El tamaño del documento puede cambiar (lienzo / resolución / rotar, también al deshacer).
-        let size = [self.doc.width as usize, self.doc.height as usize];
-        if self.canvas_texture.as_ref().is_some_and(|t| t.size() != size) {
-            self.canvas_texture = None;
-            self.upload_scratch = Vec::new();
+        let size = [self.doc.width, self.doc.height];
+        if self.canvas_texture.size().is_some_and(|s| s != size) {
+            self.canvas_texture.reset();
             self.viewport_initialized = false;
         }
-        if self.canvas_texture.is_none() {
+        if self.canvas_texture.size().is_none() {
             self.doc.mark_all_dirty();
         }
         let t0 = Instant::now();
@@ -284,29 +432,32 @@ impl OniriApp {
         self.metrics.record_composite_ms(t0.elapsed().as_secs_f32() * 1000.0);
 
         let t1 = Instant::now();
-        let (rw, rh) = ((r[2] - r[0]) as usize, (r[3] - r[1]) as usize);
-        match &mut self.canvas_texture {
-            Some(tex) => {
-                self.doc.copy_composite_rect(r, &mut self.upload_scratch);
-                let img = egui::ColorImage::from_rgba_unmultiplied([rw, rh], &self.upload_scratch);
-                tex.set_partial([r[0] as usize, r[1] as usize], img, egui::TextureOptions::LINEAR);
-            }
-            None => {
-                let img = egui::ColorImage::from_rgba_unmultiplied(
-                    [self.doc.width as usize, self.doc.height as usize],
-                    &self.doc.composite,
-                );
-                self.canvas_texture = Some(ctx.load_texture("oniri_canvas", img, egui::TextureOptions::LINEAR));
-            }
-        }
-        self.metrics.record_upload(t1.elapsed().as_secs_f32() * 1000.0, rw * rh * 4);
+        let bytes = self.canvas_texture.upload(ctx, size, &self.doc.composite, r);
+        self.metrics.record_upload(t1.elapsed().as_secs_f32() * 1000.0, bytes);
     }
 
     pub(crate) fn set_frame(&mut self, f: i32) {
-        let f = f.clamp(1, self.total_frames);
+        let f = f.clamp(self.start_frame, self.total_frames);
         if f != self.doc.frame && !self.doc.is_stroking() {
             self.doc.set_frame(f);
         }
+    }
+
+    pub(crate) fn frame_range(&self) -> document::FrameRange {
+        document::FrameRange::new(self.start_frame, self.total_frames)
+    }
+
+    /// Devuelve el frame actual al rango visible (p. ej. si deshacer saltó a pre-roll oculto).
+    pub(crate) fn clamp_frame_to_range(&mut self) {
+        let f = self.doc.frame;
+        self.set_frame(f);
+    }
+
+    /// Cambia el inicio de la línea de tiempo. No entra en el historial; subirlo solo oculta
+    /// los cels anteriores (no se borran).
+    pub(crate) fn set_start_frame(&mut self, start: i32) {
+        self.start_frame = start.clamp(document::MIN_START_FRAME, 1);
+        self.clamp_frame_to_range();
     }
 
     // ----- Benchmark -----------------------------------------------------------
@@ -430,8 +581,8 @@ impl OniriApp {
                 let _ = self.doc.change_resolution(w0 / 2, h0 / 2, document::ResampleMode::Bilinear);
                 let res = ms(t0);
                 self.doc.undo();
-                self.canvas_texture = None;
-                p3 = format!(",\"canvas_resize_ms\":{resize:.1},\"canvas_rot_ms\":{rot:.1},\"canvas_res_ms\":{res:.1},\"canvas_size_ok\":{}", self.doc.width == w0 && self.doc.height == h0);
+                self.canvas_texture.reset();
+                p3 =format!(",\"canvas_resize_ms\":{resize:.1},\"canvas_rot_ms\":{rot:.1},\"canvas_res_ms\":{res:.1},\"canvas_size_ok\":{}", self.doc.width == w0 && self.doc.height == h0);
             }
             self.viewport.flip_x = true;
             self.viewport.show_grid = true;
@@ -530,7 +681,12 @@ impl OniriApp {
                 self.viewport.fit_to_rect(rect, doc_w, doc_h);
                 self.viewport_initialized = true;
             }
-            self.viewport.handle_navigation(ui, &response, center);
+            // Con un diálogo modal abierto (lápiz, nuevo documento, aviso de cambios sin guardar),
+            // el lienzo no recibe gestos ni trazos.
+            let input_enabled = !self.modal_open();
+            if input_enabled {
+                self.viewport.handle_navigation(ui, &response, center);
+            }
 
             let p0 = self.viewport.doc_to_screen(egui::pos2(0.0, 0.0), center, doc_w, doc_h);
             let p1 = self.viewport.doc_to_screen(egui::pos2(doc_w, doc_h), center, doc_w, doc_h);
@@ -543,7 +699,7 @@ impl OniriApp {
             // este mismo frame (un frame menos de latencia).
             let cv = CanvasView { center, doc_w, doc_h, panel: rect, paper: canvas_rect };
             self.last_canvas_center = center;
-            if self.bench.is_none() {
+            if self.bench.is_none() && input_enabled {
                 self.canvas_input(ctx, &response, canvas_rect, center, doc_w, doc_h);
             }
 
@@ -556,34 +712,13 @@ impl OniriApp {
                 self.viewport.doc_to_screen(egui::pos2(doc_w, doc_h), center, doc_w, doc_h),
                 self.viewport.doc_to_screen(egui::pos2(0.0, doc_h), center, doc_w, doc_h),
             ];
-            if let Some(tex) = &self.canvas_texture {
-                let uv = [egui::pos2(0.0, 0.0), egui::pos2(1.0, 0.0), egui::pos2(1.0, 1.0), egui::pos2(0.0, 1.0)];
-                let mut mesh = egui::Mesh::with_texture(tex.id());
-                for (p, t) in corners.iter().zip(uv) {
-                    mesh.vertices.push(egui::epaint::Vertex { pos: *p, uv: t, color: egui::Color32::WHITE });
-                }
-                mesh.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
-                painter.add(egui::Shape::mesh(mesh));
-            }
+            self.canvas_texture.paint(&painter, |p| self.viewport.doc_to_screen(p, center, doc_w, doc_h));
             painter.add(egui::Shape::closed_line(corners.to_vec(), egui::Stroke::new(1.0_f32, pal::BORDER())));
-
-            if let Some(hover) = response.hover_pos() {
-                if canvas_rect.contains(hover) && matches!(self.tool_mode, ToolMode::Brush | ToolMode::Eraser) {
-                    let r = (self.brush_settings.size * 0.5 * self.viewport.zoom).max(1.5);
-                    let c = if self.doc.editing_mask() {
-                        pal::ACCENT_LAVENDER() // editando máscara
-                    } else if self.tool_mode == ToolMode::Eraser {
-                        pal::DANGER()
-                    } else {
-                        egui::Color32::from_white_alpha(190)
-                    };
-                    painter.circle_stroke(hover, r, egui::Stroke::new(1.2_f32, c));
-                }
-            }
 
             if self.viewport.show_grid {
                 self.grid_overlay(&painter, cv);
             }
+            self.guides_overlay(&painter, cv);
 
             // Superposiciones de herramientas (hormigas de selección, gizmo de transformar, figuras…).
             self.select_overlay(&painter, cv);
@@ -595,11 +730,71 @@ impl OniriApp {
             self.blend_overlay(ctx, &painter, cv);
             self.text_overlay(ctx, &painter, cv);
             self.decoration_overlay(ctx, &painter, cv);
+            self.brush_cursor_overlay(&painter, &response, cv);
 
             if self.show_metrics {
                 self.metrics.draw_overlay(&painter, rect);
             }
         });
+    }
+
+    /// Cursor de pincel: contorno según la punta (doble línea), cruz central y, al redimensionar,
+    /// HUD de tamaño anclado en el punto inicial.
+    fn brush_cursor_overlay(&self, painter: &egui::Painter, response: &egui::Response, cv: CanvasView) {
+        if !matches!(self.tool_mode, ToolMode::Brush | ToolMode::Eraser) {
+            return;
+        }
+        let anchor = match self.brush_resize {
+            Some(rs) => rs.start,
+            None => {
+                let Some(hover) = response.hover_pos() else { return };
+                // Prueba en espacio de documento: correcta con la vista rotada o volteada.
+                if self.viewport.screen_to_doc(hover, cv.center, cv.doc_w, cv.doc_h).is_none() {
+                    return;
+                }
+                hover
+            }
+        };
+        let s = &self.brush_settings;
+        let shape = s.tip.tips.first().copied().unwrap_or(TipShape::Round);
+        // El espray reparte partículas en un disco: no se achata ni gira.
+        let (shape, thickness) = if s.spray.enabled { (TipShape::Round, 1.0) } else { (shape, s.tip.thickness) };
+        let c = self.to_doc(cv, anchor);
+        let loops: Vec<Vec<egui::Pos2>> = cursor_loops(shape, s.size, thickness, s.tip.rotation, 2.0 / self.viewport.zoom)
+            .into_iter()
+            .map(|l| l.into_iter().map(|o| self.to_screen(cv, c + o)).collect())
+            .collect();
+        let color = if self.doc.editing_mask() {
+            pal::ACCENT_LAVENDER() // editando máscara
+        } else if self.tool_mode == ToolMode::Eraser || s.preset.is_eraser() || self.ink_transparent() {
+            pal::DANGER()
+        } else {
+            egui::Color32::WHITE
+        };
+        let outer = egui::Stroke::new(2.5_f32, egui::Color32::from_black_alpha(190));
+        let inner = egui::Stroke::new(1.0_f32, color);
+        // Primero todos los bordes oscuros y encima los claros: las islas no se tapan entre sí.
+        for stroke in [outer, inner] {
+            for pts in &loops {
+                painter.add(egui::Shape::closed_line(pts.clone(), stroke));
+            }
+        }
+        for stroke in [outer, inner] {
+            painter.line_segment([anchor - egui::vec2(4.0, 0.0), anchor + egui::vec2(4.0, 0.0)], stroke);
+            painter.line_segment([anchor - egui::vec2(0.0, 4.0), anchor + egui::vec2(0.0, 4.0)], stroke);
+        }
+        if self.brush_resize.is_some() {
+            let galley = painter.layout_no_wrap(format!("⌀ {:.0} px", s.size), egui::FontId::proportional(12.0), egui::Color32::WHITE);
+            let size = galley.size();
+            let wanted = anchor + egui::vec2(s.size * 0.5 * self.viewport.zoom + 12.0, -size.y * 0.5);
+            // Se mantiene dentro del panel aunque el pincel sea enorme en pantalla.
+            let pos = egui::pos2(
+                wanted.x.min(cv.panel.right() - size.x - 8.0).max(cv.panel.left() + 8.0),
+                wanted.y.min(cv.panel.bottom() - size.y - 8.0).max(cv.panel.top() + 8.0),
+            );
+            painter.rect_filled(egui::Rect::from_min_size(pos, size).expand(5.0), 4.0, egui::Color32::from_black_alpha(210));
+            painter.galley(pos, galley, egui::Color32::WHITE);
+        }
     }
 
     /// Cuadrícula en espacio de documento (sigue zoom, rotación y volteo). Si las celdas quedan
@@ -638,6 +833,11 @@ impl OniriApp {
     /// Entrada del lienzo: herramientas y trazo.
     fn canvas_input(&mut self, ctx: &egui::Context, response: &egui::Response, canvas_rect: egui::Rect, center: egui::Pos2, doc_w: f32, doc_h: f32) {
         {
+            // Un redimensionado ya iniciado captura la entrada hasta soltar el botón.
+            if self.brush_resize.is_some() {
+                self.brush_resize_input(ctx, response);
+                return;
+            }
 
             let wants_pan = self.tool_mode == ToolMode::Pan || ctx.input(|i| i.key_down(egui::Key::Space));
             if wants_pan {
@@ -662,6 +862,11 @@ impl OniriApp {
             if self.decoration_input(ctx, response, cv) {
                 return;
             }
+            // Ctrl+Alt+arrastrar (Pincel/Goma): cambia el tamaño sin pintar. Espacio y la
+            // transformación tienen prioridad (se resuelven arriba).
+            if self.brush_resize_input(ctx, response) {
+                return;
+            }
             match self.tool_mode {
                 ToolMode::Select => self.select_input(ctx, response, cv),
                 ToolMode::Move => self.transform_input(ctx, response, cv),
@@ -674,6 +879,7 @@ impl OniriApp {
                     if response.clicked() || response.dragged() {
                         if let Some(rgb) = doc_pos.and_then(|p| self.doc.sample_composite(p.x, p.y)) {
                             self.brush_color = rgb;
+                            self.transparent_ink = false;
                         }
                     }
                     if response.drag_stopped() || response.clicked() {
@@ -691,6 +897,79 @@ impl OniriApp {
         }
     }
 
+    /// Ctrl+Alt+arrastrar. Usa los eventos del puntero (sin umbral de arrastre), de modo que la
+    /// pulsación nunca llega a `brush_input`. Devuelve `true` si la entrada queda capturada.
+    fn brush_resize_input(&mut self, ctx: &egui::Context, response: &egui::Response) -> bool {
+        let (pressed_at, down, latest) = ctx.input(|i| {
+            let pressed_at = i.events.iter().find_map(|e| match e {
+                egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, modifiers } if modifiers.ctrl && modifiers.alt => Some(*pos),
+                _ => None,
+            });
+            (pressed_at, i.pointer.primary_down(), i.pointer.latest_pos())
+        });
+        if self.brush_resize.is_none() {
+            let can_start = matches!(self.tool_mode, ToolMode::Brush | ToolMode::Eraser) && !self.doc.is_stroking() && response.hovered();
+            let Some(start) = pressed_at.filter(|_| can_start) else { return false };
+            self.brush_resize = Some(BrushResize { start, start_size: self.brush_settings.size });
+        }
+        if let Some(rs) = self.brush_resize {
+            if let Some(p) = latest {
+                self.brush_settings.size = resized_brush_size(rs.start_size, p.x - rs.start.x);
+            }
+            if !down {
+                self.brush_resize = None;
+            }
+            ctx.request_repaint();
+        }
+        true
+    }
+
+    /// Una vez por frame: vacía las muestras del lápiz y las combina con los eventos `Touch`
+    /// (estrategia de correspondencia en `pen`).
+    fn poll_pen(&mut self, ctx: &egui::Context) {
+        self.pen_frame.clear();
+        pen::drain_entries(&mut self.pen_frame);
+        if let Some(e) = self.pen_frame.last() {
+            self.pen_live = Some(e.sample);
+        }
+        self.touch_points.clear();
+        let mut mouse_moved = false;
+        ctx.input(|i| {
+            let id_of = |ev: &egui::Event| match ev {
+                egui::Event::Touch { id, .. } => Some(*id),
+                _ => None,
+            };
+            for (at, ev) in i.events.iter().enumerate() {
+                mouse_moved |= matches!(ev, egui::Event::PointerMoved(_));
+                let egui::Event::Touch { id, phase, pos, force, .. } = ev else { continue };
+                let k = i.events[..at].iter().filter(|e| id_of(e) == Some(*id)).count();
+                let n = k + i.events[at..].iter().filter(|e| id_of(e) == Some(*id)).count();
+                let sample = pen::sample_for(&self.pen_frame, id.0, k, n);
+                let known_pen = sample.is_some() || self.pressure_touch == Some(*id);
+                if sample.is_some() || force.is_some_and(|f| f > 0.0) {
+                    self.pressure_touch = Some(*id);
+                }
+                let tilt = match sample {
+                    Some(s) if self.pen_settings.use_tilt => pen::StrokeTilt { amount: s.tilt_amount(), azimuth: s.azimuth_rad() },
+                    _ => pen::StrokeTilt::default(),
+                };
+                let pressure = self.pen_settings.touch_pressure(sample.as_ref(), *force, known_pen);
+                let contact = matches!(phase, egui::TouchPhase::Start | egui::TouchPhase::Move) && sample.is_none_or(|s| s.in_contact);
+                if contact {
+                    self.pen_pressure = pressure;
+                }
+                let raw = sample.filter(|s| contact && s.in_contact).map(|s| s.pressure);
+                self.touch_points.push(TouchPoint { id: *id, phase: *phase, pos: *pos, pressure, raw, tilt,eraser: sample.is_some_and(|s| s.eraser) });
+            }
+        });
+        if !self.touch_points.is_empty() {
+            self.pen_active = true;
+        } else if mouse_moved && !self.doc.is_stroking() {
+            // Movimiento solo de ratón fuera de un trazo: volver a presión de ratón.
+            self.pen_active = false;
+        }
+    }
+
     /// Trazo con pincel/borrador, al estilo de Clip Studio:
     /// - empieza en el instante del clic (no al superar el umbral de arrastre);
     /// - usa TODAS las muestras del puntero/lápiz del frame (no solo la última), cada una con su presión;
@@ -698,12 +977,10 @@ impl OniriApp {
     fn brush_input(&mut self, ctx: &egui::Context, response: &egui::Response, _canvas_rect: egui::Rect, center: egui::Pos2, doc_w: f32, doc_h: f32) {
         let mut pressed_at: Option<egui::Pos2> = None;
         let mut released = false;
-        let mut touches: Vec<(egui::Pos2, f32)> = Vec::new();
         let mut moves: Vec<egui::Pos2> = Vec::new();
         let primary_down = ctx.input(|i| {
             for ev in &i.events {
                 match ev {
-                    egui::Event::Touch { pos, force, .. } => touches.push((*pos, force.unwrap_or(1.0))),
                     egui::Event::PointerMoved(p) => moves.push(*p),
                     egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, .. } => pressed_at = Some(*pos),
                     egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed: false, .. } => released = true,
@@ -712,36 +989,48 @@ impl OniriApp {
             }
             i.pointer.primary_down()
         });
-        if let Some(&(_, f)) = touches.last() {
-            self.pen_pressure = f;
-            self.pen_active = true;
-        } else if !moves.is_empty() && !self.doc.is_stroking() {
-            // Movimiento solo de ratón fuera de un trazo: volver a presión de ratón.
-            self.pen_active = false;
-        }
         let to_doc = |vp: &ViewportState, p: egui::Pos2| vp.screen_to_doc_unclamped(p, center, doc_w, doc_h);
+        let doc_tilt = |vp: &ViewportState, t: pen::StrokeTilt| pen::StrokeTilt { azimuth: vp.screen_angle_to_doc(t.azimuth), ..t };
+        // Los `Touch` anteriores al apoyo (lápiz flotando) no forman parte del trazo. Sin
+        // `Start` en el frame, la pulsación es del ratón.
+        let start = self.touch_points.iter().rposition(|t| t.phase == egui::TouchPhase::Start);
+        let mut first_touch = 0;
 
         // 1) Inicio inmediato al presionar sobre el lienzo.
         if let Some(sp) = pressed_at {
             if !self.doc.is_stroking() && response.hovered() {
-                let pressure = if self.pen_active { touches.first().map_or(self.pen_pressure, |t| t.1) } else { 1.0 };
-                self.stroke_begin(to_doc(&self.viewport, sp), pressure);
+                let down = start.map(|i| self.touch_points[i]);
+                self.pen_stroke = down.map_or_else(PenStroke::default, |t| PenStroke {
+                    touch: Some(t.id),
+                    tilt: doc_tilt(&self.viewport, t.tilt),
+                    eraser: t.eraser && self.pen_settings.eraser_end,
+                });
+                first_touch = start.map_or(0, |i| i + 1);
+                self.stroke_begin(to_doc(&self.viewport, sp), down.map_or(1.0, |t| t.pressure));
             }
         }
 
         // 2) Todas las muestras del frame, en orden.
         if self.doc.is_stroking() {
-            let is_pen = !touches.is_empty() || self.pen_active;
-            if !touches.is_empty() {
-                for (p, f) in touches {
-                    let d = to_doc(&self.viewport, p);
-                    self.stroke_move(d, f, true);
+            if let Some(id) = self.pen_stroke.touch {
+                for i in first_touch..self.touch_points.len() {
+                    let t = self.touch_points[i];
+                    if t.id != id {
+                        continue;
+                    }
+                    // Al levantar no hay sello: su presión no significa nada.
+                    if matches!(t.phase, egui::TouchPhase::End | egui::TouchPhase::Cancel) {
+                        released = true;
+                        break;
+                    }
+                    self.pen_stroke.tilt = doc_tilt(&self.viewport, t.tilt);
+                    let d = to_doc(&self.viewport, t.pos);
+                    self.stroke_move(d, t.pressure, true);
                 }
             } else {
-                let pressure = if is_pen { self.pen_pressure } else { 1.0 };
                 for p in moves {
                     let d = to_doc(&self.viewport, p);
-                    self.stroke_move(d, pressure, is_pen);
+                    self.stroke_move(d, 1.0, false);
                 }
             }
             // 3) Fin al soltar (o si el botón ya no está pulsado).
@@ -753,13 +1042,24 @@ impl OniriApp {
     }
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        if self.modal_open() {
+            clipboard::take_paste_request(); // Ctrl+V con un diálogo abierto: se descarta
+            return;
+        }
         let typing = ctx.wants_keyboard_input();
+        if typing {
+            clipboard::take_paste_request(); // Ctrl+V dentro de un campo de texto: se descarta
+        }
         self.appearance_shortcuts(ctx);
         // Atajos propios de cada herramienta / menú (Ctrl+A, Ctrl+T, Ctrl+S…).
         if !typing {
             self.select_shortcuts(ctx);
             self.transform_shortcuts(ctx);
             self.io_shortcuts(ctx);
+            if self.modal_open() {
+                clipboard::take_paste_request();
+                return;
+            }
             self.shape_shortcuts(ctx);
             self.edit_shortcuts(ctx);
             self.gradient_shortcuts(ctx);
@@ -802,14 +1102,21 @@ impl OniriApp {
             }
             if i.key_pressed(egui::Key::B) {
                 self.tool_mode = ToolMode::Brush;
-                if self.brush_settings.preset.is_eraser() {
+                if self.brush_settings.preset.is_eraser() || self.is_decoration_preset() {
                     self.brush_settings = BrushSettings::from_preset(BrushPreset::GPen);
                 }
+                self.follow_dock_group();
             } else if i.key_pressed(egui::Key::E) {
-                self.tool_mode = ToolMode::Eraser;
-                if !self.brush_settings.preset.is_eraser() {
-                    self.brush_settings = BrushSettings::from_preset(BrushPreset::HardEraser);
-                }
+                self.select_tool(5);
+            } else if i.key_pressed(egui::Key::P) {
+                self.select_tool(2);
+            } else if i.key_pressed(egui::Key::D) {
+                self.select_decoration();
+            } else if i.key_pressed(egui::Key::X) {
+                self.swap_colors();
+            } else if i.key_pressed(egui::Key::C) {
+                self.transparent_ink = !self.transparent_ink;
+                self.status_msg = if self.transparent_ink { "Color transparente: Pincel y Goma borran con su punta".into() } else { "Color de dibujo".into() };
             } else if i.key_pressed(egui::Key::I) {
                 self.tool_mode = ToolMode::Eyedropper;
             } else if i.key_pressed(egui::Key::G) {
@@ -856,6 +1163,8 @@ impl OniriApp {
 impl eframe::App for OniriApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.metrics.begin_frame();
+        self.handle_close_request(ctx);
+        self.poll_pen(ctx);
         self.io_poll_clip(ctx);
         self.handle_shortcuts(ctx);
 
@@ -863,7 +1172,7 @@ impl eframe::App for OniriApp {
             let frame_dur = Duration::from_secs_f32(1.0 / self.fps.max(1) as f32);
             if self.last_playback_tick.elapsed() >= frame_dur {
                 self.last_playback_tick = Instant::now();
-                let next = if self.doc.frame >= self.total_frames { 1 } else { self.doc.frame + 1 };
+                let next = if self.doc.frame >= self.total_frames { self.start_frame } else { self.doc.frame + 1 };
                 self.set_frame(next);
             }
             ctx.request_repaint();
@@ -890,7 +1199,10 @@ impl eframe::App for OniriApp {
         if self.appearance.layout.show_timeline {
             self.timeline_panel(ctx);
         }
+        // Deshacer/rehacer (atajo o menú) puede haber saltado fuera del rango: antes de componer.
+        self.clamp_frame_to_range();
         self.canvas(ctx);
+        self.session_windows(ctx);
         self.window_outline(ctx);
         self.metrics.end_frame();
     }
@@ -940,7 +1252,7 @@ fn cli_import_clip(file: &str, out: Option<&str>) -> i32 {
             let mut passes = Vec::new();
             for _ in 0..2 {
                 let (mut sum, mut max, mut n, mut set_sum) = (0f32, 0f32, 0u32, 0f32);
-                for f in 1..=total.max(1) {
+                for f in rep.start_frame..=total.max(1) {
                     let t = Instant::now();
                     doc.set_frame(f);
                     set_sum += t.elapsed().as_secs_f32() * 1000.0;
@@ -955,7 +1267,7 @@ fn cli_import_clip(file: &str, out: Option<&str>) -> i32 {
             let (play_hot, play_packed) = doc.cel_memory();
             code = 0;
             serde_json::json!({
-                "ok": true, "fps": fps, "total_frames": total, "frame": doc.frame, "layers_in_doc": doc.layers.len(),
+                "ok": true, "fps": fps, "start_frame": rep.start_frame, "total_frames": total, "frame": doc.frame, "layers_in_doc": doc.layers.len(),
                 "import_wall_ms": wall, "composite_ms": comp,
                 "ram_base_mb": base as f64 / 1048576.0, "ram_after_mb": after as f64 / 1048576.0,
                 "ram_peak_mb": peak_import as f64 / 1048576.0,
@@ -1038,6 +1350,9 @@ fn main() -> eframe::Result<()> {
     if uncapped {
         native_options.wgpu_options.present_mode = eframe::egui_wgpu::wgpu::PresentMode::AutoNoVsync;
     }
+    pen::install(&mut native_options);
+    // El benchmark usa los ajustes de fábrica, como la apariencia.
+    let pen_settings = if bench.is_some() { pen::PenSettings::default() } else { pen::PenSettings::load() };
 
     eframe::run_native(
         "Oniri",
@@ -1045,10 +1360,86 @@ fn main() -> eframe::Result<()> {
         Box::new(move |cc| {
             let font_err = theme::apply(&cc.egui_ctx, &appearance).err();
             let mut app = OniriApp::new(bench, appearance);
+            app.pen_settings = pen_settings;
             if let Some(e) = font_err {
                 app.status_msg = e;
             }
             Ok(Box::new(app))
         }),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stroke_erase_truth_table() {
+        // (goma, transparente, máscara) -> borra
+        for (eraser, transparent, mask, expected) in [
+            (false, false, false, false),
+            (true, false, false, true),
+            (false, true, false, true),
+            (true, true, false, true),
+            (false, false, true, true),
+            (true, false, true, false),
+            (false, true, true, false),
+            (true, true, true, false),
+        ] {
+            assert_eq!(stroke_erase(false, eraser, transparent, mask), expected, "{eraser} {transparent} {mask}");
+            assert!(!stroke_erase(true, eraser, transparent, mask));
+        }
+    }
+
+    #[test]
+    fn resize_size_is_linear_and_clamped() {
+        assert_eq!(resized_brush_size(20.0, 0.0), 20.0);
+        assert_eq!(resized_brush_size(20.0, 30.0), 35.0);
+        assert_eq!(resized_brush_size(20.0, -500.0), 1.0);
+        assert_eq!(resized_brush_size(20.0, 5000.0), 200.0);
+    }
+
+    #[test]
+    fn outline_round_is_a_circle() {
+        let pts = brush_outline(TipShape::Round, 20.0, 1.0, 0.0, 0.1);
+        assert!(pts.iter().all(|p| (p.length() - 10.0).abs() < 1e-3));
+    }
+
+    #[test]
+    fn outline_ellipse_uses_thickness_and_rotation() {
+        let pts = brush_outline(TipShape::Round, 20.0, 0.5, 90.0, 0.1);
+        let max_x = pts.iter().fold(0.0f32, |m, p| m.max(p.x.abs()));
+        let max_y = pts.iter().fold(0.0f32, |m, p| m.max(p.y.abs()));
+        assert!((max_x - 5.0).abs() < 1e-3 && (max_y - 10.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn outline_square_is_rotated_chisel() {
+        let pts = brush_outline(TipShape::Square, 20.0, 0.28, 45.0, 0.1);
+        assert_eq!(pts.len(), 4);
+        // Lado largo (2r = 20) en diagonal y lado corto 2 * 2.8.
+        let long = pts[1] - pts[0];
+        assert!((long.length() - 20.0).abs() < 1e-3);
+        assert!((long.x - long.y).abs() < 1e-3);
+        assert!(((pts[2] - pts[1]).length() - 5.6).abs() < 1e-3);
+        // El semieje menor nunca baja de 0.8 px de documento (como en el motor).
+        let thin = brush_outline(TipShape::Square, 2.0, 0.05, 0.0, 0.1);
+        assert!(((thin[2] - thin[1]).length() - 1.6).abs() < 1e-3);
+    }
+
+    #[test]
+    fn image_tip_cursor_is_not_an_ellipse() {
+        let tip = TipShape::Image(brush_engine::ProcTip::FlatBrush);
+        let loops = cursor_loops(tip, 100.0, 0.5, 0.0, 0.1);
+        let pts: Vec<egui::Vec2> = loops.into_iter().flatten().collect();
+        // En una elipse de semiejes 50 x 25, (x/50)² + (y/25)² nunca pasa de 1.
+        assert!(pts.iter().any(|p| (p.x / 50.0).powi(2) + (p.y / 25.0).powi(2) > 1.15));
+        assert!(pts.iter().all(|p| p.x.abs() <= 55.0 && p.y.abs() <= 28.0));
+    }
+
+    #[test]
+    fn outline_has_minimum_size() {
+        let pts = brush_outline(TipShape::Round, 1.0, 1.0, 0.0, 4.0);
+        assert!(pts.iter().all(|p| (p.length() - 4.0).abs() < 1e-3));
+    }
 }

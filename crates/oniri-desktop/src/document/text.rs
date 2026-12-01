@@ -1002,7 +1002,7 @@ mod tests {
         doc.text_commit_new(id);
         let idx = doc.text_index(id).unwrap();
         let path = std::env::temp_dir().join(format!("oniri_text_{}.oniri", std::process::id()));
-        crate::io::save_project(&path, &doc, 24, 24).unwrap();
+        crate::io::save_project(&path, &doc, 24, crate::document::FrameRange::new(1, 24)).unwrap();
         let (d2, ..) = crate::io::load_project(&path).unwrap();
         let _ = std::fs::remove_file(&path);
         assert_eq!(d2.layer_text(idx), Some(&t));

@@ -1,6 +1,7 @@
 //! Archivo: abrir/guardar proyecto .oniri y exportar (PNG, secuencia, GIF).
 #![allow(unused_imports, unused_variables)]
 use super::prelude::*;
+use super::session::{DocStamp, PendingAction};
 use crate::io;
 use std::path::PathBuf;
 
@@ -8,8 +9,6 @@ use std::path::PathBuf;
 #[derive(Default)]
 pub(crate) struct IoUi {
     pub current_path: Option<PathBuf>,
-    /// `Document::revision` en el último guardado/apertura.
-    pub dirty_revision: u64,
     /// Importación de `.clip` en curso (hilo en segundo plano).
     pub clip_job: Option<ClipJob>,
     pub repaint_ctx: Option<egui::Context>,
@@ -22,6 +21,39 @@ pub(crate) struct ClipJob {
     name: String,
     progress: std::sync::Arc<std::sync::atomic::AtomicU32>,
     rx: std::sync::mpsc::Receiver<ClipResult>,
+    /// Contenido que el usuario aceptó descartar al lanzar esta importación.
+    discard_ok: Option<DocStamp>,
+}
+
+#[cfg(test)]
+impl ClipJob {
+    pub(super) fn dummy() -> Self {
+        let (_, rx) = std::sync::mpsc::channel();
+        Self { name: "x.clip".into(), progress: Default::default(), rx, discard_ok: None }
+    }
+
+    /// Importación ya terminada con `doc` como resultado.
+    pub(super) fn finished(doc: crate::document::Document) -> Self {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let report = crate::io_clip::ImportReport { start_frame: 1, ..Default::default() };
+        tx.send(Ok((doc, 24, 1, report))).unwrap();
+        Self { name: "x.clip".into(), progress: Default::default(), rx, discard_ok: None }
+    }
+}
+
+/// Resultado de una importación pendiente de aplicarse.
+pub(crate) struct ClipDone {
+    name: String,
+    doc: crate::document::Document,
+    fps: u32,
+    total: i32,
+    report: crate::io_clip::ImportReport,
+}
+
+/// Nombre de archivo sugerido para un documento aún sin guardar.
+fn safe_stem(name: &str) -> String {
+    let s: String = name.chars().map(|c| if c.is_control() || "\\/:*?\"<>|".contains(c) { '_' } else { c }).collect();
+    s.trim_matches(['.', ' ']).to_string()
 }
 
 fn menu_item(ui: &mut egui::Ui, label: &str, shortcut: &str, enabled: bool) -> egui::Response {
@@ -40,11 +72,11 @@ impl OniriApp {
     pub(crate) fn menu_file_project(&mut self, ui: &mut egui::Ui) {
         if menu_item(ui, "Abrir…", "Ctrl+O", true).clicked() {
             ui.close_menu();
-            self.io_open();
+            self.request(PendingAction::Open);
         }
         if menu_item(ui, "Importar archivo de Clip Studio (.clip)…", "", self.ui.io.clip_job.is_none()).clicked() {
             ui.close_menu();
-            self.io_open_clip(None);
+            self.request(PendingAction::ImportClip);
         }
         if menu_item(ui, "Guardar", "Ctrl+S", true).clicked() {
             ui.close_menu();
@@ -72,18 +104,24 @@ impl OniriApp {
         let save_as = KeyboardShortcut::new(Modifiers::COMMAND | Modifiers::SHIFT, Key::S);
         let save = KeyboardShortcut::new(Modifiers::COMMAND, Key::S);
         let open = KeyboardShortcut::new(Modifiers::COMMAND, Key::O);
+        let new = KeyboardShortcut::new(Modifiers::COMMAND, Key::N);
         // Ctrl+Shift+S primero: `consume_shortcut` de Ctrl+S también coincidiría con Shift extra.
-        let (a, s, o) = ctx.input_mut(|i| (i.consume_shortcut(&save_as), i.consume_shortcut(&save), i.consume_shortcut(&open)));
+        let (a, s, o, n) = ctx.input_mut(|i| {
+            (i.consume_shortcut(&save_as), i.consume_shortcut(&save), i.consume_shortcut(&open), i.consume_shortcut(&new))
+        });
         if a {
             self.io_save(true);
         } else if s {
             self.io_save(false);
         } else if o {
-            self.io_open();
+            self.request(PendingAction::Open);
+        } else if n {
+            self.request_new_document();
         }
     }
 
-    fn io_open(&mut self) {
+    /// Selector de "Abrir" (los cambios sin guardar ya se han resuelto).
+    pub(super) fn io_open_pick(&mut self) {
         let Some(path) = rfd::FileDialog::new()
             .add_filter("Proyecto Oniri o Clip Studio", &["oniri", "clip"])
             .add_filter("Proyecto Oniri", &["oniri"])
@@ -97,24 +135,18 @@ impl OniriApp {
             return;
         }
         match io::load_project(&path) {
-            Ok((doc, fps, total, ms)) => {
-                self.doc = doc;
-                self.fps = fps;
-                self.total_frames = total;
-                self.canvas_texture = None;
-                self.ui.io.dirty_revision = self.doc.revision;
+            Ok((doc, fps, range, ms)) => {
                 self.status_msg = format!("Abierto {} ({:.0} ms)", file_name(&path), ms);
-                self.ui.io.current_path = Some(path);
+                self.replace_document(doc, fps, range, Some(path), None);
             }
             Err(e) => self.status_msg = format!("Error al abrir: {e}"),
         }
     }
 
     /// Lanza la importación de un `.clip` en un hilo (pide el archivo si `path` es `None`).
-    fn io_open_clip(&mut self, path: Option<PathBuf>) {
-        if self.ui.io.clip_job.is_some() {
-            return;
-        }
+    pub(super) fn io_open_clip(&mut self, path: Option<PathBuf>) {
+        // Con otra importación en curso (Abrir > .clip), la nueva la sustituye: su resultado se
+        // descarta al soltar el canal. Cancelar el selector la conserva.
         let Some(path) = path.or_else(|| rfd::FileDialog::new().add_filter("Clip Studio Paint", &["clip"]).pick_file()) else { return };
         let progress = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
         let (tx, rx) = std::sync::mpsc::channel();
@@ -137,36 +169,29 @@ impl OniriApp {
             }
         });
         self.status_msg = format!("Importando {fname}…");
-        self.ui.io.clip_job = Some(ClipJob { name: fname, progress, rx });
+        let discard_ok = self.ui.session.discard_ok.clone();
+        self.ui.io.clip_job = Some(ClipJob { name: fname, progress, rx, discard_ok });
     }
 
     /// Recoge el resultado de la importación en curso y actualiza el progreso de la barra de estado.
     pub(crate) fn io_poll_clip(&mut self, ctx: &egui::Context) {
         self.ui.io.repaint_ctx = Some(ctx.clone());
+        // Con un diálogo abierto el resultado espera en el canal.
+        if self.modal_open() {
+            return;
+        }
         let Some(job) = &self.ui.io.clip_job else { return };
         match job.rx.try_recv() {
-            Ok(Ok((doc, fps, total, rep))) => {
-                let name = job.name.clone();
+            Ok(Ok((doc, fps, total, report))) => {
+                let done = ClipDone { name: job.name.clone(), doc, fps, total, report };
+                let approved = job.discard_ok.clone();
                 self.ui.io.clip_job = None;
-                self.doc = doc;
-                self.fps = fps;
-                self.total_frames = total;
-                self.is_playing = false;
-                self.canvas_texture = None;
-                self.viewport_initialized = false;
-                self.ui.io.dirty_revision = self.doc.revision;
-                self.ui.io.current_path = None;
-                self.status_msg = format!(
-                    "Importado {name}: {} capas, {} carpetas, {} cels, {} máscaras, {} fps, {} frames ({:.0} ms{})",
-                    rep.layers,
-                    rep.folders,
-                    rep.cels,
-                    rep.masks,
-                    fps,
-                    total,
-                    rep.timings.total_ms,
-                    if rep.warnings.is_empty() { String::new() } else { format!(", {} avisos", rep.warnings.len()) }
-                );
+                // Se pudo editar mientras se importaba: no se pisa sin preguntar.
+                if self.needs_discard_prompt(approved.as_ref()) {
+                    self.request(PendingAction::ApplyClip(Box::new(done)));
+                } else {
+                    self.apply_clip(done);
+                }
             }
             Ok(Err(e)) => {
                 self.ui.io.clip_job = None;
@@ -184,16 +209,36 @@ impl OniriApp {
         }
     }
 
-    fn io_save(&mut self, as_new: bool) {
+    pub(super) fn apply_clip(&mut self, done: ClipDone) {
+        let ClipDone { name, doc, fps, total, report: rep } = done;
+        let range = crate::document::FrameRange::new(rep.start_frame, total);
+        let stem = std::path::Path::new(&name).file_stem().map(|s| s.to_string_lossy().into_owned());
+        self.replace_document(doc, fps, range, None, stem);
+        self.status_msg = format!(
+            "Importado {name}: {} capas, {} carpetas, {} cels, {} máscaras, {} fps, {} frames ({:.0} ms{})",
+            rep.layers,
+            rep.folders,
+            rep.cels,
+            rep.masks,
+            fps,
+            self.frame_range().count(),
+            rep.timings.total_ms,
+            if rep.warnings.is_empty() { String::new() } else { format!(", {} avisos", rep.warnings.len()) }
+        );
+    }
+
+    /// Guarda el proyecto. `false` si se canceló o falló.
+    pub(super) fn io_save(&mut self, as_new: bool) -> bool {
         let path = match (&self.ui.io.current_path, as_new) {
             (Some(p), false) => p.clone(),
             _ => {
+                let stem = self.ui.session.doc_name.as_deref().map(safe_stem).filter(|s| !s.is_empty());
                 let Some(mut p) = rfd::FileDialog::new()
                     .add_filter("Proyecto Oniri", &["oniri"])
-                    .set_file_name("ilustracion.oniri")
+                    .set_file_name(format!("{}.oniri", stem.as_deref().unwrap_or("ilustracion")))
                     .save_file()
                 else {
-                    return;
+                    return false;
                 };
                 if p.extension().is_none() {
                     p.set_extension("oniri");
@@ -201,13 +246,18 @@ impl OniriApp {
                 p
             }
         };
-        match io::save_project(&path, &self.doc, self.fps, self.total_frames) {
+        self.finish_pending_edits();
+        match io::save_project(&path, &self.doc, self.fps, self.frame_range()) {
             Ok(ms) => {
-                self.ui.io.dirty_revision = self.doc.revision;
+                self.mark_saved();
                 self.status_msg = format!("Guardado {} ({:.0} ms)", file_name(&path), ms);
                 self.ui.io.current_path = Some(path);
+                true
             }
-            Err(e) => self.status_msg = format!("Error al guardar: {e}"),
+            Err(e) => {
+                self.status_msg = format!("Error al guardar: {e}");
+                false
+            }
         }
     }
 
@@ -220,11 +270,13 @@ impl OniriApp {
             .as_ref()
             .and_then(|p| p.file_stem())
             .map(|s| s.to_string_lossy().into_owned())
+            .or_else(|| self.ui.session.doc_name.as_deref().map(safe_stem).filter(|s| !s.is_empty()))
             .unwrap_or_else(|| "frame".into());
-        match io::export_png_sequence(&dir, &base, &mut self.doc, self.total_frames) {
+        let range = self.frame_range();
+        match io::export_png_sequence(&dir, &base, &mut self.doc, range) {
             Ok(ms) => {
-                self.canvas_texture = None;
-                self.status_msg = format!("Exportados {} PNG en {} ({:.0} ms)", self.total_frames, dir.display(), ms);
+                self.canvas_texture.reset();
+                self.status_msg = format!("Exportados {} PNG en {} ({:.0} ms)", range.count(), dir.display(), ms);
             }
             Err(e) => self.status_msg = format!("Error al exportar: {e}"),
         }
@@ -237,12 +289,55 @@ impl OniriApp {
         if path.extension().is_none() {
             path.set_extension("gif");
         }
-        match io::export_gif(&path, &mut self.doc, self.total_frames, self.fps) {
+        let range = self.frame_range();
+        match io::export_gif(&path, &mut self.doc, range, self.fps) {
             Ok(ms) => {
-                self.canvas_texture = None;
+                self.canvas_texture.reset();
                 self.status_msg = format!("GIF exportado {} ({:.0} ms)", file_name(&path), ms);
             }
             Err(e) => self.status_msg = format!("Error al exportar GIF: {e}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn app() -> OniriApp {
+        OniriApp::new(None, crate::appearance::Appearance::default())
+    }
+
+    #[test]
+    fn finished_import_replaces_a_clean_document() {
+        let (mut a, ctx) = (app(), egui::Context::default());
+        a.ui.io.current_path = Some("viejo.oniri".into());
+        a.ui.io.clip_job = Some(ClipJob::finished(Document::new(40, 20)));
+        a.io_poll_clip(&ctx);
+        assert_eq!((a.doc.width, a.total_frames, a.fps), (40, 1, 24));
+        assert!(a.ui.io.current_path.is_none() && a.ui.io.clip_job.is_none() && !a.has_unsaved_changes());
+    }
+
+    #[test]
+    fn finished_import_never_overwrites_new_edits_silently() {
+        let (mut a, ctx) = (app(), egui::Context::default());
+        a.ui.io.clip_job = Some(ClipJob::finished(Document::new(40, 20)));
+        a.doc.add_layer(false);
+        a.io_poll_clip(&ctx);
+        assert!(a.modal_open() && a.doc.width == 1920 && a.doc.layers.len() == 3);
+    }
+
+    #[test]
+    fn opening_another_clip_replaces_the_running_import() {
+        let mut a = app();
+        a.ui.io.clip_job = Some(ClipJob::dummy());
+        a.io_open_clip(Some("otro.clip".into()));
+        assert_eq!(a.ui.io.clip_job.as_ref().unwrap().name, "otro.clip");
+        assert!(a.status_msg.contains("otro.clip"));
+    }
+
+    #[test]
+    fn file_name_suggestion_is_safe() {
+        assert_eq!(safe_stem(" a/b:c*?. "), "a_b_c__");
     }
 }

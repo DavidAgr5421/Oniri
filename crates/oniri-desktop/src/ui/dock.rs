@@ -11,6 +11,9 @@ const HEADER_H: f32 = 28.0;
 const PREVIEW_W: u32 = 240;
 const PREVIEW_H: u32 = 56;
 const COLOR_BODY_H: f32 = 300.0;
+/// Alto mínimo reservado a "Propiedad de herramienta" (el resto se alcanza con scroll).
+const PROPS_MIN_H: f32 = 140.0;
+const SUBTOOLS_MIN_H: f32 = 70.0;
 const GROUPS: [&str; 9] = ["Todas", "Pluma", "Lápiz", "Acuar.", "Tinta", "Aeróg.", "Goma", "Gruesa", "Decor."];
 const ALL_PRESETS: [BrushPreset; 37] = BrushPreset::ALL;
 const QUICK_SIZES: [f32; 8] = [3.0, 5.0, 8.0, 12.0, 18.0, 28.0, 45.0, 70.0];
@@ -20,8 +23,8 @@ const HARDNESS: [f32; 5] = [0.1, 0.35, 0.6, 0.8, 1.0];
 pub(crate) struct DockUi {
     // TODO: enlazar con rail (`self.ui.rail.dock_open`) cuando exista ese campo.
     pub open: bool,
-    /// Alto de la sección de subherramientas (70..400).
-    pub subtools_h: f32,
+    /// Alto de las subherramientas elegido con el divisor; `None` = proporcional a la ventana.
+    pub subtools_h: Option<f32>,
     /// Grupo activo de pestañas (índice en GROUPS).
     pub group: usize,
     preview_sig: u64,
@@ -33,7 +36,7 @@ impl Default for DockUi {
     fn default() -> Self {
         Self {
             open: true,
-            subtools_h: 140.0,
+            subtools_h: None,
             group: 0,
             preview_sig: 0,
             preview_tex: None,
@@ -44,6 +47,25 @@ impl Default for DockUi {
 
 fn in_group(group: usize, p: BrushPreset) -> bool {
     group == 0 || p.group() == BrushGroup::ALL[(group - 1).min(7)]
+}
+
+/// Pestaña que debe mostrarse con el preset `p`: se conserva la actual si ya lo contiene
+/// (incluida "Todas"); si no, la de su grupo.
+fn group_for(current: usize, p: BrushPreset) -> usize {
+    if in_group(current, p) {
+        current
+    } else {
+        BrushGroup::ALL.iter().position(|g| *g == p.group()).map_or(0, |i| i + 1)
+    }
+}
+
+/// Reparto vertical del dock para un alto disponible: (alto del bloque de color,
+/// alto automático de subherramientas, máximo que admite el divisor).
+fn dock_heights(avail: f32) -> (f32, f32, f32) {
+    let color = (HEADER_H + COLOR_BODY_H).min(avail * 0.36);
+    let max = (avail - color - PROPS_MIN_H).max(SUBTOOLS_MIN_H);
+    let auto = (avail * 0.42).clamp(220.0, 400.0).min(max);
+    (color, auto, max)
 }
 
 fn preset_icon(p: BrushPreset) -> Icon {
@@ -143,10 +165,11 @@ pub(super) fn value_row(ui: &mut Ui, label: &str, value: impl FnOnce(&mut Ui)) {
     });
 }
 
-fn sig_of(s: &BrushSettings, c: [f32; 3]) -> u64 {
+fn sig_of(s: &BrushSettings, c: [f32; 3], transparent: bool) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     s.preset.hash(&mut h);
+    transparent.hash(&mut h);
     format!("{:?}", s.params).hash(&mut h);
     for f in c {
         f.to_bits().hash(&mut h);
@@ -155,11 +178,12 @@ fn sig_of(s: &BrushSettings, c: [f32; 3]) -> u64 {
 }
 
 /// Pinta una curva en S con el motor real y la compone sobre papel blanco.
-fn render_preview(buf: &mut Vec<u8>, s: &BrushSettings, color: [f32; 3]) -> egui::ColorImage {
+fn render_preview(buf: &mut Vec<u8>, s: &BrushSettings, color: [f32; 3], transparent: bool) -> egui::ColorImage {
     let (w, h) = (PREVIEW_W, PREVIEW_H);
     buf.clear();
     buf.resize((w * h * 4) as usize, 0);
-    if s.preset.is_eraser() {
+    let erase = s.preset.is_eraser() || transparent;
+    if erase {
         // El borrador necesita algo que borrar: pre-rellena con gris y borra una curva.
         for px in buf.chunks_exact_mut(4) {
             px.copy_from_slice(&[0x8E, 0x8A, 0xA8, 255]);
@@ -189,7 +213,7 @@ fn render_preview(buf: &mut Vec<u8>, s: &BrushSettings, color: [f32; 3]) -> egui
             }
         };
         let pts: Vec<(Pos2, f32)> = (0..=n).map(|i| { let t = i as f32 / n as f32; (pt(t), press(t)) }).collect();
-        render_polyline(&mut canvas, &ps.params, col, s.preset.is_eraser(), &pts);
+        render_polyline(&mut canvas, &ps.params, col, erase, &pts);
     }
     let mut rgb = Vec::with_capacity((w * h * 3) as usize);
     for px in buf.chunks_exact(4) {
@@ -202,6 +226,11 @@ fn render_preview(buf: &mut Vec<u8>, s: &BrushSettings, color: [f32; 3]) -> egui
 }
 
 impl OniriApp {
+    /// La pestaña de grupo sigue a la herramienta elegida por atajo o desde el riel.
+    pub(crate) fn follow_dock_group(&mut self) {
+        self.ui.dock.group = group_for(self.ui.dock.group, self.brush_settings.preset);
+    }
+
     pub(crate) fn left_dock(&mut self, ctx: &egui::Context) {
         if !self.ui.rail.dock_open {
             return;
@@ -217,7 +246,7 @@ impl OniriApp {
             .show(ctx, |ui| {
                 ui.spacing_mut().item_spacing = Vec2::ZERO;
                 let avail = ui.available_height();
-                let color_h = (HEADER_H + COLOR_BODY_H).min(avail * 0.65);
+                let (color_h, auto_h, max_h) = dock_heights(avail);
                 egui::TopBottomPanel::bottom("dock_color")
                     .resizable(false)
                     .exact_height(color_h)
@@ -231,16 +260,16 @@ impl OniriApp {
                             .show(ui, |ui| self.color_section(ui));
                     });
                 egui::CentralPanel::default().frame(egui::Frame::NONE).show_inside(ui, |ui| {
-                    self.subtools_section(ui);
+                    let h = self.ui.dock.subtools_h.unwrap_or(auto_h).clamp(SUBTOOLS_MIN_H, max_h);
+                    self.subtools_section(ui, h, max_h);
                     self.properties_section(ui);
                 });
             });
         self.sync_panel_size(PanelDim::LeftDock, out.response.rect.width());
     }
 
-    fn subtools_section(&mut self, ui: &mut Ui) {
+    fn subtools_section(&mut self, ui: &mut Ui, h: f32, max_h: f32) {
         let w = ui.available_width();
-        let h = self.ui.dock.subtools_h.clamp(70.0, 400.0);
         ui.allocate_ui_with_layout(Vec2::new(w, h), Layout::top_down(Align::Min), |ui| {
             ui.set_clip_rect(ui.max_rect().intersect(ui.clip_rect()));
             ui.spacing_mut().item_spacing = Vec2::ZERO;
@@ -377,7 +406,7 @@ impl OniriApp {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
             }
             if sresp.dragged() {
-                self.ui.dock.subtools_h = (h + sresp.drag_delta().y).clamp(70.0, 400.0);
+                self.ui.dock.subtools_h = Some((h + sresp.drag_delta().y).clamp(SUBTOOLS_MIN_H, max_h));
             }
             let line = if sresp.hovered() || sresp.dragged() { pal::ACTIVE_BORDER() } else { pal::BORDER() };
             ui.painter().hline(srect.x_range(), srect.center().y, Stroke::new(1.0_f32, line));
@@ -535,6 +564,9 @@ impl OniriApp {
                     } else if self.tool_mode == ToolMode::Text {
                         self.text_properties(ui);
                     } else {
+                        if self.ink_transparent() {
+                            ui.label(egui::RichText::new("Modo transparente: el trazo borra (C para volver al color)").size(11.0).color(pal::HIGHLIGHT()));
+                        }
                         self.stroke_preview(ui);
                         self.property_controls(ui);
                     }
@@ -543,10 +575,11 @@ impl OniriApp {
     }
 
     fn stroke_preview(&mut self, ui: &mut Ui) {
-        let sig = sig_of(&self.brush_settings, self.brush_color);
+        let transparent = self.ink_transparent();
+        let sig = sig_of(&self.brush_settings, self.brush_color, transparent);
         let dock = &mut self.ui.dock;
         if dock.preview_tex.is_none() || dock.preview_sig != sig {
-            let img = render_preview(&mut dock.preview_buf, &self.brush_settings, self.brush_color);
+            let img = render_preview(&mut dock.preview_buf, &self.brush_settings, self.brush_color, transparent);
             match &mut dock.preview_tex {
                 Some(t) => t.set(img, egui::TextureOptions::LINEAR),
                 None => {
@@ -707,6 +740,34 @@ impl OniriApp {
         if ui.checkbox(&mut pf, egui::RichText::new("Opacidad por presión").size(11.0).color(pal::TEXT_DIM())).changed() {
             s.flow_fx.pressure = pf.then(crate::brush_engine::Curve::linear);
         }
+        if ui.small_button("Lápiz y tableta…").on_hover_text("Presión, inclinación y borrador del lápiz").clicked() {
+            self.open_pen_dialog();
+        }
         self.brush_advanced_controls(ui);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dock_heights_leave_room_for_everything() {
+        for avail in [500.0_f32, 600.0, 750.0, 1000.0, 1400.0] {
+            let (color, auto, max) = dock_heights(avail);
+            assert!(color >= 150.0 && auto <= max && auto >= 170.0, "{avail}: {color} {auto} {max}");
+            assert!(avail - color - auto >= PROPS_MIN_H - 0.01, "{avail}");
+        }
+    }
+
+    #[test]
+    fn dock_group_follows_preset() {
+        // "Todas" y la pestaña que ya contiene el preset se conservan.
+        assert_eq!(group_for(0, BrushPreset::GPen), 0);
+        assert_eq!(group_for(1, BrushPreset::GPen), 1);
+        // Desde Decoración, B / E / P vuelven al grupo del preset.
+        assert_eq!(group_for(8, BrushPreset::GPen), 1);
+        assert_eq!(group_for(8, BrushPreset::HardEraser), 6);
+        assert_eq!(group_for(8, BrushPreset::Airbrush), 5);
     }
 }

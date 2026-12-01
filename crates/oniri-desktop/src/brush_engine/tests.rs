@@ -159,6 +159,26 @@ fn presets_roundtrip_serde() {
 }
 
 #[test]
+fn pens_have_no_initial_taper() {
+    use crate::brush::BrushPreset as P;
+    let pens = [
+        (P::GPen, 0.3),
+        (P::MaruPen, 0.3),
+        (P::TexturedPen, 0.3),
+        (P::Calligraphy, 0.3),
+        (P::RealGPen, 0.25),
+        (P::NibPen, 0.2),
+        (P::RoughPen, 0.3),
+    ];
+    for (pr, taper_min) in pens {
+        let p = presets::params_for(pr);
+        assert_eq!(p.taper_start, 0.0, "{pr:?}");
+        // Se conserva para cuando el usuario active el afinado.
+        assert_eq!(p.taper_min, taper_min, "{pr:?}");
+    }
+}
+
+#[test]
 fn symmetric_lane_paints_mirror() {
     let p = BrushParams { size: 10.0, ..BrushParams::default() };
     let mut buf = canvas_buf([0; 4]);

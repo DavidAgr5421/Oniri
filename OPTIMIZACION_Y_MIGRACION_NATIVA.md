@@ -128,6 +128,13 @@ No empezamos de cero. La lógica más compleja y crítica de Oniri ya reside en 
 2. Diálogos nativos de archivo vía `rfd` para abrir imágenes y exportar PNGs.
 3. Siguiente: Exportador nativo de animación completa a GIF / secuencia PNG numerada.
 
+#### Recuperación de la Fase 5 local (compila y pasa los tests; falta prueba a mano)
+- Color transparente (`C`), intercambio de colores (`X`), atajos `P` y `D`.
+- Tamaño de pincel con `Ctrl+Alt+arrastrar` y cursor de doble contorno según la forma de la punta.
+- Plumas sin afinado inicial y correcciones del estabilizador.
+- Frames negativos (pre-roll) en la línea de tiempo.
+- Detalle y verificación pendiente: `PLAN_RECUPERACION_FASE5.md`.
+
 
 ---
 

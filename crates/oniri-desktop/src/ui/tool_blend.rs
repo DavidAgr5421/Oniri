@@ -93,6 +93,10 @@ impl Default for BlendUi {
 }
 
 impl BlendUi {
+    /// Al cambiar de documento: el origen del tampón apuntaba al anterior.
+    pub(super) fn reset_document(&mut self) {
+        (self.clone_src, self.clone_offset) = (None, None);
+    }
     fn idx(&self) -> usize {
         BlendTool::ALL.iter().position(|t| *t == self.tool).unwrap_or(0)
     }
@@ -120,7 +124,7 @@ impl BlendUi {
             ..BrushParams::default()
         };
         if self.tool == BlendTool::MixerTex {
-            p.texture = TextureParams { enabled: true, kind: PaperKind::Canvas, scale: 1.0, density: 0.7, contrast: 0.0, brightness: 0.0, reverse: false, per_stroke: false };
+            p.texture = TextureParams { enabled: true, mode: Default::default(), kind: PaperKind::Canvas, scale: 1.0, density: 0.7, contrast: 0.0, brightness: 0.0, reverse: false, per_stroke: false };
         }
         p
     }
@@ -168,7 +172,8 @@ impl OniriApp {
     /// mezcla de color del pincel y devuelve `None`.
     pub(crate) fn blend_stroke_setup(&mut self, pos: Pos2) -> Option<BrushParams> {
         if self.tool_mode != ToolMode::Blend {
-            let mix_ok = !self.brush_settings.preset.is_eraser() && !self.doc.editing_mask();
+            // Sin mezcla de color al borrar (goma o transparente) ni sobre máscara.
+            let mix_ok = !self.brush_settings.preset.is_eraser() && !self.ink_transparent() && !self.doc.editing_mask();
             let hook = if mix_ok { mix::color_hook(&self.brush_settings.params) } else { None };
             let eng = &mut self.stroke_tracker.engine;
             eng.replace = false;

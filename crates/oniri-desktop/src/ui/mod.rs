@@ -8,6 +8,7 @@ mod color;
 mod dock;
 mod edit_menu;
 mod filters;
+mod guides;
 mod io_ui;
 mod tool_gradient;
 mod tool_ruler;
@@ -21,7 +22,10 @@ mod tool_shape;
 mod tool_transform;
 mod layers;
 mod menubar;
+mod new_doc;
+mod pen_settings;
 mod rail;
+mod session;
 mod timeline;
 mod titlebar;
 
@@ -49,6 +53,9 @@ pub(crate) struct UiState {
     pub canvas: canvas_ui::CanvasUi,
     pub appearance: appearance_ui::AppearanceUi,
     pub titlebar: titlebar::TitlebarUi,
+    pub pen: pen_settings::PenUi,
+    pub session: session::SessionUi,
+    pub new_doc: new_doc::NewDocUi,
 }
 
 pub(crate) use appearance_ui::PanelDim;

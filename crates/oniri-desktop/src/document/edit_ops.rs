@@ -195,6 +195,17 @@ impl Document {
         let sel = self.selection.take();
         let r = self.lift_for_transform();
         self.selection = sel;
+        // La capa de lienzo solo recorta lo visible: el flotante lleva la imagen completa (aunque
+        // se salga del lienzo) para que se pueda mover y escalar antes de confirmar.
+        if r.is_ok() {
+            if let Some(f) = self.floating.as_mut() {
+                f.rgba = clip.rgba;
+                f.w = clip.w;
+                f.h = clip.h;
+                f.origin = [ox as f32, oy as f32];
+                f.rev = f.rev.wrapping_add(1);
+            }
+        }
         r
     }
 
@@ -409,6 +420,50 @@ mod tests {
         assert_eq!(px(&d, 20, 20)[3], 0);
         // La capa original conserva su dibujo.
         assert_eq!(d.layers[d.active - 1].surface(1).unwrap().pixel(11, 11), RED);
+    }
+
+    fn oversized_clip(d: &mut Document, w: u32, h: u32, c: [u8; 4]) {
+        d.set_clipboard_image(c.repeat((w * h) as usize), w, h);
+    }
+
+    #[test]
+    fn oversized_paste_keeps_whole_image_after_scale_and_commit() {
+        let mut d = Document::new(64, 64);
+        oversized_clip(&mut d, 100, 100, RED); // centrada: origen (-18, -18)
+        let n = d.layers.len();
+        d.paste().unwrap();
+        let f = d.floating().unwrap();
+        assert_eq!((f.w, f.h, f.origin), (100, 100, [-18.0, -18.0]));
+        // Escala a la mitad alrededor del centro: ocupa [7, 57) del lienzo.
+        d.commit_transform(XForm { sx: 0.5, sy: 0.5, ..XForm::default() }, ResampleMode::Nearest);
+        assert!(!d.is_transforming());
+        for y in 7..57 {
+            for x in 7..57 {
+                assert_eq!(px(&d, x, y), RED, "({x},{y})");
+            }
+        }
+        assert_eq!(px(&d, 6, 6)[3], 0);
+        assert_eq!(px(&d, 57, 57)[3], 0);
+        // Deshacer la transformación (un solo paso) vuelve al pegado; deshacer el pegado la quita.
+        assert!(d.undo());
+        assert_eq!(px(&d, 20, 20), RED);
+        assert!(d.undo());
+        assert_eq!(d.layers.len(), n);
+    }
+
+    #[test]
+    fn oversized_paste_cancel_keeps_clipboard_whole() {
+        let mut d = Document::new(64, 64);
+        oversized_clip(&mut d, 100, 100, RED);
+        let n = d.layers.len();
+        d.paste().unwrap();
+        d.cancel_transform();
+        assert!(!d.is_transforming());
+        assert_eq!(d.layers.len(), n + 1);
+        // La parte visible vuelve a su sitio y el portapapeles conserva la imagen completa.
+        assert_eq!(px(&d, 0, 0), RED);
+        assert_eq!(px(&d, 63, 63), RED);
+        assert_eq!(d.clipboard_image().map(|c| (c.w, c.h)), Some((100, 100)));
     }
 
     #[test]

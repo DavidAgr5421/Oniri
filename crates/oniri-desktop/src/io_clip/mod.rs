@@ -24,7 +24,7 @@
 mod binc;
 mod container;
 
-use crate::document::{BlendMode, Cel, Document, Layer};
+use crate::document::{check_load_size, BlendMode, Cel, DocMeta, Document, Layer, MIN_START_FRAME};
 use crate::tiles::{new_tile, PackedSurface, Tile, TiledSurface, TILE};
 use container::{block_to_rgba, parse_blocks, BlockRec, Container, OffAttr, BLOCK};
 use rayon::prelude::*;
@@ -67,8 +67,11 @@ pub struct ImportReport {
     pub canvas_height: u32,
     pub dpi: f64,
     pub fps: u32,
+    /// Primer frame de la línea de tiempo importada (< 1 si hay cels en pre-roll).
+    pub start_frame: i32,
+    /// Último frame.
     pub total_frames: i32,
-    /// Frame (1-based) en el que estaba CSP al guardar.
+    /// Frame en el que estaba CSP al guardar (el 1 es el inicio del clip de CSP).
     pub current_frame: i32,
     /// Capas raster importadas (sin contar cels).
     pub layers: u32,
@@ -951,10 +954,11 @@ impl Asm<'_> {
                 ));
             }
         }
-        // Las claves anteriores al frame 1 colapsan en el frame 1 (gana la última); luego se quitan
-        // vacíos iniciales y claves repetidas (mismo invariante que `Layer::normalize_exposure`).
+        // Las claves <= 0 se conservan como pre-roll. Las anteriores a `MIN_START_FRAME` colapsan
+        // en ese límite (gana la última, es decir, la vigente ahí); luego se quitan vacíos
+        // iniciales y claves repetidas (mismo invariante que `Layer::normalize_exposure`).
         for (f, v) in raw {
-            l.exposure.insert(f.max(1), v);
+            l.exposure.insert(f.max(MIN_START_FRAME), v);
         }
         let mut prev: Option<Option<u32>> = None;
         let mut remove = Vec::new();
@@ -976,7 +980,7 @@ impl Asm<'_> {
 // ---------------------------------------------------------------------------------------------
 
 /// Abre un `.clip` (mapeado en memoria) y lo convierte en un `Document` de Oniri.
-/// Devuelve `(documento, fps, total_frames, informe)`.
+/// Devuelve `(documento, fps, último frame, informe)`; el primer frame va en `informe.start_frame`.
 pub fn import_clip(path: &Path, progress: &dyn Fn(f32)) -> Result<(Document, u32, i32, ImportReport), String> {
     let file = std::fs::File::open(path).map_err(|e| format!("abrir: {e}"))?;
     // SAFETY: solo lectura; si otro proceso trunca el archivo durante la importación, falla el acceso.
@@ -1014,10 +1018,9 @@ pub fn import_clip_bytes(data: &[u8], name: &str, progress: &dyn Fn(f32)) -> Res
         }
     };
     let (cw, ch) = (px(canvas.real("CanvasWidth")).round() as i64, px(canvas.real("CanvasHeight")).round() as i64);
-    if cw <= 0 || ch <= 0 || cw > 16384 || ch > 16384 {
-        return Err(format!("tamaño de lienzo no soportado: {cw}×{ch}"));
-    }
-    let (w, h) = (cw as u32, ch as u32);
+    // Fuera de `u32` (o negativo) queda en 0, que la comprobación común rechaza.
+    let (w, h) = (u32::try_from(cw).unwrap_or(0), u32::try_from(ch).unwrap_or(0));
+    check_load_size(w, h).map_err(|e| format!("tamaño de lienzo no soportado: {cw}×{ch} ({e})"))?;
     report.canvas_width = w;
     report.canvas_height = h;
     report.dpi = dpi;
@@ -1113,10 +1116,24 @@ pub fn import_clip_bytes(data: &[u8], name: &str, progress: &dyn Fn(f32)) -> Res
         total = out.iter().map(|l| l.exposure.keys().next_back().copied().unwrap_or(1)).max().unwrap_or(1);
     }
     let total = total.max(1);
-    let frame = ((cur_f - start_f).round() as i32 + 1).clamp(1, total);
+    // Inicio de la línea de tiempo: 1, o antes si algún cel se expone en frames <= 0.
+    let preroll = out
+        .iter()
+        .flat_map(|l| l.exposure.iter())
+        .filter(|(_, v)| v.is_some())
+        .map(|(k, _)| *k)
+        .min()
+        .unwrap_or(1)
+        .clamp(MIN_START_FRAME, 1);
+    let frame = ((cur_f - start_f).round() as i32 + 1).clamp(preroll, total);
     let active = out.iter().rposition(|l| !l.folder && l.paper.is_none()).unwrap_or(0);
-    let doc = Document::from_layers(w, h, out, active, frame);
+    let mut doc = Document::from_layers(w, h, out, active, frame);
+    // Sin resolución en el archivo queda la predeterminada (`dpi` se había forzado a >= 1).
+    if canvas.real("CanvasResolution") >= 1.0 {
+        doc.set_meta(DocMeta { dpi: dpi as f32, ..DocMeta::default() });
+    }
     report.fps = fps;
+    report.start_frame = preroll;
     report.total_frames = total;
     report.current_frame = frame;
     report.tiles_allocated = doc.layers.iter().map(|l| l.allocated_tiles() as u64).sum();

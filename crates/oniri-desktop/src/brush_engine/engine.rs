@@ -149,6 +149,7 @@ pub fn edge_coverage(radius: f32, dist: f32, aa: f32, soft: f32) -> f32 {
 }
 
 struct TexDab<'a> {
+    mode: super::params::TextureMode,
     tex: &'a super::texture::PaperTex,
     scale: f32,
     lut: &'a [f32; 256],
@@ -206,7 +207,10 @@ fn stamp_shape<F: Fn(f32, f32) -> f32>(
                     }
                     if let Some(td) = tex {
                         let m = td.lut[td.tex.sample(x, y, td.scale) as usize];
-                        c *= 1.0 - td.density * (1.0 - m);
+                        c = td.mode.apply(c, td.density, m);
+                        if c <= 0.002 {
+                            continue;
+                        }
                     }
                     if let Some(d) = dual {
                         let n = TIP_N as i32;
@@ -301,6 +305,8 @@ pub struct StrokeEngine {
     lanes: Vec<Lane>,
     /// Inclinación 0..1 del lápiz (0 si el dispositivo no la informa).
     pub tilt: f32,
+    /// Dirección de la inclinación en el documento (radianes); solo cuenta si `tilt` lo permite.
+    pub azimuth: f32,
     tip_counter: usize,
     stroke_jitter: [f32; 3],
     dirty: Option<Rect>,
@@ -333,6 +339,7 @@ impl StrokeEngine {
             lane: Lane::default(),
             lanes: Vec::new(),
             tilt: 0.0,
+            azimuth: 0.0,
             tip_counter: 0,
             stroke_jitter: [0.0; 3],
             dirty: None,
@@ -491,6 +498,7 @@ impl StrokeEngine {
     fn cfg(&self) -> CompositeCfg<'_> {
         let t = &self.p.texture;
         let tex = (t.enabled && t.per_stroke).then(|| TexComp {
+            mode: t.mode,
             tex: paper_texture(t.kind),
             scale: t.scale.max(0.05),
             lut: &self.lut,
@@ -550,12 +558,14 @@ impl StrokeEngine {
         let tex_density = p.texture.density * p.texture_fx.factor(&inp, self.rng.next_f32());
         let rot_rand = if p.tip.random_rotation > 0.0 { self.rng.signed() * p.tip.random_rotation * std::f32::consts::PI } else { 0.0 };
         let follow = p.tip.follow_direction && self.lane.have_dir;
-        let mut angle = p.tip.rotation.to_radians() + rot_rand + if follow { self.lane.dir_angle } else { 0.0 };
+        let tilt_angle = if p.tip.follow_tilt && self.tilt > crate::pen::TILT_MIN { self.azimuth } else { 0.0 };
+        let mut angle = p.tip.rotation.to_radians() + rot_rand + if follow { self.lane.dir_angle } else { 0.0 } + tilt_angle;
         let step = if p.deco.ribbon.is_some() { RIBBON_STEP } else { p.step_px(diameter) };
         let spray = p.spray.clone();
         let hardness = p.hardness.clamp(0.0, 1.0);
         let texture_on = p.texture.enabled && !p.texture.per_stroke;
         let (tex_kind, tex_scale) = (p.texture.kind, p.texture.scale.max(0.05));
+        let tex_mode = p.texture.mode;
         let dual = p.dual.clone();
         let opacity = self.opacity();
         let spray_density = p.spray.density * p.spray_density_fx.factor(&inp, self.rng.next_f32());
@@ -617,7 +627,7 @@ impl StrokeEngine {
 
         let const_color = !has_hook && (!jit.is_active() || jit.per_stroke);
         let lut = self.lut;
-        let tex = texture_on.then(|| TexDab { tex: paper_texture(tex_kind), scale: tex_scale, lut: &lut, density: tex_density.clamp(0.0, 1.0) });
+        let tex = texture_on.then(|| TexDab { mode: tex_mode, tex: paper_texture(tex_kind), scale: tex_scale, lut: &lut, density: tex_density.clamp(0.0, 1.0) });
         let dual_dab = dual.enabled.then(|| DualDab {
             img: tip_image(dual.tip),
             k: TIP_N as f32 / dual.size.max(2.0),

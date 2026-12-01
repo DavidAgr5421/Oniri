@@ -361,6 +361,14 @@ fn generate(t: PatternTip) -> TipImage {
 
 static PATTERNS: OnceLock<Vec<TipImage>> = OnceLock::new();
 
+static PATTERN_OUTLINES: [OnceLock<Vec<Vec<[f32; 2]>>>; PatternTip::ALL.len()] = [const { OnceLock::new() }; PatternTip::ALL.len()];
+
+/// Silueta de la punta de patrón, para el cursor (calculada solo para las que se usan).
+pub fn pattern_outline(t: PatternTip) -> &'static [Vec<[f32; 2]>] {
+    let i = PatternTip::ALL.iter().position(|p| *p == t).unwrap_or(0);
+    PATTERN_OUTLINES[i].get_or_init(|| super::outline::trace(pattern_image(t)))
+}
+
 /// Imagen de la punta de patrón (generada y cacheada la primera vez).
 pub fn pattern_image(t: PatternTip) -> &'static TipImage {
     let all = PATTERNS.get_or_init(|| PatternTip::ALL.iter().map(|t| generate(*t)).collect());

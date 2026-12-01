@@ -24,6 +24,13 @@ pub(crate) struct GradientUi {
     tex: Option<egui::TextureHandle>,
 }
 
+impl GradientUi {
+    /// Al cambiar de documento (se conservan las preferencias).
+    pub(super) fn reset_document(&mut self) {
+        (self.start, self.tex) = (None, None);
+    }
+}
+
 impl Default for GradientUi {
     fn default() -> Self {
         Self {

@@ -30,6 +30,13 @@ pub(crate) struct TextUi {
     filter: String,
 }
 
+impl TextUi {
+    /// Al cambiar de documento (se conservan las preferencias).
+    pub(super) fn reset_document(&mut self) {
+        self.edit = None;
+    }
+}
+
 impl Default for TextUi {
     fn default() -> Self {
         Self { cur: TextData::default(), edit: None, own_color: false, filter: String::new() }
@@ -118,7 +125,7 @@ impl OniriApp {
     }
 
     /// Confirma la edición: un único paso de historial.
-    fn text_commit(&mut self) {
+    pub(super) fn text_commit(&mut self) {
         let Some(e) = self.ui.text.edit.take() else { return };
         if let Some(id) = e.layer_id {
             if e.created {

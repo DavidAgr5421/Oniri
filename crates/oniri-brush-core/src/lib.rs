@@ -1633,6 +1633,89 @@ mod tests {
         // Flush tail
         let tail_count = stab.flush_tail();
         assert_eq!(tail_count, 2);
+        // Un segundo remate no repite nada.
+        assert_eq!(stab.flush_tail(), 0);
+    }
+
+    /// Copia los puntos emitidos por la última llamada al estabilizador.
+    fn stab_points(stab: &StrokeStabilizerCore) -> Vec<[f32; 3]> {
+        let raw = unsafe { std::slice::from_raw_parts(stab.get_emitted_ptr(), stab.get_emitted_len()) };
+        raw.chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect()
+    }
+
+    #[test]
+    fn test_stabilizer_zero_is_passthrough() {
+        let mut stab = StrokeStabilizerCore::new();
+        stab.begin_stroke(10.0, 10.0, 0.5);
+        for s in [[12.0, 11.0, 0.6], [40.0, 25.0, 0.9], [41.0, 60.0, 0.2]] {
+            assert_eq!(stab.add_raw_point(s[0], s[1], s[2], 0.0, true), 1);
+            assert_eq!(stab_points(&stab), vec![s]);
+        }
+        // El umbral de distancia se mantiene.
+        assert_eq!(stab.add_raw_point(41.02, 60.0, 0.2, 0.0, true), 0);
+        assert_eq!(stab.flush_tail(), 0);
+
+        // Al activar la estabilización a mitad de trazo, se continúa desde el último punto.
+        assert!(stab.add_raw_point(51.0, 60.0, 0.2, 5.0, true) > 0);
+        let first = stab_points(&stab)[0];
+        assert!(first[0] >= 41.0 && first[0] < 43.0 && (first[1] - 60.0).abs() < 1e-3, "{first:?}");
+        assert!(stab.flush_tail() > 0);
+        assert_eq!(stab_points(&stab).last().unwrap()[0], 51.0);
+    }
+
+    #[test]
+    fn test_stabilizer_tail_reaches_raw_point_without_jumps() {
+        for amount in [5.0f32, 40.0] {
+            let mut stab = StrokeStabilizerCore::new();
+            stab.begin_stroke(0.0, 0.0, 0.2);
+            let mut end = [0.0f32, 0.0, 0.2];
+            for i in 1..=10 {
+                stab.add_raw_point(i as f32 * 10.0, 0.0, 0.2 + i as f32 * 0.05, amount, true);
+                end = *stab_points(&stab).last().unwrap();
+            }
+            let n = stab.flush_tail();
+            let tail = stab_points(&stab);
+            assert!(n >= 2 && n == tail.len());
+            let mut prev = end;
+            for q in &tail {
+                let step = q[0] - prev[0];
+                assert!(step > 1e-4 && step <= 12.5, "salto o duplicado ({amount}): {step}");
+                assert!(q[1].abs() < 1e-4);
+                assert!(q[2] >= prev[2] - 1e-5 && q[2] - prev[2] < 0.05, "presión: {} -> {}", prev[2], q[2]);
+                prev = *q;
+            }
+            let last = tail.last().unwrap();
+            assert_eq!([last[0], last[1]], [100.0, 0.0]);
+            assert!((last[2] - 0.7).abs() < 1e-5);
+        }
+    }
+
+    #[test]
+    fn test_stabilizer_click_and_reset() {
+        let mut stab = StrokeStabilizerCore::new();
+        stab.begin_stroke(10.0, 10.0, 0.5);
+        assert_eq!(stab.flush_tail(), 0);
+        assert_eq!(stab.add_raw_point(10.01, 10.0, 0.5, 5.0, true), 0);
+        assert_eq!(stab.flush_tail(), 0);
+
+        stab.add_raw_point(60.0, 10.0, 0.5, 5.0, true);
+        stab.begin_stroke(100.0, 100.0, 0.5);
+        assert_eq!(stab.get_emitted_len(), 0);
+        assert_eq!(stab.get_speed(), 0.0);
+        assert_eq!(stab.flush_tail(), 0);
+    }
+
+    #[test]
+    fn test_stabilizer_speed_never_smooths_more() {
+        // Con estabilización baja, base_alpha (~0.92) supera el tope rápido de 0.82.
+        let amount = 0.2f32;
+        let base_alpha = 1.0 / (1.0 + amount * 0.42);
+        let mut stab = StrokeStabilizerCore::new();
+        stab.begin_stroke(0.0, 0.0, 0.5);
+        stab.add_raw_point(200.0, 0.0, 0.5, amount, true);
+        // El primer segmento termina en el punto medio entre el inicio y el punto suavizado.
+        let end_x = stab_points(&stab).last().unwrap()[0];
+        assert!((end_x - 200.0 * base_alpha * 0.5).abs() < 1e-2, "{end_x}");
     }
 
     #[test]

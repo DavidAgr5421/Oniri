@@ -11,7 +11,13 @@ use egui::{Color32, Pos2, Rect, Sense, Stroke, Ui, Vec2};
 /// sobre un punto intermedio = quitarlo. Devuelve `true` si cambió.
 pub(crate) fn curve_editor(ui: &mut Ui, id: egui::Id, c: &mut Curve) -> bool {
     let w = ui.available_width().min(220.0);
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 70.0), Sense::click_and_drag());
+    curve_editor_sized(ui, id, c, Vec2::new(w, 70.0)).0
+}
+
+/// Como [`curve_editor`] con tamaño fijo; devuelve además el área 0..1 de la gráfica, para
+/// superponer información.
+pub(crate) fn curve_editor_sized(ui: &mut Ui, id: egui::Id, c: &mut Curve, size: Vec2) -> (bool, Rect) {
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click_and_drag());
     let p = ui.painter();
     p.rect_filled(rect, 3.0, pal::BG_INPUT());
     p.rect_stroke(rect, 3.0, Stroke::new(1.0_f32, pal::BORDER()), egui::StrokeKind::Inside);
@@ -39,6 +45,8 @@ pub(crate) fn curve_editor(ui: &mut Ui, id: egui::Id, c: &mut Curve) -> bool {
     };
     let drag_id = id.with("drag");
     if resp.drag_started() {
+        // Un arrastre que no empieza sobre un punto no debe mover el último arrastrado.
+        ui.ctx().data_mut(|dm| dm.remove::<usize>(drag_id));
         if let Some(pos) = resp.interact_pointer_pos() {
             let near = c.pts.iter().enumerate().map(|(i, q)| (i, to_s(*q).distance(pos))).min_by(|a, b| a.1.total_cmp(&b.1));
             if let Some((i, d)) = near {
@@ -82,7 +90,7 @@ pub(crate) fn curve_editor(ui: &mut Ui, id: egui::Id, c: &mut Curve) -> bool {
         }
     }
     resp.on_hover_text("Arrastra los puntos · doble clic: añadir · clic derecho: quitar");
-    changed
+    (changed, inner)
 }
 
 fn small_label(ui: &mut Ui, text: &str) {
@@ -206,12 +214,20 @@ impl OniriApp {
             });
             oniri_slider(ui, &mut s.tip.rotation, -180.0..=180.0);
             ui.checkbox(&mut s.tip.follow_direction, egui::RichText::new("Seguir la dirección del trazo").size(11.0).color(pal::TEXT_DIM()));
+            ui.checkbox(&mut s.tip.follow_tilt, egui::RichText::new("Ángulo según la inclinación del lápiz").size(11.0).color(pal::TEXT_DIM()));
             pct_slider(ui, "Rotación aleatoria", &mut s.tip.random_rotation, 0.0, 1.0);
         });
 
         egui::CollapsingHeader::new(egui::RichText::new("Textura").size(11.5)).id_salt("bp_tex").default_open(false).show(ui, |ui| {
             ui.checkbox(&mut s.texture.enabled, egui::RichText::new("Usar textura de papel").size(11.0).color(pal::TEXT_DIM()));
             if s.texture.enabled {
+                value_row(ui, "Modo", |ui| {
+                    egui::ComboBox::from_id_salt("tex_mode").selected_text(s.texture.mode.name()).show_ui(ui, |ui| {
+                        for m in crate::brush_engine::TextureMode::ALL {
+                            ui.selectable_value(&mut s.texture.mode, m, m.name());
+                        }
+                    });
+                });
                 value_row(ui, "Material", |ui| {
                     egui::ComboBox::from_id_salt("tex_kind").selected_text(s.texture.kind.name()).show_ui(ui, |ui| {
                         for k in PaperKind::ALL {

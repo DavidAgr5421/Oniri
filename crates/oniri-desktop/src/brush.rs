@@ -113,7 +113,7 @@ impl BrushPreset {
             Self::GPen => "Plumilla G (Inking)",
             Self::MaruPen => "Plumilla Maru (Detalle)",
             Self::TexturedPen => "Plumilla Rugosa (Gasa)",
-            Self::Calligraphy => "Caligráfico (Cincel 45°)",
+            Self::Calligraphy => "Caligráfico (Plumilla 30°)",
             Self::Pencil => "Lápiz Grafito (HB)",
             Self::Airbrush => "Aerógrafo suave",
             Self::HardEraser => "Borrador Duro",

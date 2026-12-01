@@ -63,6 +63,16 @@ pub(crate) struct PendingRot {
     pub angle: f32,
 }
 
+impl ShapeUi {
+    /// Al cambiar de documento (se conservan las preferencias).
+    pub(super) fn reset_document(&mut self) {
+        (self.start, self.rot_drag, self.pending_rot, self.curve) = (None, None, None, None);
+        self.poly.clear();
+        self.spline.clear();
+        self.bez.clear();
+    }
+}
+
 impl Default for ShapeUi {
     fn default() -> Self {
         Self {

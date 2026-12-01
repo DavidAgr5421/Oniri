@@ -23,12 +23,18 @@ mod filter_ops;
 mod liquify;
 mod gradient;
 mod mask;
+mod meta;
 pub mod ruler;
 mod selection;
 mod text;
 mod transform;
 mod tree;
 pub use cel::{Cel, DEFAULT_CEL_BUDGET};
+#[allow(unused_imports)] // API para el diálogo "Nuevo"
+pub use meta::{
+    check_canvas_size, check_load_size, ColorMode, DocKind, DocMeta, NewDocSettings, PageGuides, DEFAULT_DPI, MAX_CANVAS_PIXELS, MAX_CANVAS_SIDE,
+    MAX_DPI, MAX_PAGE_DIVISIONS, MIN_CANVAS_SIDE, MIN_DPI,
+};
 pub use tree::LayerMeta;
 pub use selection::{SelPenSession, SelectMode, Selection};
 pub use gradient::{preview_rgba as gradient_preview_rgba, LUT_N, GradRepeat, GradShape, Gradient, GradientBlend, GradientPreset, Stop, StopColor};
@@ -490,8 +496,35 @@ pub struct CelSpan {
 }
 
 impl CelSpan {
+    /// Duración en frames (saturada: el último tramo de `span_at` termina en `i32::MAX`).
     pub fn len(&self) -> i32 {
-        self.end - self.start
+        self.end.saturating_sub(self.start)
+    }
+}
+
+/// Límite inferior del inicio de la línea de tiempo (frames de pre-roll: 0, -1, ...).
+pub const MIN_START_FRAME: i32 = -240;
+
+/// Rango `start..=end` de la línea de tiempo (reproducción, guardado y exportación).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FrameRange {
+    pub start: i32,
+    pub end: i32,
+}
+
+impl FrameRange {
+    /// Normaliza: `start` en `MIN_START_FRAME..=1` y `end >= 1`.
+    pub fn new(start: i32, end: i32) -> Self {
+        Self { start: start.clamp(MIN_START_FRAME, 1), end: end.max(1) }
+    }
+
+    /// Duración en frames.
+    pub fn count(&self) -> i32 {
+        self.end.saturating_sub(self.start).saturating_add(1)
+    }
+
+    pub fn frames(&self) -> std::ops::RangeInclusive<i32> {
+        self.start..=self.end
     }
 }
 
@@ -581,14 +614,15 @@ impl Layer {
             .collect()
     }
 
-    /// Tramos de exposición visibles en `1..=max_frame`.
-    pub fn spans(&self, max_frame: i32) -> Vec<CelSpan> {
+    /// Tramos de exposición visibles en `min_frame..=max_frame` (recortados a ese rango).
+    pub fn spans(&self, min_frame: i32, max_frame: i32) -> Vec<CelSpan> {
+        let limit = max_frame.saturating_add(1);
         let keys: Vec<(i32, Option<u32>)> = self.exposure.iter().map(|(k, v)| (*k, *v)).collect();
         let mut out = Vec::new();
         for (i, (start, v)) in keys.iter().enumerate() {
             let Some(cel) = v else { continue };
-            let end = keys.get(i + 1).map_or(max_frame + 1, |n| n.0);
-            let (s, e) = ((*start).max(1), end.min(max_frame + 1));
+            let end = keys.get(i + 1).map_or(limit, |n| n.0);
+            let (s, e) = ((*start).max(min_frame), end.min(limit));
             if e > s {
                 out.push(CelSpan { start: s, end: e, cel: *cel });
             }
@@ -618,9 +652,9 @@ impl Layer {
         self.surface(frame).is_some_and(|s| !s.is_empty())
     }
 
-    /// Número de tramos de cel visibles en `1..=max_frame`.
-    pub fn cel_count(&self, max_frame: i32) -> usize {
-        self.spans(max_frame).len()
+    /// Número de tramos de cel visibles en `min_frame..=max_frame`.
+    pub fn cel_count(&self, min_frame: i32, max_frame: i32) -> usize {
+        self.spans(min_frame, max_frame).len()
     }
 
     /// Crea un cel vacío (nombre = número consecutivo) y devuelve su id.
@@ -772,6 +806,7 @@ enum HistoryEntry {
         h: u32,
         layers: Vec<Layer>,
         selection: Option<Selection>,
+        geom: Box<canvas_ops::CanvasGeom>,
     },
 }
 
@@ -921,6 +956,9 @@ pub struct Document {
     liquify: Option<liquify::LiquifySession>,
     /// Contador que aumenta con cada cambio visible (para cachés de miniaturas, etc.).
     pub revision: u64,
+    /// Contador de ediciones de contenido (entradas de historial, deshacer y rehacer; la
+    /// selección no cuenta). Sirve para detectar cambios sin guardar: nunca retrocede.
+    edit_serial: u64,
     /// Portapapeles de cels (copiar / pegar en la línea de tiempo).
     cel_clipboard: Option<TiledSurface>,
     /// Presupuesto de píxeles descomprimidos de cels de animación (ver `cel.rs`).
@@ -935,6 +973,8 @@ pub struct Document {
     solo_restore: Option<Vec<(u32, bool)>>,
     /// Reglas del documento (lineal, simetría, perspectiva…): ver `ruler.rs`.
     pub rulers: ruler::RulerSet,
+    /// Tipo, resolución, modo de color y guías (ver `meta.rs`; se cambia con `set_meta`).
+    meta: DocMeta,
 }
 
 impl Document {
@@ -952,7 +992,7 @@ impl Document {
                 prev_tint: [236, 132, 170],
                 next_tint: [129, 170, 240],
             },
-            composite: vec![0u8; (width * height * 4) as usize],
+            composite: vec![0u8; width as usize * height as usize * 4],
             dirty: None,
             next_id: 1,
             undo: Vec::new(),
@@ -965,6 +1005,7 @@ impl Document {
             floating: None,
             liquify: None,
             revision: 0,
+            edit_serial: 0,
             cel_clipboard: None,
             cel_budget_bytes: cel::DEFAULT_CEL_BUDGET,
             cel_tick: 0,
@@ -972,6 +1013,7 @@ impl Document {
             clipboard: None,
             solo_restore: None,
             rulers: ruler::RulerSet::default(),
+            meta: DocMeta::default(),
         };
         let paper_id = doc.alloc_id();
         let mut paper = Layer::new(paper_id, "Papel", false);
@@ -992,7 +1034,7 @@ impl Document {
         d.active = active.min(layers.len().saturating_sub(1));
         d.layers = layers;
         tree::normalize_tree(&mut d.layers);
-        d.frame = frame.max(1);
+        d.frame = frame; // puede ser <= 0 (pre-roll); quien carga lo valida contra su rango
         d.ensure_resident();
         d.mark_all_dirty();
         d
@@ -1111,15 +1153,32 @@ impl Document {
         };
         let plan = build_plan(layers, None);
         let masks = mask_refs(layers);
-        let env = RowEnv { layers, masks: &masks, frame, onion: &onion, onion_opacity: self.onion.opacity, width: self.width };
+        let env = RowEnv {
+            layers,
+            masks: &masks,
+            frame,
+            onion: &onion,
+            onion_opacity: self.onion.opacity,
+            width: self.width,
+            color_mode: self.meta.color_mode,
+        };
         render_rows(&env, &plan, rect, &mut self.composite);
         Some(rect)
     }
 
     /// Compone `plan` en un búfer RGBA nuevo del tamaño del documento (sin papel cebolla).
+    /// Siempre en color: su resultado se convierte en píxeles de capa (combinar / acoplar).
     pub(crate) fn render_plan(&self, plan: &[Node]) -> Vec<u8> {
         let masks = mask_refs(&self.layers);
-        let env = RowEnv { layers: &self.layers, masks: &masks, frame: self.frame, onion: &[], onion_opacity: 0.0, width: self.width };
+        let env = RowEnv {
+            layers: &self.layers,
+            masks: &masks,
+            frame: self.frame,
+            onion: &[],
+            onion_opacity: 0.0,
+            width: self.width,
+            color_mode: ColorMode::Color,
+        };
         let mut buf = vec![0u8; (self.width * self.height * 4) as usize];
         render_rows(&env, plan, [0, 0, self.width, self.height], &mut buf);
         buf
@@ -1320,7 +1379,20 @@ impl Document {
         }
     }
 
+    /// Ver `edit_serial` (campo).
+    pub fn edit_serial(&self) -> u64 {
+        self.edit_serial
+    }
+
+    /// Cuenta `e` como cambio de contenido (la selección no se guarda en el proyecto).
+    fn note_edit(&mut self, e: &HistoryEntry) {
+        if !matches!(e, HistoryEntry::Selection { .. }) {
+            self.edit_serial += 1;
+        }
+    }
+
     fn push_history(&mut self, e: HistoryEntry) {
+        self.note_edit(&e);
         self.history_bytes += e.bytes();
         self.undo.push(e);
         for r in self.redo.drain(..) {
@@ -1342,6 +1414,7 @@ impl Document {
 
     pub fn undo(&mut self) -> bool {
         let Some(e) = self.undo.pop() else { return false };
+        self.note_edit(&e);
         let old = e.bytes();
         let e = self.apply_history(e, true);
         self.history_bytes = (self.history_bytes + e.bytes()).saturating_sub(old);
@@ -1352,6 +1425,7 @@ impl Document {
 
     pub fn redo(&mut self) -> bool {
         let Some(e) = self.redo.pop() else { return false };
+        self.note_edit(&e);
         let old = e.bytes();
         let e = self.apply_history(e, false);
         self.history_bytes = (self.history_bytes + e.bytes()).saturating_sub(old);
@@ -1384,7 +1458,8 @@ impl Document {
                         let l = &self.layers[idx];
                         if l.cel_at(self.frame) != Some(c) {
                             if let Some(f) = l.exposure.iter().find(|(_, v)| **v == Some(c)).map(|(f, _)| *f) {
-                                self.frame = f.max(1);
+                                // Puede caer en pre-roll oculto; la app recorta al rango visible.
+                                self.frame = f;
                                 self.mark_all_dirty();
                             }
                         }
@@ -1497,14 +1572,18 @@ impl Document {
                 self.mark_all_dirty();
                 HistoryEntry::Merged { index, upper, other }
             }
-            HistoryEntry::Canvas { mut w, mut h, mut layers, mut selection } => {
+            HistoryEntry::Canvas { mut w, mut h, mut layers, mut selection, mut geom } => {
+                std::mem::swap(&mut self.meta.guides, &mut geom.guides);
+                if let Some(dpi) = &mut geom.dpi {
+                    std::mem::swap(&mut self.meta.dpi, dpi);
+                }
                 std::mem::swap(&mut self.layers, &mut layers);
                 std::mem::swap(&mut self.width, &mut w);
                 std::mem::swap(&mut self.height, &mut h);
                 std::mem::swap(&mut self.selection, &mut selection);
                 self.active = self.active.min(self.layers.len().saturating_sub(1));
                 self.after_canvas_change();
-                HistoryEntry::Canvas { w, h, layers, selection }
+                HistoryEntry::Canvas { w, h, layers, selection, geom }
             }
         }
     }
@@ -1600,7 +1679,8 @@ impl Document {
         let mut pairs: Vec<(Option<u32>, Option<u32>)> = Vec::new();
         if upper.animated {
             let mut seen = HashSet::new();
-            for span in upper.spans(i32::MAX - 1) {
+            // Todo el rango, incluido el pre-roll (aunque esté oculto): fusionar no pierde cels.
+            for span in upper.spans(i32::MIN, i32::MAX - 1) {
                 let lo = &mut self.layers[i - 1];
                 let target = match lo.cel_at(span.start) {
                     Some(c) => c,
@@ -2029,6 +2109,8 @@ struct RowEnv<'a> {
     onion: &'a [(&'a TiledSurface, [f32; 3])],
     onion_opacity: f32,
     width: u32,
+    /// Conversión de la salida (solo la composición visible / exportada).
+    color_mode: ColorMode,
 }
 
 /// Búferes por hilo: uno por nivel de anidación de carpetas, reservados al usarse por primera vez.
@@ -2246,7 +2328,10 @@ fn render_rows(env: &RowEnv, plan: &[Node], rect: Rect, buf: &mut [u8]) {
                 let y = y as u32;
                 st.accs[0].fill([0.0; 4]);
                 st.bases[0].fill(0.0);
-                st.onion_done = false;
+                // En gris / monocromo la conversión es solo del dibujo: el papel cebolla va
+                // después, o sus tintes se perderían (en monocromo quedarían blancos).
+                let onion_after = env.color_mode != ColorMode::Color;
+                st.onion_done = onion_after;
                 env.run(plan, st, y, x0, x1, 0, 0, 1.0, false, false);
                 if !st.onion_done {
                     draw_onion(&mut st.accs[0], env.onion, env.onion_opacity, y, x0, x1);
@@ -2265,6 +2350,11 @@ fn render_rows(env: &RowEnv, plan: &[Node], rect: Rect, buf: &mut [u8]) {
                         o[3] = to_u8(a[3]);
                     }
                 }
+                // En modo Color solo cuesta esta comparación por fila.
+                if onion_after {
+                    env.color_mode.apply(out);
+                    overlay_onion(out, env.onion, env.onion_opacity, y, x0, x1);
+                }
             },
         );
 }
@@ -2280,6 +2370,29 @@ fn draw_onion(acc: &mut [[f32; 4]], onion: &[(&TiledSurface, [f32; 3])], opacity
                 if a > 0.0 {
                     composite_px(&mut acc[o + i], BlendMode::Normal, *tint, a);
                 }
+            }
+        });
+    }
+}
+
+/// Papel cebolla sobre una fila RGBA8 no premultiplicada ya convertida.
+fn overlay_onion(row: &mut [u8], onion: &[(&TiledSurface, [f32; 3])], opacity: f32, y: u32, x0: u32, x1: u32) {
+    for (surf, tint) in onion {
+        surf.row_spans(y, x0, x1, |xs, px, n| {
+            let Some(src) = px else { return };
+            let o = (xs - x0) as usize;
+            for i in 0..n as usize {
+                let sa = src[i * 4 + 3] as f32 * (1.0 / 255.0) * opacity;
+                if sa <= 0.0 {
+                    continue;
+                }
+                let d = &mut row[(o + i) * 4..(o + i) * 4 + 4];
+                let under = d[3] as f32 / 255.0 * (1.0 - sa);
+                let oa = sa + under;
+                for k in 0..3 {
+                    d[k] = to_u8((tint[k] * sa + d[k] as f32 / 255.0 * under) / oa);
+                }
+                d[3] = to_u8(oa);
             }
         });
     }
@@ -2499,7 +2612,7 @@ mod tests {
         let mut d = Document::new(64, 64);
         paint(&mut d, 1, 1, [0, 0, 0, 255]); // frame 1 → cel "1" (1 frame)
         let l = d.active;
-        assert_eq!(d.layers[l].spans(24), vec![CelSpan { start: 1, end: 2, cel: 1 }]);
+        assert_eq!(d.layers[l].spans(1, 24), vec![CelSpan { start: 1, end: 2, cel: 1 }]);
         // Extender a 4 frames: el mismo cel se ve en 1..=4.
         d.anim_set_duration(1, 4).unwrap();
         assert_eq!(d.layers[l].cel_at(4), Some(1));
@@ -2511,7 +2624,7 @@ mod tests {
         // Nuevo cel en el frame 6, luego extender el primero: se detiene en el 6.
         d.anim_new_cel(6).unwrap();
         d.anim_set_duration(1, 20).unwrap();
-        let spans = d.layers[l].spans(24);
+        let spans = d.layers[l].spans(1, 24);
         assert_eq!(spans[0], CelSpan { start: 1, end: 6, cel: 1 });
         assert_eq!(spans[1].start, 6);
         // Acortar a 2 frames deja vacío 3..6.
@@ -2521,6 +2634,61 @@ mod tests {
         // Deshacer restaura la duración anterior.
         d.undo();
         assert_eq!(d.layers[l].cel_at(5), Some(1));
+    }
+
+    #[test]
+    fn preroll_spans_and_len() {
+        let mut d = Document::new(64, 64);
+        d.set_frame(-3);
+        paint(&mut d, 1, 1, [0, 0, 0, 255]); // cel 1 en -3
+        d.anim_set_duration(-3, 6).unwrap(); // -3..=2
+        let l = &d.layers[d.active];
+        assert_eq!(l.spans(MIN_START_FRAME, 24), vec![CelSpan { start: -3, end: 3, cel: 1 }]);
+        assert_eq!(l.spans(1, 24), vec![CelSpan { start: 1, end: 3, cel: 1 }]); // inicio subido: se recorta
+        assert!(l.spans(3, 24).is_empty());
+        assert_eq!(l.cel_count(-3, 24), 1);
+        assert_eq!(l.cel_at(-3), Some(1)); // ocultar no borra
+        assert_eq!(l.span_at(-2).map(|s| s.len()), Some(6));
+        // Tramo abierto que empieza en negativo: `len` satura en vez de desbordar.
+        let open = CelSpan { start: -3, end: i32::MAX, cel: 1 };
+        assert_eq!(open.len(), i32::MAX);
+        assert_eq!(FrameRange::new(-3, 10).count(), 14);
+        assert_eq!(FrameRange::new(-999, 0), FrameRange { start: MIN_START_FRAME, end: 1 });
+    }
+
+    #[test]
+    fn merge_down_keeps_preroll_exposures() {
+        let mut d = Document::new(64, 64);
+        d.set_frame(-3);
+        paint(&mut d, 1, 1, [10, 0, 0, 255]); // capa inferior en -3
+        d.add_layer(true);
+        d.set_frame(-5);
+        paint(&mut d, 2, 2, [0, 20, 0, 255]);
+        d.set_frame(0);
+        paint(&mut d, 3, 3, [0, 0, 30, 255]);
+        d.set_frame(2);
+        paint(&mut d, 4, 4, [40, 40, 0, 255]);
+        d.merge_down().unwrap();
+        let l = &d.layers[d.active];
+        let at = |f: i32, x: u32| l.surface(f).map(|s| s.pixel(x, x));
+        assert_eq!(at(-5, 2), Some([0, 20, 0, 255]));
+        assert_eq!(at(-3, 1), Some([10, 0, 0, 255]));
+        assert_eq!(at(0, 3), Some([0, 0, 30, 255]));
+        assert_eq!(at(2, 4), Some([40, 40, 0, 255]));
+    }
+
+    #[test]
+    fn undo_jumps_to_negative_frame() {
+        let mut d = Document::new(64, 64);
+        d.anim_new_cel(-3).unwrap();
+        d.set_frame(-3);
+        paint(&mut d, 1, 1, [1, 2, 3, 255]);
+        d.set_frame(5);
+        assert!(d.undo());
+        assert_eq!(d.frame, -3);
+        d.set_frame(5);
+        assert!(d.redo());
+        assert_eq!(d.frame, -3);
     }
 
     #[test]
@@ -2562,6 +2730,30 @@ mod tests {
         assert_eq!(l.neighbor_cels(4), (Some(a), Some(c)));
         // En el frame 2 (A retenido): no hay anterior, siguiente = B.
         assert_eq!(l.neighbor_cels(2), (None, Some(b)));
+    }
+
+    #[test]
+    fn onion_tints_survive_gray_and_mono() {
+        for mode in [ColorMode::Gray, ColorMode::Mono] {
+            let mut d = Document::new(8, 4);
+            // Cels en los frames 1, 2 y 3, cada uno con un píxel propio.
+            for f in 1..=3 {
+                d.set_frame(f);
+                paint(&mut d, f as u32, 1, [0, 0, 0, 255]);
+            }
+            d.set_frame(2);
+            d.set_meta(DocMeta { color_mode: mode, ..*d.meta() });
+            d.composite_dirty();
+            let (prev, next) = (px(&d, 1, 1), px(&d, 3, 1));
+            assert!(prev != [255; 4] && next != [255; 4] && prev != next, "{mode:?} {prev:?} {next:?}");
+            assert!(prev[0] > prev[2] && next[2] > next[0], "{mode:?}: tintes {prev:?} {next:?}");
+            assert_eq!(px(&d, 2, 1), [0, 0, 0, 255], "{mode:?}");
+            // Sin papel cebolla (como al exportar) no queda ningún tinte.
+            d.onion.enabled = false;
+            d.mark_all_dirty();
+            d.composite_dirty();
+            assert_eq!((px(&d, 1, 1), px(&d, 3, 1)), ([255; 4], [255; 4]), "{mode:?}");
+        }
     }
 
     #[test]

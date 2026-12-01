@@ -24,6 +24,13 @@ pub(crate) struct DecorationUi {
     fx: EffectDialog,
 }
 
+impl DecorationUi {
+    /// Al cambiar de documento: se cierra el diálogo de líneas de efecto.
+    pub(super) fn reset_document(&mut self) {
+        self.fx = Default::default();
+    }
+}
+
 /// Fichas de subcategoría (Efecto / Fondo / Ropa / Trama y arena / Línea decorativa).
 pub(super) fn category_bar(ui: &mut egui::Ui, cur: &mut Option<DecoCategory>) {
     ui.horizontal_wrapped(|ui| {

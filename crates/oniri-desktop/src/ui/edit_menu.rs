@@ -1,6 +1,7 @@
 //! Fase 1 de comandos de CSP: portapapeles (interno + del sistema), rellenar/borrar selección,
 //! conversiones de color, voltear/rotar capa, orden de capas, menús Ver y Ventana.
 use super::prelude::*;
+use crate::clipboard::{self, ClipMark};
 use crate::document::{SelectMode, XForm};
 
 fn menu_item(ui: &mut egui::Ui, label: &str, shortcut: &str, enabled: bool) -> egui::Response {
@@ -11,19 +12,11 @@ fn menu_item(ui: &mut egui::Ui, label: &str, shortcut: &str, enabled: bool) -> e
     ui.add_enabled(enabled, b)
 }
 
-/// Huella barata de una imagen (para saber si el portapapeles del sistema cambió fuera de Oniri).
-fn image_hash(w: usize, h: usize, rgba: &[u8]) -> u64 {
-    let mut x: u64 = 0xcbf2_9ce4_8422_2325 ^ ((w as u64) << 32 | h as u64);
-    for c in rgba.chunks(997) {
-        x = (x ^ c[0] as u64 ^ (c.len() as u64) << 8).wrapping_mul(0x100_0000_01b3);
-    }
-    x
-}
-
 #[derive(Default)]
 pub(crate) struct EditMenuUi {
-    /// Huella de la última imagen que Oniri puso en el portapapeles del sistema.
-    sys_clip_hash: Option<u64>,
+    /// Estado del portapapeles del sistema tras la última copia de Oniri (o la última imagen
+    /// importada de él). Si coincide con el actual, la copia interna es la más reciente.
+    copy_mark: Option<ClipMark>,
 }
 
 impl OniriApp {
@@ -47,27 +40,68 @@ impl OniriApp {
 
     pub(crate) fn edit_copy(&mut self, cut: bool) {
         let r = if cut { self.doc.cut_selection() } else { self.doc.copy_selection() };
+        let mut msg = if cut { "Cortado" } else { "Copiado" }.to_string();
         if r.is_ok() {
             if let Some(f) = self.doc.clipboard_image() {
                 let img = arboard::ImageData { width: f.w as usize, height: f.h as usize, bytes: std::borrow::Cow::Borrowed(&f.rgba) };
-                let hash = image_hash(f.w as usize, f.h as usize, &f.rgba);
-                if arboard::Clipboard::new().and_then(|mut c| c.set_image(img)).is_ok() {
-                    self.ui.edit.sys_clip_hash = Some(hash);
+                let written = arboard::Clipboard::new().and_then(|mut c| c.set_image(img)).is_ok();
+                // Si no se pudo escribir, el portapapeles del sistema sigue siendo el de antes: su
+                // marca actual basta para que Ctrl+V use la copia interna.
+                self.ui.edit.copy_mark = if written { Some(clipboard::mark(&f.rgba)) } else { clipboard::quick_mark() };
+                if !written {
+                    msg.push_str(" (no se pudo copiar al portapapeles del sistema; Ctrl+V pega la copia interna)");
                 }
             }
         }
-        self.report(r, if cut { "Cortado" } else { "Copiado" });
+        self.report(r, &msg);
+    }
+
+    /// Si el portapapeles del sistema cambió desde la última copia de Oniri, importa su imagen
+    /// (bitmap o primer archivo de imagen copiado en el Explorador) al portapapeles interno.
+    /// Sin imagen utilizable no hace nada y se pega la copia interna.
+    fn import_system_clipboard(&mut self) -> Result<(), String> {
+        if clipboard::unchanged_since(self.ui.edit.copy_mark) {
+            return Ok(());
+        }
+        let Ok(mut cb) = arboard::Clipboard::new() else { return Ok(()) };
+        let image = match cb.get_image() {
+            Ok(img) => {
+                let (w, h) = (img.width as u32, img.height as u32);
+                let mut rgba = img.bytes.into_owned();
+                clipboard::opaque_if_alpha_unused(&mut rgba);
+                Some(clipboard::Pixels { w, h, rgba })
+            }
+            Err(e) => {
+                let files = cb.get().file_list().unwrap_or_default();
+                let from_file = clipboard::image_from_files(&files)?;
+                // Sin imagen en el portapapeles se pega la copia interna; si la había pero no se
+                // pudo leer, se avisa en vez de pegar en silencio algo más antiguo.
+                if from_file.is_none() && !matches!(e, arboard::Error::ContentNotAvailable) {
+                    return Err(format!("No se pudo leer la imagen del portapapeles: {e}"));
+                }
+                from_file
+            }
+        };
+        if let Some(px) = image {
+            let mark = clipboard::mark(&px.rgba);
+            if Some(mark) != self.ui.edit.copy_mark {
+                self.doc.set_clipboard_image(px.rgba, px.w, px.h);
+                self.ui.edit.copy_mark = Some(mark);
+            }
+        }
+        Ok(())
     }
 
     /// Pega como capa nueva y entra en transformación para colocarla (como CSP).
     /// Si el portapapeles del sistema tiene una imagen distinta de la que copió Oniri, usa esa.
     pub(crate) fn edit_paste(&mut self) {
-        if let Ok(img) = arboard::Clipboard::new().and_then(|mut c| c.get_image()) {
-            let hash = image_hash(img.width, img.height, &img.bytes);
-            if Some(hash) != self.ui.edit.sys_clip_hash && img.width > 0 && img.height > 0 {
-                self.doc.set_clipboard_image(img.bytes.into_owned(), img.width as u32, img.height as u32);
-                self.ui.edit.sys_clip_hash = Some(hash);
-            }
+        if let Err(e) = self.import_system_clipboard() {
+            self.status_msg = e;
+            return;
+        }
+        if self.doc.clipboard_image().is_none() {
+            self.status_msg = "No hay ninguna imagen copiada en Oniri ni en el portapapeles del sistema".into();
+            return;
         }
         match self.doc.paste() {
             Ok(()) => {
@@ -79,11 +113,14 @@ impl OniriApp {
     }
 
     /// Ctrl+C / Ctrl+X / Ctrl+V llegan como eventos Copy/Cut/Paste en egui (no como teclas).
+    /// Ctrl+V sin texto en el portapapeles no llega como evento: lo registra el gancho de
+    /// mensajes (`clipboard`). La petición se consume siempre; si no se aplica aquí, se descarta.
     pub(crate) fn edit_shortcuts(&mut self, ctx: &egui::Context) {
+        let key_paste = clipboard::take_paste_request();
         if self.doc.is_transforming() || ctx.wants_keyboard_input() {
             return;
         }
-        let (mut copy, mut cut, mut paste) = (false, false, false);
+        let (mut copy, mut cut, mut paste) = (false, false, key_paste);
         ctx.input(|i| {
             for e in &i.events {
                 match e {

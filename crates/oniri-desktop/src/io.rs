@@ -6,8 +6,11 @@
 //! cantidad de ocultación) se guarda igual en `layers/<capa>/mask.bin`; las carpetas no tienen
 //! superficies. Los campos nuevos del manifest (`folder`, `parent`, `expanded`, `mask`,
 //! `mask_enabled`) llevan `#[serde(default)]`, así que los v2 cargan sin cambios.
+//! La v4 solo se escribe cuando la línea de tiempo tiene pre-roll (`start_frame < 1`).
+//! `doc_meta` (tipo, ppp, modo de color y guías) es opcional y no cambia la versión: se omite
+//! con los valores por defecto y las apps anteriores lo ignoran.
 
-use crate::document::{BlendMode, Cel, Document, Layer};
+use crate::document::{check_load_size, BlendMode, Cel, DocMeta, Document, FrameRange, Layer};
 use crate::tiles::{TiledSurface, TILE_BYTES};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -19,9 +22,17 @@ use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 const FORMAT: &str = "oniri-desktop";
 const VERSION: u32 = 3;
+/// Versión con pre-roll: las apps anteriores la rechazan en vez de perder los frames <= 0.
+const VERSION_PREROLL: u32 = 4;
+/// Tope del último frame admitido al cargar.
+const MAX_END_FRAME: i32 = 1_000_000;
 
 fn default_true() -> bool {
     true
+}
+
+fn default_start_frame() -> i32 {
+    1
 }
 
 #[derive(Serialize, Deserialize)]
@@ -72,10 +83,16 @@ struct Manifest {
     width: u32,
     height: u32,
     fps: u32,
+    #[serde(default = "default_start_frame")]
+    start_frame: i32,
+    /// Último frame de la línea de tiempo.
     total_frames: i32,
     frame: i32,
     active: usize,
     layers: Vec<LayerMeta>,
+    /// Se lee como JSON libre: un `doc_meta` mal formado no impide abrir el proyecto.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    doc_meta: Option<serde_json::Value>,
 }
 
 fn err<E: std::fmt::Display>(ctx: &'static str) -> impl Fn(E) -> String {
@@ -125,11 +142,9 @@ fn preview_png(doc: &Document) -> Option<Vec<u8>> {
     Some(buf)
 }
 
-/// Guarda el proyecto. Devuelve los milisegundos empleados.
-pub fn save_project(path: &Path, doc: &Document, fps: u32, total_frames: i32) -> Result<f32, String> {
-    let t0 = Instant::now();
-    let layers: Vec<LayerMeta> = doc
-        .layers
+/// Datos de las capas tal como se guardan en el manifest.
+fn layer_metas(doc: &Document) -> Vec<LayerMeta> {
+    doc.layers
         .iter()
         .map(|l| LayerMeta {
             id: l.id,
@@ -156,17 +171,41 @@ pub fn save_project(path: &Path, doc: &Document, fps: u32, total_frames: i32) ->
             mask_enabled: l.mask_enabled,
             text: l.text.clone(),
         })
-        .collect();
+        .collect()
+}
+
+/// Huella de todo lo que se guardaría en `.oniri` salvo los píxeles (de esos se ocupa
+/// `Document::edit_serial`) y el estado de vista (frame y capa activos, carpetas plegadas).
+/// Al salir de `layer_metas`, cualquier campo de capa nuevo del formato entra solo en la huella.
+pub fn content_fingerprint(doc: &Document, fps: u32, range: FrameRange) -> Vec<u8> {
+    let mut layers = layer_metas(doc);
+    for l in &mut layers {
+        l.expanded = true;
+        // La superficie estática se crea al empezar un trazo, aunque no llegue a pintar.
+        l.has_static = false;
+    }
+    serde_json::to_vec(&(doc.width, doc.height, fps, range.start, range.end, doc.meta(), layers)).unwrap_or_default()
+}
+
+/// Guarda el proyecto. Devuelve los milisegundos empleados.
+pub fn save_project(path: &Path, doc: &Document, fps: u32, range: FrameRange) -> Result<f32, String> {
+    let t0 = Instant::now();
+    let layers = layer_metas(doc);
     let manifest = Manifest {
         format: FORMAT.into(),
-        version: VERSION,
+        version: if range.start < 1 { VERSION_PREROLL } else { VERSION },
         width: doc.width,
         height: doc.height,
         fps,
-        total_frames,
+        start_frame: range.start,
+        total_frames: range.end,
         frame: doc.frame,
         active: doc.active,
         layers,
+        doc_meta: match *doc.meta() {
+            m if m == DocMeta::default() => None,
+            m => Some(serde_json::to_value(m).map_err(err("manifest"))?),
+        },
     };
     // Se escribe a un temporal y se renombra para no corromper el archivo previo si falla.
     let mut tmp_name = path.as_os_str().to_owned();
@@ -214,8 +253,8 @@ fn read_entry<R: Read + std::io::Seek>(zip: &mut ZipArchive<R>, name: &str) -> R
     Ok(v)
 }
 
-/// Carga un proyecto. Devuelve (documento, fps, total_frames, ms).
-pub fn load_project(path: &Path) -> Result<(Document, u32, i32, f32), String> {
+/// Carga un proyecto. Devuelve (documento, fps, rango de frames, ms).
+pub fn load_project(path: &Path) -> Result<(Document, u32, FrameRange, f32), String> {
     let t0 = Instant::now();
     let file = std::fs::File::open(path).map_err(err("abrir"))?;
     let mut zip = ZipArchive::new(std::io::BufReader::new(file)).map_err(err("zip inválido"))?;
@@ -223,12 +262,10 @@ pub fn load_project(path: &Path) -> Result<(Document, u32, i32, f32), String> {
     if m.format != FORMAT {
         return Err("no es un proyecto de Oniri".into());
     }
-    if m.version > VERSION {
+    if m.version > VERSION_PREROLL {
         return Err(format!("versión {} no soportada", m.version));
     }
-    if m.width == 0 || m.height == 0 || m.width > 16384 || m.height > 16384 {
-        return Err("tamaño de documento inválido".into());
-    }
+    check_load_size(m.width, m.height).map_err(|e| format!("tamaño de documento inválido: {e}"))?;
     let mut layers = Vec::with_capacity(m.layers.len());
     let mut hot_total = 0usize;
     for lm in m.layers {
@@ -271,9 +308,13 @@ pub fn load_project(path: &Path) -> Result<(Document, u32, i32, f32), String> {
         }
         layers.push(l);
     }
-    let mut doc = Document::from_layers(m.width, m.height, layers, m.active, m.frame);
+    let range = FrameRange::new(m.start_frame, m.total_frames.min(MAX_END_FRAME));
+    let mut doc = Document::from_layers(m.width, m.height, layers, m.active, m.frame.clamp(range.start, range.end));
+    if let Some(v) = &m.doc_meta {
+        doc.set_meta(DocMeta::from_json(v));
+    }
     doc.composite_dirty();
-    Ok((doc, m.fps.max(1), m.total_frames.max(1), t0.elapsed().as_secs_f32() * 1000.0))
+    Ok((doc, m.fps.max(1), range, t0.elapsed().as_secs_f32() * 1000.0))
 }
 
 // ---------------------------------------------------------------------------
@@ -307,15 +348,38 @@ fn render_frame(doc: &mut Document, f: i32) {
     doc.composite_dirty();
 }
 
-/// Exporta `base_name_0001.png`, ... Devuelve los milisegundos empleados.
-pub fn export_png_sequence(dir: &Path, base_name: &str, doc: &mut Document, total_frames: i32) -> Result<f32, String> {
+/// Píxeles a exportar de la composición actual: todo el lienzo (sin copiar) o el recorte del
+/// marco de salida, reutilizando `scratch`. Devuelve (píxeles, ancho, alto).
+fn export_pixels<'a>(doc: &'a Document, scratch: &'a mut Vec<u8>) -> (&'a [u8], u32, u32) {
+    let r = doc.export_rect();
+    if r == [0, 0, doc.width, doc.height] {
+        return (&doc.composite, doc.width, doc.height);
+    }
+    doc.copy_composite_rect(r, scratch);
+    (scratch, r[2] - r[0], r[3] - r[1])
+}
+
+/// El formato GIF guarda el tamaño en 16 bits: mejor un error que un archivo truncado.
+fn check_gif_size(w: u32, h: u32) -> Result<(), String> {
+    if w > u16::MAX as u32 || h > u16::MAX as u32 {
+        return Err(format!("GIF admite como máximo {} px por lado ({w}×{h})", u16::MAX));
+    }
+    Ok(())
+}
+
+/// Exporta `range` como `base_name_0001.png`, ... (numeración consecutiva desde 0001, aunque
+/// `range` empiece en un frame <= 0). Con marco de salida de animación se recorta a él.
+/// Devuelve los milisegundos empleados.
+pub fn export_png_sequence(dir: &Path, base_name: &str, doc: &mut Document, range: FrameRange) -> Result<f32, String> {
     let t0 = Instant::now();
     std::fs::create_dir_all(dir).map_err(err("crear carpeta"))?;
     with_export_state(doc, |doc| {
-        for f in 1..=total_frames.max(1) {
+        let mut scratch = Vec::new();
+        for (n, f) in (1u32..).zip(range.frames()) {
             render_frame(doc, f);
-            let path = dir.join(format!("{base_name}_{f:04}.png"));
-            image::save_buffer(&path, &doc.composite, doc.width, doc.height, image::ExtendedColorType::Rgba8)
+            let path = dir.join(format!("{base_name}_{n:04}.png"));
+            let (px, w, h) = export_pixels(doc, &mut scratch);
+            image::save_buffer(&path, px, w, h, image::ExtendedColorType::Rgba8)
                 .map_err(|e| format!("{}: {e}", path.display()))?;
         }
         Ok(())
@@ -323,19 +387,38 @@ pub fn export_png_sequence(dir: &Path, base_name: &str, doc: &mut Document, tota
     Ok(t0.elapsed().as_secs_f32() * 1000.0)
 }
 
+/// Exporta el frame actual como PNG (sin papel cebolla ni capas borrador), recortado al marco
+/// de salida si lo hay.
+pub fn export_frame_png(path: &Path, doc: &mut Document) -> Result<(), String> {
+    with_export_state(doc, |doc| {
+        let f = doc.frame;
+        render_frame(doc, f);
+        let mut scratch = Vec::new();
+        let (px, w, h) = export_pixels(doc, &mut scratch);
+        image::save_buffer_with_format(path, px, w, h, image::ExtendedColorType::Rgba8, image::ImageFormat::Png)
+            .map_err(|e| format!("{}: {e}", path.display()))
+    })
+}
+
 /// Exporta un GIF animado en bucle infinito. Devuelve los milisegundos empleados.
-pub fn export_gif(path: &Path, doc: &mut Document, total_frames: i32, fps: u32) -> Result<f32, String> {
+pub fn export_gif(path: &Path, doc: &mut Document, range: FrameRange, fps: u32) -> Result<f32, String> {
     use image::codecs::gif::{GifEncoder, Repeat};
     use image::{Delay, Frame, RgbaImage};
     let t0 = Instant::now();
+    // Antes de crear el archivo, para no dejar uno vacío.
+    let r = doc.export_rect();
+    check_gif_size(r[2] - r[0], r[3] - r[1])?;
     let file = std::fs::File::create(path).map_err(err("crear archivo"))?;
     let mut enc = GifEncoder::new_with_speed(std::io::BufWriter::new(file), 10);
     enc.set_repeat(Repeat::Infinite).map_err(err("gif"))?;
     let delay_ms = (1000.0 / fps.max(1) as f32).round() as u32;
     with_export_state(doc, |doc| {
-        for f in 1..=total_frames.max(1) {
+        for f in range.frames() {
             render_frame(doc, f);
-            let img = RgbaImage::from_raw(doc.width, doc.height, doc.composite.clone()).ok_or("búfer inválido")?;
+            // El codificador consume el búfer: se copia ya recortado.
+            let mut px = Vec::new();
+            doc.copy_composite_rect(r, &mut px);
+            let img = RgbaImage::from_raw(r[2] - r[0], r[3] - r[1], px).ok_or("búfer inválido")?;
             let frame = Frame::from_parts(img, 0, 0, Delay::from_numer_denom_ms(delay_ms, 1));
             enc.encode_frame(frame).map_err(err("gif"))?;
         }
@@ -395,9 +478,9 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("oniri_io_test_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join("t.oniri");
-        save_project(&p, &doc, 24, 10).unwrap();
-        let (d2, fps, tf, _) = load_project(&p).unwrap();
-        assert_eq!((fps, tf), (24, 10));
+        save_project(&p, &doc, 24, FrameRange::new(1, 10)).unwrap();
+        let (d2, fps, range, _) = load_project(&p).unwrap();
+        assert_eq!((fps, range), (24, FrameRange::new(1, 10)));
         assert_eq!(d2.layers.len(), doc.layers.len());
         for (a, b) in doc.layers.iter().zip(d2.layers.iter()) {
             assert_eq!(
@@ -471,7 +554,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("oniri_io_tree_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join("t.oniri");
-        save_project(&p, &doc, 24, 10).unwrap();
+        save_project(&p, &doc, 24, FrameRange::new(1, 10)).unwrap();
         let (d2, _, _, _) = load_project(&p).unwrap();
         assert_eq!(d2.layers.len(), doc.layers.len());
         for (i, (a, b)) in doc.layers.iter().zip(d2.layers.iter()).enumerate() {
@@ -501,8 +584,8 @@ mod tests {
             l.mask = None;
         }
         let dir = std::env::temp_dir().join(format!("oniri_exp_tree_{}", std::process::id()));
-        export_png_sequence(&dir, "t", &mut doc, 1).unwrap();
-        export_png_sequence(&dir, "u", &mut plain, 1).unwrap();
+        export_png_sequence(&dir, "t", &mut doc, FrameRange::new(1, 1)).unwrap();
+        export_png_sequence(&dir, "u", &mut plain, FrameRange::new(1, 1)).unwrap();
         let a = image::open(dir.join("t_0001.png")).unwrap().to_rgba8();
         let b = image::open(dir.join("u_0001.png")).unwrap().to_rgba8();
         // El export usa el compositor del documento (con carpetas y máscaras).
@@ -516,14 +599,182 @@ mod tests {
         let mut doc = sample_doc(128, 64);
         doc.set_frame(2);
         let dir = std::env::temp_dir().join(format!("oniri_exp_test_{}", std::process::id()));
-        export_png_sequence(&dir, "s", &mut doc, 3).unwrap();
+        export_png_sequence(&dir, "s", &mut doc, FrameRange::new(1, 3)).unwrap();
         assert!(dir.join("s_0003.png").exists());
         assert_eq!(doc.frame, 2);
         assert!(doc.layers[1].draft && doc.layers[1].visible);
         let gif = dir.join("a.gif");
-        export_gif(&gif, &mut doc, 3, 12).unwrap();
+        export_gif(&gif, &mut doc, FrameRange::new(1, 3), 12).unwrap();
         assert!(std::fs::metadata(&gif).unwrap().len() > 0);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Reescribe `manifest.json` de un `.oniri` aplicando `edit` (para simular otros archivos).
+    fn rewrite_manifest(src: &Path, dst: &Path, edit: impl Fn(&mut serde_json::Value)) {
+        let mut zip = ZipArchive::new(std::fs::File::open(src).unwrap()).unwrap();
+        let mut zw = ZipWriter::new(std::fs::File::create(dst).unwrap());
+        let names: Vec<String> = zip.file_names().map(String::from).collect();
+        for name in names {
+            let mut data = read_entry(&mut zip, &name).unwrap();
+            if name == "manifest.json" {
+                let mut v: serde_json::Value = serde_json::from_slice(&data).unwrap();
+                edit(&mut v);
+                data = serde_json::to_vec(&v).unwrap();
+            }
+            zw.start_file(name, SimpleFileOptions::default()).unwrap();
+            zw.write_all(&data).unwrap();
+        }
+        zw.finish().unwrap();
+    }
+
+    fn manifest_json(p: &Path) -> serde_json::Value {
+        let mut zip = ZipArchive::new(std::fs::File::open(p).unwrap()).unwrap();
+        serde_json::from_slice(&read_entry(&mut zip, "manifest.json").unwrap()).unwrap()
+    }
+
+    #[test]
+    fn preroll_roundtrip_and_old_files() {
+        let mut doc = sample_doc(128, 64);
+        doc.layers[1].exposure.insert(-3, Some(2));
+        doc.set_frame(-3);
+        let dir = std::env::temp_dir().join(format!("oniri_preroll_test_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("n.oniri");
+        save_project(&p, &doc, 24, FrameRange::new(-3, 10)).unwrap();
+        assert_eq!(manifest_json(&p)["version"], 4);
+        let (d2, _, range, _) = load_project(&p).unwrap();
+        assert_eq!(range, FrameRange::new(-3, 10));
+        assert_eq!(d2.frame, -3);
+        assert_eq!(d2.layers[1].exposure, doc.layers[1].exposure);
+        // Sin pre-roll se sigue escribiendo v3; las claves ocultas se conservan.
+        let q = dir.join("v3.oniri");
+        save_project(&q, &doc, 24, FrameRange::new(1, 10)).unwrap();
+        assert_eq!(manifest_json(&q)["version"], 3);
+        let (d3, ..) = load_project(&q).unwrap();
+        assert_eq!(d3.frame, 1);
+        assert_eq!(d3.layers[1].exposure, doc.layers[1].exposure);
+        // Archivo antiguo: v2 sin `start_frame`.
+        let old = dir.join("old.oniri");
+        rewrite_manifest(&q, &old, |v| {
+            v["version"] = serde_json::json!(2);
+            v.as_object_mut().unwrap().remove("start_frame");
+        });
+        let (_, _, range, _) = load_project(&old).unwrap();
+        assert_eq!(range, FrameRange::new(1, 10));
+        // Valores fuera de rango se recortan; una versión futura se rechaza.
+        let bad = dir.join("bad.oniri");
+        rewrite_manifest(&p, &bad, |v| {
+            v["start_frame"] = serde_json::json!(-9999);
+            v["frame"] = serde_json::json!(500);
+        });
+        let (d4, _, range, _) = load_project(&bad).unwrap();
+        assert_eq!((range.start, d4.frame), (crate::document::MIN_START_FRAME, 10));
+        rewrite_manifest(&p, &bad, |v| v["version"] = serde_json::json!(5));
+        assert!(load_project(&bad).is_err());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn preroll_export_numbers_from_one() {
+        let mut doc = sample_doc(128, 64);
+        let dir = std::env::temp_dir().join(format!("oniri_preroll_exp_{}", std::process::id()));
+        let range = FrameRange::new(-2, 3);
+        export_png_sequence(&dir, "s", &mut doc, range).unwrap();
+        assert_eq!(range.count(), 6);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 6);
+        assert!((1..=6).all(|n| dir.join(format!("s_{n:04}.png")).exists()));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    fn meta_doc() -> Document {
+        use crate::document::{ColorMode, DocKind, NewDocSettings, PageGuides};
+        Document::with_settings(&NewDocSettings {
+            width: 128,
+            height: 96,
+            paper: None,
+            meta: DocMeta {
+                kind: DocKind::Animation,
+                dpi: 144.0,
+                color_mode: ColorMode::Gray,
+                guides: PageGuides { output_frame: Some([16, 8, 80, 56]), title_safe: Some([20, 12, 76, 52]), ..Default::default() },
+            },
+            animated: true,
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn doc_meta_roundtrip_old_and_malformed() {
+        let doc = meta_doc();
+        let dir = std::env::temp_dir().join(format!("oniri_meta_test_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("m.oniri");
+        save_project(&p, &doc, 12, FrameRange::new(1, 4)).unwrap();
+        let json = manifest_json(&p);
+        assert_eq!((json["version"].as_u64(), json["doc_meta"]["kind"].as_str()), (Some(3), Some("animation")));
+        let (d2, ..) = load_project(&p).unwrap();
+        assert_eq!(d2.meta(), doc.meta());
+        assert!(!d2.layers[0].visible);
+        // Por defecto no se escribe la clave.
+        let q = dir.join("def.oniri");
+        save_project(&q, &Document::new(64, 64), 12, FrameRange::new(1, 4)).unwrap();
+        assert!(manifest_json(&q).get("doc_meta").is_none());
+        // Archivo antiguo sin `doc_meta`.
+        let bad = dir.join("bad.oniri");
+        rewrite_manifest(&p, &bad, |v| {
+            v.as_object_mut().unwrap().remove("doc_meta");
+        });
+        assert_eq!(*load_project(&bad).unwrap().0.meta(), DocMeta::default());
+        // `doc_meta` mal formado: se abre con valores por defecto en lo inválido.
+        for junk in [serde_json::json!(null), serde_json::json!(42), serde_json::json!("x"), serde_json::json!([1, 2])] {
+            rewrite_manifest(&p, &bad, |v| v["doc_meta"] = junk.clone());
+            assert_eq!(*load_project(&bad).unwrap().0.meta(), DocMeta::default(), "{junk}");
+        }
+        rewrite_manifest(&p, &bad, |v| {
+            v["doc_meta"]["dpi"] = serde_json::json!(-3);
+            v["doc_meta"]["guides"]["output_frame"] = serde_json::json!([0, 0, 4294967295u32, 4294967295u32]);
+        });
+        let m = *load_project(&bad).unwrap().0.meta();
+        assert_eq!((m.dpi, m.guides.output_frame, m.guides.title_safe), (1.0, None, doc.meta().guides.title_safe));
+        // Tamaños fuera de límites (incluidos los que desbordarían u32).
+        for (w, h) in [(0u32, 10u32), (40001, 1), (40000, 40000), (u32::MAX, u32::MAX)] {
+            rewrite_manifest(&p, &bad, |v| {
+                v["width"] = serde_json::json!(w);
+                v["height"] = serde_json::json!(h);
+            });
+            assert!(load_project(&bad).is_err(), "{w}x{h}");
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn export_crops_to_output_frame() {
+        let mut doc = meta_doc();
+        let mut s = TiledSurface::new(128, 96);
+        paint(&mut s, 16, 8, [255, 0, 0, 255]);
+        paint(&mut s, 79, 55, [255, 255, 255, 255]);
+        paint(&mut s, 15, 8, [1, 2, 3, 255]); // fuera del marco
+        doc.add_image_layer("img", &s.to_rgba(), 128, 96);
+        let dir = std::env::temp_dir().join(format!("oniri_crop_test_{}", std::process::id()));
+        export_png_sequence(&dir, "c", &mut doc, FrameRange::new(1, 2)).unwrap();
+        let a = image::open(dir.join("c_0002.png")).unwrap().to_rgba8();
+        assert_eq!(a.dimensions(), (64, 48));
+        assert_eq!(a.get_pixel(0, 0).0, [77, 77, 77, 255]); // en gris
+        assert_eq!(a.get_pixel(63, 47).0, [255, 255, 255, 255]);
+        assert_eq!(a.get_pixel(1, 0).0[3], 0);
+        let gif = dir.join("c.gif");
+        export_gif(&gif, &mut doc, FrameRange::new(1, 2), 12).unwrap();
+        assert_eq!(image::image_dimensions(&gif).unwrap(), (64, 48));
+        // La composición del documento sigue completa.
+        assert_eq!(doc.composite.len(), 128 * 96 * 4);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn gif_size_limit_is_an_error() {
+        assert!(check_gif_size(65535, 65535).is_ok());
+        assert!(check_gif_size(65536, 1).is_err());
+        assert!(check_gif_size(1, 65536).is_err());
     }
 
     #[test]
@@ -546,7 +797,7 @@ mod tests {
         doc.mark_all_dirty();
         doc.composite_dirty();
         let p = std::env::temp_dir().join(format!("oniri_big_{}.oniri", std::process::id()));
-        let ms_s = save_project(&p, &doc, 12, 6).unwrap();
+        let ms_s = save_project(&p, &doc, 12, FrameRange::new(1, 6)).unwrap();
         let (d2, _, _, ms_l) = load_project(&p).unwrap();
         println!("1080p save {ms_s:.0} ms, load {ms_l:.0} ms, {} bytes", std::fs::metadata(&p).unwrap().len());
         assert_eq!(d2.layers[1].cels.len(), 6);

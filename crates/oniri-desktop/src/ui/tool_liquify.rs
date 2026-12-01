@@ -47,6 +47,10 @@ impl Default for LiquifyUi {
 }
 
 impl LiquifyUi {
+    /// Al cambiar de documento (se conservan las preferencias).
+    pub(super) fn reset_document(&mut self) {
+        (self.active, self.smooth, self.last, self.acc) = (false, [0.0; 2], [0.0; 2], [0.0; 2]);
+    }
     fn radius(&self) -> f32 {
         (self.size * 0.5).max(1.0)
     }
@@ -93,7 +97,7 @@ impl OniriApp {
         l.strength / 100.0 * p
     }
 
-    fn liquify_finish(&mut self) {
+    pub(super) fn liquify_finish(&mut self) {
         if self.doc.is_liquifying() {
             self.doc.liquify_end();
         }

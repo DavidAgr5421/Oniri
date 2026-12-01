@@ -1,7 +1,7 @@
 //! Operaciones de lienzo (Edición › Lienzo): tamaño del lienzo, resolución de imagen,
 //! recortar a la selección, rotar y voltear. Lógica en `document/canvas_ops.rs`.
 use super::prelude::*;
-use crate::document::ResampleMode;
+use crate::document::{check_canvas_size, ResampleMode, MAX_CANVAS_SIDE};
 use egui::{vec2, Sense};
 
 /// Diálogo "Tamaño del lienzo".
@@ -44,11 +44,10 @@ fn mode_name(m: ResampleMode) -> &'static str {
     }
 }
 
-const MAX_SIDE: u32 = 16384;
-const MAX_PIXELS: u64 = 64 * 1024 * 1024;
+const MAX_SIDE: u32 = MAX_CANVAS_SIDE;
 
 fn size_ok(w: u32, h: u32, min: u32) -> bool {
-    (min..=MAX_SIDE).contains(&w) && (min..=MAX_SIDE).contains(&h) && w as u64 * h as u64 <= MAX_PIXELS
+    w >= min && h >= min && check_canvas_size(w, h).is_ok()
 }
 
 /// Cuadrícula 3×3 de ancla: punto = ancla actual; flechas = hacia dónde crece el lienzo.
@@ -102,8 +101,7 @@ impl OniriApp {
     fn finish_canvas_op(&mut self, name: &str, t0: std::time::Instant, r: Result<(), &'static str>) {
         match r {
             Ok(()) => {
-                self.canvas_texture = None;
-                self.upload_scratch = Vec::new();
+                self.canvas_texture.reset();
                 self.viewport_initialized = false;
                 self.status_msg = format!(
                     "{name}: {}×{} px en {:.0} ms",
@@ -200,7 +198,7 @@ impl OniriApp {
             let txt = format!("Actual: {cw} × {ch} px  →  Nuevo: {} × {} px", d.w, d.h);
             ui.label(egui::RichText::new(txt).color(pal::TEXT()).size(11.0));
             if !ok {
-                ui.label(egui::RichText::new("Tamaño fuera de límites (máx. 16384 px por lado, 64 Mpx)").color(pal::TEXT_DIM()).size(11.0));
+                ui.label(egui::RichText::new("Tamaño fuera de límites (máx. 40000 px por lado, 64 Mpx)").color(pal::TEXT_DIM()).size(11.0));
             } else if d.w < cw || d.h < ch {
                 ui.label(egui::RichText::new("Se recortará lo que quede fuera del lienzo").color(pal::TEXT_DIM()).size(11.0));
             }
@@ -268,7 +266,7 @@ impl OniriApp {
             let ok = size_ok(d.w, d.h, 16);
             ui.label(egui::RichText::new(format!("Actual: {cw} × {ch} px  →  Nuevo: {} × {} px", d.w, d.h)).color(pal::TEXT()).size(11.0));
             if !ok {
-                ui.label(egui::RichText::new("Tamaño fuera de límites (16–16384 px por lado, 64 Mpx)").color(pal::TEXT_DIM()).size(11.0));
+                ui.label(egui::RichText::new("Tamaño fuera de límites (16–40000 px por lado, 64 Mpx)").color(pal::TEXT_DIM()).size(11.0));
             }
             ui.add_space(6.0);
             ui.horizontal(|ui| {

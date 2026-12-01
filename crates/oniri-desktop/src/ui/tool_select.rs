@@ -115,6 +115,17 @@ impl Default for SelectUi {
 }
 
 impl SelectUi {
+    /// Al cambiar de documento (se conservan las preferencias): arrastres en curso y hormigas
+    /// cacheadas, cuya revisión podría coincidir con la del documento nuevo.
+    pub(super) fn reset_document(&mut self) {
+        self.cancel();
+        self.segs.clear();
+        self.segs_rev = None;
+        self.pen = None;
+        self.fill.path.clear();
+        self.fill.dragging = false;
+    }
+
     fn cancel(&mut self) {
         self.drag = None;
         self.lasso.clear();

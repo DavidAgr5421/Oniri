@@ -292,6 +292,8 @@ struct Cx<'a> {
     st: &'a mut ColorUi,
     col: &'a mut [f32; 3],
     recent: &'a mut Vec<[f32; 3]>,
+    /// Ranura transparente: elegir un color la desactiva.
+    transparent: &'a mut bool,
 }
 
 impl Cx<'_> {
@@ -300,6 +302,7 @@ impl Cx<'_> {
         self.st.s = s.clamp(0.0, 1.0);
         self.st.v = v.clamp(0.0, 1.0);
         *self.col = hsv_to_rgb(self.st.h, self.st.s, self.st.v);
+        *self.transparent = false;
         self.st.synced = *self.col;
         self.st.dirty = true;
     }
@@ -307,6 +310,7 @@ impl Cx<'_> {
     fn set_rgb(&mut self, rgb: [f32; 3]) {
         self.adopt(rgb);
         *self.col = rgb;
+        *self.transparent = false;
         self.st.synced = rgb;
         self.st.dirty = true;
     }
@@ -488,25 +492,29 @@ fn tab_row(st: &mut ColorUi, ui: &mut egui::Ui) {
     });
 }
 
-fn chips_and_hex(cx: &mut Cx, secondary: &mut [f32; 3], ui: &mut egui::Ui) {
+/// Devuelve `true` si se pidió intercambiar colores (clic en el chip secundario).
+fn chips_and_hex(cx: &mut Cx, secondary: [f32; 3], ui: &mut egui::Ui) -> bool {
+    let mut swap = false;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
         let r = CornerRadius::same(4);
         // Chip actual.
         let (rect, resp) = ui.allocate_exact_size(Vec2::new(30.0, 24.0), Sense::hover());
-        ui.painter().rect_filled(rect, r, c32(*cx.col));
+        let transparent = *cx.transparent;
+        if transparent {
+            super::rail::paint_checker(ui.painter(), rect, 6.0);
+        } else {
+            ui.painter().rect_filled(rect, r, c32(*cx.col));
+        }
         ui.painter().rect_stroke(rect, r, Stroke::new(1.0, pal::ACTIVE_BORDER()), StrokeKind::Inside);
-        resp.on_hover_text("Color actual");
+        resp.on_hover_text(if transparent { "Color actual: transparente (C)" } else { "Color actual" });
         // Chip secundario (clic = intercambiar).
         let (rect, resp) = ui.allocate_exact_size(Vec2::new(30.0, 24.0), Sense::click());
-        ui.painter().rect_filled(rect, r, c32(*secondary));
+        ui.painter().rect_filled(rect, r, c32(secondary));
         let sc = if resp.hovered() { pal::ACCENT_LAVENDER() } else { pal::BORDER() };
         ui.painter().rect_stroke(rect, r, Stroke::new(1.0, sc), StrokeKind::Inside);
-        if resp.on_hover_text("Color secundario (clic: intercambiar)").clicked() {
-            let old = *cx.col;
-            cx.set_rgb(*secondary);
-            cx.commit();
-            *secondary = old;
+        if resp.on_hover_text("Color secundario (clic: intercambiar, X)").clicked() {
+            swap = true;
         }
 
         // Hex.
@@ -531,6 +539,7 @@ fn chips_and_hex(cx: &mut Cx, secondary: &mut [f32; 3], ui: &mut egui::Ui) {
             cx.st.hex = to_hex(*cx.col);
         }
     });
+    swap
 }
 
 fn recents(cx: &mut Cx, ui: &mut egui::Ui) {
@@ -548,8 +557,8 @@ fn recents(cx: &mut Cx, ui: &mut egui::Ui) {
 impl OniriApp {
     /// Dibuja la sección de color dentro del dock.
     pub(crate) fn color_section(&mut self, ui: &mut egui::Ui) {
-        let Self { brush_color, secondary_color, recent_colors, ui: uis, .. } = self;
-        let mut cx = Cx { st: &mut uis.color, col: brush_color, recent: recent_colors };
+        let Self { brush_color, secondary_color, recent_colors, transparent_ink, ui: uis, .. } = &mut *self;
+        let mut cx = Cx { st: &mut uis.color, col: brush_color, recent: recent_colors, transparent: transparent_ink };
 
         // Resincroniza si el color cambió desde fuera (cuentagotas, etc.).
         if *cx.col != cx.st.synced {
@@ -570,8 +579,13 @@ impl OniriApp {
         if used < BODY_MIN_H {
             ui.add_space(BODY_MIN_H - used);
         }
-        chips_and_hex(&mut cx, secondary_color, ui);
+        let swap = chips_and_hex(&mut cx, *secondary_color, ui);
         recents(&mut cx, ui);
+        if swap {
+            cx.st.dirty = false;
+            self.swap_colors();
+            self.push_recent_color();
+        }
     }
 }
 

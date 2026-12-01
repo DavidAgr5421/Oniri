@@ -24,6 +24,11 @@ struct Fixture {
 /// 600×300 px, un papel rojo, una capa raster (con máscara), una carpeta con una capa Multiplicar y
 /// una carpeta de animación con dos cels y una pista de exposición.
 fn fixture(with_track: bool) -> Fixture {
+    fixture_from(with_track, 0)
+}
+
+/// Como `fixture`, con la línea de tiempo empezando en `start_frame` (lo anterior es pre-roll).
+fn fixture_from(with_track: bool, start_frame: i32) -> Fixture {
     let db = Connection::open_in_memory().unwrap();
     db.execute_batch(
         "CREATE TABLE Canvas(MainId INTEGER, CanvasUnit INTEGER, CanvasWidth REAL, CanvasHeight REAL, CanvasResolution REAL, CanvasRootFolder INTEGER);
@@ -39,7 +44,7 @@ fn fixture(with_track: bool) -> Fixture {
          CREATE TABLE Track(MainId INTEGER, TrackNextIndex INTEGER, TrackActionMixer BLOB, TrackActionMixer2 BLOB, LayerUuidWithTrack BLOB);",
     )
     .unwrap();
-    db.execute("INSERT INTO Canvas VALUES(1,0,600,300,72,1)", []).unwrap();
+    db.execute("INSERT INTO Canvas VALUES(1,0,600,300,350,1)", []).unwrap();
     let cols = "MainId,LayerName,LayerType,LayerClip,LayerOffsetX,LayerOffsetY,LayerRenderOffscrOffsetX,LayerRenderOffscrOffsetY,LayerMaskOffsetX,LayerMaskOffsetY,LayerMaskOffscrOffsetX,LayerMaskOffscrOffsetY,LayerOpacity,LayerComposite,LayerFolder,LayerVisibility,LayerNextIndex,LayerFirstChildIndex,LayerUuid,LayerRenderMipmap,LayerLayerMaskMipmap,AnimationFolder";
     let ins = |vals: &str| db.execute(&format!("INSERT INTO Layer({cols}) VALUES({vals})"), []).unwrap();
     // raíz (hijo inferior = 2)
@@ -109,7 +114,7 @@ fn fixture(with_track: bool) -> Fixture {
     let mut externals: Vec<(String, Vec<u8>)> = vec![(ext(1), l3), (ext(2), l2), (ext(3), l5), (ext(4), l_a), (ext(5), l_b)];
 
     // línea de tiempo 24 fps, frames 0..48; pista: cel '1' desde el frame 0, cel '2' desde el 3
-    db.execute("INSERT INTO TimeLine VALUES(1,24,0,48,5,100)", []).unwrap();
+    db.execute("INSERT INTO TimeLine VALUES(1,24,?1,48,5,100)", [start_frame]).unwrap();
     let uuid_bytes: Vec<u8> = (0..16).map(|i| ((i * 0x11) as u8) & 0xff).collect();
     // el uuid de la capa en la base debe coincidir con los bytes de la pista
     let hex: String = uuid_bytes.iter().map(|b| format!("{b:02x}")).collect();
@@ -139,8 +144,11 @@ fn imports_synthetic_layers_tree_and_masks() {
     let fx = fixture(true);
     let (doc, fps, total, rep) = import_clip_bytes(&fx.file, "sint.clip", &|_| {}).expect("import");
     assert_eq!((doc.width, doc.height, fps, total), (600, 300, 24, 48));
+    assert_eq!(rep.start_frame, 1);
     assert_eq!(rep.blocks_failed, 0);
     assert!(rep.paper);
+    // la resolución del lienzo pasa a los metadatos del documento
+    assert_eq!((rep.dpi, doc.meta().dpi as f64), (350.0, 350.0));
     assert_eq!((rep.layers, rep.folders, rep.anim_layers, rep.cels, rep.masks), (2, 1, 1, 2, 1));
     // orden de abajo arriba: papel, dibujo, sombra, grupo, anim
     let names: Vec<&str> = doc.layers.iter().map(|l| l.name.as_str()).collect();
@@ -179,6 +187,25 @@ fn recovers_exposure_from_track() {
     assert_eq!(name_at(4).as_deref(), Some("2"));
     assert_eq!(name_at(40).as_deref(), Some("2"));
     assert_eq!(name_at(60), None, "después del fin del clip no hay nada");
+}
+
+#[test]
+fn keeps_keys_before_frame_one_as_preroll() {
+    // StartFrame 5: las claves caen en los frames -4 (cel "1") y -1 (cel "2").
+    let fx = fixture_from(true, 5);
+    let (doc, _, total, rep) = import_clip_bytes(&fx.file, "sint.clip", &|_| {}).unwrap();
+    assert_eq!((rep.start_frame, total, doc.frame), (-4, 43, 1));
+    let a = doc.layers.iter().find(|l| l.animated).unwrap();
+    let name_at = |f: i32| a.cel_at(f).and_then(|c| a.cel(c)).map(|c| c.name.clone());
+    assert_eq!(name_at(-4).as_deref(), Some("1"));
+    assert_eq!(name_at(-1).as_deref(), Some("2"));
+    assert_eq!(name_at(-5), None);
+    // StartFrame 260 (claves en -259 y -256): se recorta a -240 con el cel vigente ahí.
+    let fx = fixture_from(true, 260);
+    let (doc, _, _, rep) = import_clip_bytes(&fx.file, "sint.clip", &|_| {}).unwrap();
+    assert_eq!((rep.start_frame, doc.frame), (MIN_START_FRAME, MIN_START_FRAME));
+    let a = doc.layers.iter().find(|l| l.animated).unwrap();
+    assert_eq!(a.cel_at(MIN_START_FRAME).and_then(|c| a.cel(c)).map(|c| c.name.as_str()), Some("2"));
 }
 
 #[test]
@@ -303,7 +330,7 @@ fn real_samples_import_and_match_preview() {
         // mejor frame alrededor del actual (por si el desfase de exposición difiere)
         let mut best = (doc.frame, db);
         for f in [doc.frame - 2, doc.frame - 1, doc.frame + 1, doc.frame + 2] {
-            if f < 1 || f > total {
+            if f < rep.start_frame || f > total {
                 continue;
             }
             doc.set_frame(f);

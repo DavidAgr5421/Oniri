@@ -7,6 +7,7 @@
 #![allow(unused_imports)]
 use super::prelude::*;
 use super::PanelDim;
+use crate::document::MIN_START_FRAME;
 use egui::{pos2, vec2, Align, Align2, FontId, Layout, Painter, Rect, Sense, Stroke, StrokeKind, UiBuilder, Vec2};
 
 const HEADER_H: f32 = 38.0;
@@ -25,7 +26,8 @@ pub(crate) struct TimelineUi {
     /// Caché (id de capa, nº de cels) refrescada cada ~0.3 s.
     counts: Vec<(u32, i32)>,
     counts_t: f64,
-    counts_total: i32,
+    /// (inicio, fin) con los que se calculó `counts`.
+    counts_range: (i32, i32),
     /// Arrastre de redimensionado de un tramo.
     resize: Option<Resize>,
     /// Capa y frame bajo el último clic derecho (para el menú contextual).
@@ -51,6 +53,16 @@ enum Act {
     Delete(u32),
 }
 
+impl TimelineUi {
+    /// Al cambiar de documento (se conservan los anchos de celda y de pistas).
+    pub(super) fn reset_document(&mut self) {
+        (self.scroll_x, self.scroll_y) = (0.0, 0.0);
+        self.counts.clear();
+        self.counts_t = f64::NEG_INFINITY;
+        (self.resize, self.ctx) = (None, None);
+    }
+}
+
 impl Default for TimelineUi {
     fn default() -> Self {
         Self {
@@ -61,11 +73,21 @@ impl Default for TimelineUi {
             loop_playback: true,
             counts: Vec::new(),
             counts_t: f64::NEG_INFINITY,
-            counts_total: 0,
+            counts_range: (0, 0),
             resize: None,
             ctx: None,
         }
     }
+}
+
+/// Desplazamiento horizontal (px, sin scroll) del borde izquierdo de la columna del frame `f`.
+fn frame_to_x(f: i32, start: i32, cw: f32) -> f32 {
+    f.saturating_sub(start) as f32 * cw
+}
+
+/// Frame cuya columna contiene el desplazamiento `x` (inversa de `frame_to_x`, sin recortar).
+fn x_to_frame(x: f32, start: i32, cw: f32) -> i32 {
+    ((x / cw).floor() as i32).saturating_add(start)
 }
 
 /// Glifos de la cabecera (los que no están en `theme::Icon` se dibujan aquí).
@@ -191,12 +213,18 @@ impl OniriApp {
         ui.painter().hline(rect.x_range(), rect.max.y - 0.5, Stroke::new(1.0_f32, pal::BORDER()));
         let inner = rect.shrink2(vec2(8.0, 0.0));
 
-        // Derecha: frames totales y fps (el primero añadido queda más a la derecha).
+        // Derecha: último frame, inicio y fps (el primero añadido queda más a la derecha).
         ui.scope_builder(UiBuilder::new().max_rect(inner).layout(Layout::right_to_left(Align::Center)), |ui| {
-            let r = ui.add(egui::DragValue::new(&mut self.total_frames).range(1..=10000).prefix("frames "));
+            let r = ui.add(egui::DragValue::new(&mut self.total_frames).range(1..=10000).prefix("fin "));
             if r.changed() {
-                let f = self.doc.frame;
-                self.set_frame(f);
+                self.clamp_frame_to_range();
+            }
+            let mut start = self.start_frame;
+            let r = ui
+                .add(egui::DragValue::new(&mut start).range(MIN_START_FRAME..=1).prefix("inicio "))
+                .on_hover_text("Primer frame (0 o negativo = pre-roll). Subirlo oculta cels sin borrarlos");
+            if r.changed() {
+                self.set_start_frame(start);
             }
             ui.add(egui::DragValue::new(&mut self.fps).range(1..=60).suffix(" fps"));
         });
@@ -208,7 +236,7 @@ impl OniriApp {
             let total = self.total_frames;
             let sq = vec2(26.0, 26.0);
             if glyph_btn(ui, sq, "Primer frame", false, G::First).clicked() {
-                self.set_frame(1);
+                self.set_frame(self.start_frame);
             }
             if glyph_btn(ui, sq, "Frame anterior", false, G::Prev).clicked() {
                 self.set_frame(cur - 1);
@@ -267,6 +295,8 @@ impl OniriApp {
         tl.cell_w = tl.cell_w.clamp(10.0, 64.0);
         let cw = tl.cell_w;
         let total = self.total_frames.max(1);
+        let start = self.start_frame.min(1);
+        let n_frames = self.frame_range().count();
         let cur = self.doc.frame;
 
         let track = Rect::from_min_max(body.min, pos2(body.min.x + tl.track_w, body.max.y));
@@ -277,7 +307,7 @@ impl OniriApp {
         let rows_rect = Rect::from_min_max(pos2(grid.min.x, grid.min.y + RULER_H), grid.max);
 
         let n_rows = anim_rows(&self.doc).count();
-        let content_w = total as f32 * cw + 40.0;
+        let content_w = n_frames as f32 * cw + 40.0;
         let content_h = n_rows as f32 * ROW_H;
         let max_x = (content_w - grid.width()).max(0.0);
         let max_y = (content_h - rows_rect.height()).max(0.0);
@@ -296,7 +326,7 @@ impl OniriApp {
         }
         // Auto-scroll: mantener el cabezal visible durante la reproducción.
         if self.is_playing {
-            let x0 = (cur - 1) as f32 * cw;
+            let x0 = frame_to_x(cur, start, cw);
             if x0 < tl.scroll_x || x0 + cw > tl.scroll_x + grid.width() {
                 tl.scroll_x = (x0 - cw * 2.0).max(0.0);
             }
@@ -307,19 +337,19 @@ impl OniriApp {
 
         // Caché del contador de cels por capa.
         let now = ui.input(|i| i.time);
-        if tl.counts_total != total || tl.counts.len() != n_rows || now - tl.counts_t > 0.3 {
+        if tl.counts_range != (start, total) || tl.counts.len() != n_rows || now - tl.counts_t > 0.3 {
             tl.counts.clear();
             for (_, l) in anim_rows(&self.doc) {
-                tl.counts.push((l.id, l.cel_count(total) as i32));
+                tl.counts.push((l.id, l.cel_count(start, total) as i32));
             }
             tl.counts_t = now;
-            tl.counts_total = total;
+            tl.counts_range = (start, total);
         }
 
-        let x_of = |f: i32| grid.min.x - sx + (f - 1) as f32 * cw;
-        let first = ((sx / cw).floor() as i32 + 1).max(1);
-        let last = (((sx + grid.width()) / cw).ceil() as i32 + 1).min(total);
-        let frame_at = |x: f32| (((x - grid.min.x + sx) / cw).floor() as i32 + 1).clamp(1, total);
+        let x_of = |f: i32| grid.min.x - sx + frame_to_x(f, start, cw);
+        let first = x_to_frame(sx, start, cw).max(start);
+        let last = (((sx + grid.width()) / cw).ceil() as i32).saturating_add(start).min(total);
+        let frame_at = |x: f32| x_to_frame(x - grid.min.x + sx, start, cw).clamp(start, total);
 
         let mut select: Option<usize> = None;
         let mut toggle_vis: Option<usize> = None;
@@ -362,8 +392,10 @@ impl OniriApp {
         // Longitud en vivo del tramo que se está redimensionando.
         if let Some(rs) = tl.resize.as_mut() {
             if let (Some(p), Some(layer)) = (ui.input(|i| i.pointer.latest_pos()), self.doc.layers.get(rs.idx)) {
-                let mut len = (((p.x - x_of(rs.start)) / cw).round() as i32).max(1);
-                if let Some(n) = layer.spans(total).iter().find(|s| s.start > rs.start) {
+                // Si el tramo empieza en pre-roll oculto, no se acorta hasta desaparecer.
+                let min_len = start.saturating_sub(rs.start).saturating_add(1).max(1);
+                let mut len = (((p.x - x_of(rs.start)) / cw).round() as i32).max(min_len);
+                if let Some(n) = layer.spans(rs.start, total).iter().find(|s| s.start > rs.start) {
                     len = len.min(n.start - rs.start);
                 }
                 rs.len = len.min(total + 1 - rs.start).max(1);
@@ -442,6 +474,11 @@ impl OniriApp {
             gp.rect_filled(rows_rect, 0.0, pal::TIMELINE_GRID());
             let thin = Stroke::new(1.0_f32, pal::BORDER().gamma_multiply(0.35));
             let strong = Stroke::new(1.0_f32, pal::BORDER().gamma_multiply(0.7));
+            if start < 1 {
+                // Pre-roll (frames <= 0) teñido.
+                let pre = Rect::from_min_max(pos2(x_of(start), rows_rect.min.y), pos2(x_of(1), rows_rect.max.y));
+                gp.rect_filled(pre, 0.0, pal::ACCENT_PURPLE().gamma_multiply(0.10));
+            }
             for f in first..=last {
                 let x = x_of(f) + cw - 0.5;
                 gp.vline(x, rows_rect.y_range(), if f % 5 == 0 { strong } else { thin });
@@ -460,7 +497,7 @@ impl OniriApp {
                 }
                 gp.hline(rows_rect.x_range(), y + ROW_H - 0.5, Stroke::new(1.0_f32, pal::BORDER().gamma_multiply(0.6)));
                 let active_row = idx == self.doc.active;
-                for span in layer.spans(total) {
+                for span in layer.spans(start, total) {
                     if span.end <= first || span.start > last {
                         continue;
                     }
@@ -504,7 +541,9 @@ impl OniriApp {
                             gp.vline(ex - 1.5, b.y_range(), Stroke::new(2.0_f32, pal::HIGHLIGHT()));
                         }
                         if h.drag_started() {
-                            start_resize = Some(Resize { idx, start: span.start, len: span.len() });
+                            // Inicio real del tramo (puede estar en pre-roll oculto).
+                            let real = layer.span_at(span.start).map_or(span.start, |s| s.start);
+                            start_resize = Some(Resize { idx, start: real, len: span.end.saturating_sub(real) });
                         }
                     }
                 }
@@ -539,12 +578,17 @@ impl OniriApp {
             for f in first..=last {
                 let x = x_of(f);
                 rp.vline(x + cw - 0.5, ruler.y_range(), tick);
+                let cell = Rect::from_min_size(pos2(x, ruler.min.y), vec2(cw, RULER_H));
                 if f == 1 {
-                    rp.rect_filled(Rect::from_min_size(pos2(x, ruler.min.y), vec2(cw, RULER_H)), 0.0, pal::HIGHLIGHT().gamma_multiply(0.15));
+                    rp.rect_filled(cell, 0.0, pal::HIGHLIGHT().gamma_multiply(0.15));
+                } else if f <= 0 {
+                    rp.rect_filled(cell, 0.0, pal::ACCENT_PURPLE().gamma_multiply(if f == 0 { 0.28 } else { 0.14 }));
                 }
                 if f == 1 || f % 5 == 0 {
                     let col = if f == 1 {
                         pal::HIGHLIGHT()
+                    } else if f == 0 {
+                        pal::ACCENT_LAVENDER()
                     } else if f % 10 == 0 {
                         pal::TEXT()
                     } else {
@@ -616,7 +660,9 @@ impl OniriApp {
             return;
         }
         let Some(layer) = self.doc.layers.get(idx) else { return };
-        let span = layer.spans(total).into_iter().find(|s| frame >= s.start && frame < s.end);
+        let span = layer.spans(self.start_frame, total).into_iter().find(|s| frame >= s.start && frame < s.end);
+        // Los cambios de duración usan el inicio real (el tramo puede empezar en pre-roll oculto).
+        let real_start = span.map(|s| layer.span_at(s.start).map_or(s.start, |r| r.start));
         let cels = layer.cel_list();
         let has_clip = self.doc.has_cel_clipboard();
         let mut act: Option<Act> = None;
@@ -685,12 +731,37 @@ impl OniriApp {
                 None => Ok(()),
             },
             Act::Assign(id) => self.doc.anim_expose(frame, id),
-            Act::Dur(n) => span.map_or(Ok(()), |s| self.doc.anim_set_duration(s.start, n)),
-            Act::DurDelta(d) => span.map_or(Ok(()), |s| self.doc.anim_set_duration(s.start, (s.len() + d).max(1))),
+            Act::Dur(n) => real_start.map_or(Ok(()), |a| self.doc.anim_set_duration(a, n)),
+            Act::DurDelta(d) => span.zip(real_start).map_or(Ok(()), |(s, a)| {
+                self.doc.anim_set_duration(a, s.end.saturating_sub(a).saturating_add(d).max(1))
+            }),
             Act::Delete(c) => self.doc.anim_delete_cel(c),
         };
         if let Err(m) = res {
             self.status_msg = m.to_string();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frame_x_conversion_with_preroll() {
+        let cw = 24.0;
+        for start in [1, 0, -3, MIN_START_FRAME] {
+            assert_eq!(frame_to_x(start, start, cw), 0.0);
+            for f in [start, -2, 0, 1, 7, 100] {
+                if f < start {
+                    continue;
+                }
+                let x = frame_to_x(f, start, cw);
+                assert_eq!(x_to_frame(x, start, cw), f);
+                assert_eq!(x_to_frame(x + cw - 0.5, start, cw), f);
+            }
+        }
+        assert_eq!(frame_to_x(1, -3, cw), 96.0);
+        assert_eq!(x_to_frame(-1.0, -3, cw), -4);
     }
 }

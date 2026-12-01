@@ -424,7 +424,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("oniri_cold_test_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join("c.oniri");
-        crate::io::save_project(&p, &d, 24, 24).unwrap();
+        crate::io::save_project(&p, &d, 24, crate::document::FrameRange::new(1, 24)).unwrap();
         let (mut d2, ..) = crate::io::load_project(&p).unwrap();
         d2.onion.enabled = false;
         let mut a = anim_doc(24, usize::MAX);

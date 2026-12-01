@@ -36,6 +36,15 @@ pub(crate) struct RulerUi {
     mirrors: Vec<Track>,
 }
 
+impl RulerUi {
+    /// Al cambiar de documento (se conservan las preferencias).
+    pub(super) fn reset_document(&mut self) {
+        (self.creating, self.drag, self.sym) = (None, None, None);
+        self.snap = Default::default();
+        self.mirrors.clear();
+    }
+}
+
 impl Default for RulerUi {
     fn default() -> Self {
         Self {

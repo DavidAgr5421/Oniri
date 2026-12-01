@@ -94,11 +94,14 @@ pub struct TipParams {
     pub follow_direction: bool,
     /// 0..1: rotación aleatoria adicional (1 = ±180°).
     pub random_rotation: f32,
+    /// Sumar al ángulo la dirección en que se inclina el lápiz.
+    #[serde(default)]
+    pub follow_tilt: bool,
 }
 
 impl Default for TipParams {
     fn default() -> Self {
-        Self { tips: vec![TipShape::Round], cycle: TipCycle::Sequential, thickness: 1.0, rotation: 0.0, follow_direction: false, random_rotation: 0.0 }
+        Self { tips: vec![TipShape::Round], cycle: TipCycle::Sequential, thickness: 1.0, rotation: 0.0, follow_direction: false, random_rotation: 0.0, follow_tilt: false }
     }
 }
 
@@ -136,9 +139,46 @@ impl PaperKind {
     }
 }
 
+/// Cómo se combina el papel con la cobertura de la tinta (modos propios de Oniri).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize, Default)]
+pub enum TextureMode {
+    /// El papel atenúa la tinta de forma proporcional.
+    #[default]
+    Multiply,
+    /// El papel resta cobertura: los trazos suaves desaparecen en los valles.
+    Subtract,
+    /// Como restar, pero con corte duro: grano seco que solo se llena con tinta densa.
+    Relief,
+}
+
+impl TextureMode {
+    pub const ALL: [TextureMode; 3] = [Self::Multiply, Self::Subtract, Self::Relief];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Multiply => "Multiplicar",
+            Self::Subtract => "Restar",
+            Self::Relief => "Relieve",
+        }
+    }
+
+    /// `cover` y `paper` en 0..1 (`paper` = 1 es la cresta del grano). Nunca supera `cover`.
+    #[inline(always)]
+    pub fn apply(self, cover: f32, density: f32, paper: f32) -> f32 {
+        let cut = density * (1.0 - paper);
+        match self {
+            Self::Multiply => cover * (1.0 - cut),
+            Self::Subtract => (cover - cut).max(0.0),
+            Self::Relief => ((cover - cut) * 3.0).clamp(0.0, cover.max(0.0)),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TextureParams {
     pub enabled: bool,
+    #[serde(default)]
+    pub mode: TextureMode,
     pub kind: PaperKind,
     /// Escala (1 = 100 %: un píxel de textura por píxel de documento).
     pub scale: f32,
@@ -155,7 +195,7 @@ pub struct TextureParams {
 
 impl Default for TextureParams {
     fn default() -> Self {
-        Self { enabled: false, kind: PaperKind::Paper, scale: 1.0, density: 0.5, contrast: 0.0, brightness: 0.0, reverse: false, per_stroke: false }
+        Self { enabled: false, mode: TextureMode::Multiply, kind: PaperKind::Paper, scale: 1.0, density: 0.5, contrast: 0.0, brightness: 0.0, reverse: false, per_stroke: false }
     }
 }
 

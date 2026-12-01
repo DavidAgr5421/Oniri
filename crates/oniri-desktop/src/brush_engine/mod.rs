@@ -14,6 +14,7 @@ pub mod decoration;
 pub mod engine;
 pub mod mix;
 pub mod noise;
+pub mod outline;
 pub mod params;
 pub mod presets;
 pub mod stroke_buf;
@@ -24,7 +25,7 @@ pub mod wateredge;
 pub use curve::{Curve, DabInputs, Effector};
 pub use engine::{DabHook, DabInfo, DabPatch, PixelSource, StrokeEngine};
 pub use params::{
-    BrushParams, DualParams, IntervalMode, JitterParams, MixParams, PaperKind, SprayParams, StrokeBlend, TextureParams, TipCycle,
+    BrushParams, DualParams, IntervalMode, JitterParams, MixParams, PaperKind, SprayParams, StrokeBlend, TextureMode, TextureParams, TipCycle,
     TipParams, TipShape, WaterEdge,
 };
 pub use tip::ProcTip;

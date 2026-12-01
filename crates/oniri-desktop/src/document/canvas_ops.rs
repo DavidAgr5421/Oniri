@@ -9,22 +9,11 @@
 use super::*;
 use oniri_brush_core::TransformResampleCore;
 
-/// Lado máximo del lienzo en píxeles.
-pub const MAX_CANVAS_SIDE: u32 = 16384;
-/// Área máxima (px): acota la memoria de la composición (4 bytes/px) y de los buffers temporales.
-pub const MAX_CANVAS_PIXELS: u64 = 64 * 1024 * 1024;
-
 fn check_size(w: u32, h: u32, min: u32) -> Result<(), &'static str> {
-    if w < min || h < min {
-        return Err(if min > 1 { "El lado mínimo es 16 px" } else { "El lienzo no puede quedar vacío" });
+    if min > 1 && (w < min || h < min) {
+        return Err("El lado mínimo es 16 px");
     }
-    if w > MAX_CANVAS_SIDE || h > MAX_CANVAS_SIDE {
-        return Err("El lado máximo es 16384 px");
-    }
-    if w as u64 * h as u64 > MAX_CANVAS_PIXELS {
-        return Err("El lienzo es demasiado grande (máx. 64 megapíxeles)");
-    }
-    Ok(())
+    check_canvas_size(w, h)
 }
 
 /// Traslada la superficie: el píxel `(x, y)` pasa a `(x+ox, y+oy)` en un lienzo `nw`×`nh`
@@ -123,6 +112,13 @@ fn resample_surface(s: &TiledSurface, nw: u32, nh: u32, mode: ResampleMode) -> T
     TiledSurface::from_rgba(nw, nh, &out, nw, nh)
 }
 
+/// Parte de `DocMeta` que una operación de lienzo transforma (se intercambia al deshacer).
+pub(super) struct CanvasGeom {
+    pub(super) guides: PageGuides,
+    /// Solo si la operación cambió la resolución.
+    pub(super) dpi: Option<f32>,
+}
+
 impl Document {
     fn canvas_guard(&self) -> Result<(), &'static str> {
         if self.stroke.is_some() {
@@ -179,9 +175,14 @@ impl Document {
     }
 
     /// Sustituye capas y tamaño, y registra UN paso de deshacer.
-    fn commit_canvas(&mut self, nw: u32, nh: u32, new_layers: Vec<Layer>) {
+    /// `guides`: guías ya transformadas; `dpi`: resolución nueva si la operación la cambia.
+    fn commit_canvas(&mut self, nw: u32, nh: u32, new_layers: Vec<Layer>, guides: PageGuides, dpi: Option<f32>) {
         let old = std::mem::replace(&mut self.layers, new_layers);
-        let entry = HistoryEntry::Canvas { w: self.width, h: self.height, layers: old, selection: self.selection.take() };
+        let geom = Box::new(CanvasGeom {
+            guides: std::mem::replace(&mut self.meta.guides, guides),
+            dpi: dpi.map(|d| std::mem::replace(&mut self.meta.dpi, d)),
+        });
+        let entry = HistoryEntry::Canvas { w: self.width, h: self.height, layers: old, selection: self.selection.take(), geom };
         self.width = nw;
         self.height = nh;
         self.after_canvas_change();
@@ -198,7 +199,8 @@ impl Document {
             return Ok(());
         }
         let layers = self.map_layers(&move |s| translate_surface(s, new_w, new_h, off_x, off_y));
-        self.commit_canvas(new_w, new_h, layers);
+        let guides = self.meta.guides.translated(off_x, off_y, new_w, new_h);
+        self.commit_canvas(new_w, new_h, layers, guides, None);
         Ok(())
     }
 
@@ -235,8 +237,14 @@ impl Document {
         if new_w == self.width && new_h == self.height {
             return Ok(());
         }
+        let (w, h) = (self.width, self.height);
+        // Se conserva el tamaño físico: la resolución escala con los píxeles (media geométrica
+        // de ambos ejes si la escala no es proporcional).
+        let scale = ((new_w as f64 / w as f64) * (new_h as f64 / h as f64)).sqrt();
+        let dpi = ((self.meta.dpi as f64 * scale) as f32).clamp(MIN_DPI, MAX_DPI);
         let layers = self.map_layers(&move |s| resample_surface(s, new_w, new_h, mode));
-        self.commit_canvas(new_w, new_h, layers);
+        let guides = self.meta.guides.scaled(w, h, new_w, new_h);
+        self.commit_canvas(new_w, new_h, layers, guides, Some(dpi));
         Ok(())
     }
 
@@ -255,7 +263,8 @@ impl Document {
             2 => self.map_layers(&move |s| remap_surface(s, nw, nh, |x, y| (w - 1 - x, h - 1 - y))),
             _ => self.map_layers(&move |s| remap_surface(s, nw, nh, |x, y| (y, w - 1 - x))),
         };
-        self.commit_canvas(nw, nh, layers);
+        let guides = self.meta.guides.rotated(q, w, h);
+        self.commit_canvas(nw, nh, layers, guides, None);
         Ok(())
     }
 
@@ -268,7 +277,8 @@ impl Document {
         } else {
             self.map_layers(&move |s| remap_surface(s, w, h, |x, y| (x, h - 1 - y)))
         };
-        self.commit_canvas(w, h, layers);
+        let guides = self.meta.guides.flipped(horizontal, w, h);
+        self.commit_canvas(w, h, layers, guides, None);
         Ok(())
     }
 }
@@ -466,7 +476,7 @@ mod tests {
         d.change_resolution(64, 64, ResampleMode::Bicubic).unwrap();
         assert!(px(&d, 15, 15)[3] > 200);
         assert!(d.change_resolution(8, 8, ResampleMode::Bilinear).is_err());
-        assert!(d.change_resolution(20000, 20, ResampleMode::Bilinear).is_err());
+        assert!(d.change_resolution(40001, 20, ResampleMode::Bilinear).is_err());
     }
 
     #[test]

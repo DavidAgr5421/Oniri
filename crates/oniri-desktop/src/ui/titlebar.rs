@@ -99,6 +99,7 @@ impl OniriApp {
             .as_ref()
             .and_then(|p| p.file_name())
             .map(|n| n.to_string_lossy().to_string())
+            .or_else(|| self.ui.session.doc_name.clone())
             .unwrap_or_else(|| "Sin título".into());
         let title = format!("{doc}  ·  {}×{}", self.doc.width, self.doc.height);
         let font = egui::TextStyle::Small.resolve(ui.style());

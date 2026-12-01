@@ -37,6 +37,7 @@ impl SbTile {
 
 /// Textura aplicada a todo el trazo al componer.
 pub struct TexComp<'a> {
+    pub mode: super::params::TextureMode,
     pub tex: &'a PaperTex,
     pub scale: f32,
     pub lut: &'a [f32; 256],
@@ -255,7 +256,7 @@ impl StrokeBuf {
                         let mut sa = a16 as f32 * (1.0 / 65535.0);
                         if let Some(tc) = &cfg.tex {
                             let m = tc.lut[tc.tex.sample(xx as i32, y as i32, tc.scale) as usize];
-                            sa *= 1.0 - tc.density * (1.0 - m);
+                            sa = tc.mode.apply(sa, tc.density, m);
                         }
                         let mut dark = 0.0;
                         sa *= cfg.opacity;

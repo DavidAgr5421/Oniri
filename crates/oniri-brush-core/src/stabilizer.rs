@@ -89,18 +89,26 @@ impl StrokeStabilizerCore {
         self.current_speed = speed;
 
         if stabilization <= 0.0 {
+            // Sin filtro: la salida es la muestra aceptada. Con un historial de un solo punto,
+            // el trazo emitido termina exactamente en él (sin remate pendiente).
             self.smoothed_x = x;
             self.smoothed_y = y;
-        } else {
-            // Estabilización adaptativa a la velocidad:
-            // Trazos lentos y minuciosos obtienen estabilización fuerte,
-            // mientras curvas rápidas y expresivas no sufren retraso elástico (rubber-band lag).
-            let base_alpha = 1.0 / (1.0 + stabilization * 0.42);
-            let speed_norm = ((speed - 2.0) / 36.0).clamp(0.0, 1.0);
-            let alpha = base_alpha + ((base_alpha * 2.4).min(0.82) - base_alpha) * (speed_norm * speed_norm);
-            self.smoothed_x += (x - self.smoothed_x) * alpha;
-            self.smoothed_y += (y - self.smoothed_y) * alpha;
+            self.hist.clear();
+            self.hist.push(SmoothPoint { x, y, p: pressure });
+            self.emitted_points.extend_from_slice(&[x, y, pressure]);
+            return 1;
         }
+
+        // Estabilización adaptativa a la velocidad:
+        // Trazos lentos y minuciosos obtienen estabilización fuerte,
+        // mientras curvas rápidas y expresivas no sufren retraso elástico (rubber-band lag).
+        let base_alpha = 1.0 / (1.0 + stabilization * 0.42);
+        let speed_norm = ((speed - 2.0) / 36.0).clamp(0.0, 1.0);
+        // El tope rápido nunca baja de base_alpha: ir rápido no puede suavizar más.
+        let fast_alpha = (base_alpha * 2.4).min(0.82).max(base_alpha);
+        let alpha = base_alpha + (fast_alpha - base_alpha) * (speed_norm * speed_norm);
+        self.smoothed_x += (x - self.smoothed_x) * alpha;
+        self.smoothed_y += (y - self.smoothed_y) * alpha;
 
         // Subdivisión cuadrática Bézier continua
         let pt = SmoothPoint {
@@ -158,26 +166,39 @@ impl StrokeStabilizerCore {
         self.emitted_points.len() / 3
     }
 
-    /// Al soltar el lápiz, emite el segmento final hasta el punto de liberación exacto
+    /// Al soltar el lápiz, emite el segmento final hasta el último punto crudo aceptado:
+    /// Bézier cuadrática desde el punto medio (donde quedó el trazo), con control en el último
+    /// punto suavizado. Solo remata una vez.
     pub fn flush_tail(&mut self) -> usize {
         self.emitted_points.clear();
         if self.hist.len() >= 2 {
-            let last = *self.hist.last().unwrap();
+            let last = self.hist[self.hist.len() - 1];
             let prev = self.hist[self.hist.len() - 2];
             let mx = (prev.x + last.x) * 0.5;
             let my = (prev.y + last.y) * 0.5;
             let mp = (prev.p + last.p) * 0.5;
+            let (rx, ry) = (self.raw_last_x, self.raw_last_y);
 
-            // Interpolación de remate
-            for i in 1..=2 {
-                let t = (i as f32) / 2.0;
-                let x = mx + (last.x - mx) * t;
-                let y = my + (last.y - my) * t;
-                let p = mp + (last.p - mp) * t;
-                self.emitted_points.push(x);
-                self.emitted_points.push(y);
-                self.emitted_points.push(p);
+            // Subdivisiones según la longitud del polígono de control (acota la curva).
+            let len = ((last.x - mx).powi(2) + (last.y - my).powi(2)).sqrt()
+                + ((rx - last.x).powi(2) + (ry - last.y).powi(2)).sqrt();
+            let subdivisions = ((len / 6.0).ceil() as usize).clamp(2, 32);
+
+            // Desde i = 1: el punto medio ya se emitió.
+            for i in 1..=subdivisions {
+                let t = (i as f32) / (subdivisions as f32);
+                let mt = 1.0 - t;
+                let x = mt * mt * mx + 2.0 * mt * t * last.x + t * t * rx;
+                let y = mt * mt * my + 2.0 * mt * t * last.y + t * t * ry;
+                // La presión no se suaviza: la del último punto es la cruda.
+                let p = mt * mp + t * last.p;
+                self.emitted_points.extend_from_slice(&[x, y, p]);
             }
+
+            self.smoothed_x = rx;
+            self.smoothed_y = ry;
+            self.hist.clear();
+            self.hist.push(SmoothPoint { x: rx, y: ry, p: last.p });
         }
         self.emitted_points.len() / 3
     }

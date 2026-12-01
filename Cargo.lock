@@ -2404,6 +2404,8 @@ dependencies = [
  "serde_json",
  "ttf-parser",
  "wgpu",
+ "windows-sys 0.52.0",
+ "winit",
  "winresource",
  "zip",
 ]

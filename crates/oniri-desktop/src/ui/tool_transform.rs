@@ -63,6 +63,14 @@ fn mesh_identity(kind: MeshKind, f: &Floating, nx: usize, ny: usize) -> (usize, 
     }
 }
 
+impl TransformUi {
+    /// Al cambiar de documento (se conservan las preferencias).
+    pub(super) fn reset_document(&mut self) {
+        (self.mesh, self.xform, self.drag, self.gizmo) = (None, XForm::default(), DragMode::None, false);
+        (self.tex, self.tex_rev) = (None, u64::MAX);
+    }
+}
+
 /// Estado de UI de este módulo.
 pub(crate) struct TransformUi {
     mesh: Option<MeshState>,
@@ -90,6 +98,34 @@ impl Default for TransformUi {
             tex_rev: u64::MAX,
             tex_mode: ResampleMode::Bilinear,
         }
+    }
+}
+
+/// Imagen de la vista previa flotante, reducida (conservando proporción) si algún lado supera
+/// `max_side`.
+fn preview_image(rgba: &[u8], size: [usize; 2], max_side: usize) -> egui::ColorImage {
+    let long = size[0].max(size[1]);
+    if long <= max_side {
+        return egui::ColorImage::from_rgba_unmultiplied(size, rgba);
+    }
+    let fit = |s: usize| ((s as u64 * max_side as u64 / long as u64) as u32).max(1);
+    let (w, h) = (fit(size[0]), fit(size[1]));
+    let src = image::ImageBuffer::<image::Rgba<u8>, &[u8]>::from_raw(size[0] as u32, size[1] as u32, rgba)
+        .expect("el flotante mide w*h*4 bytes");
+    let small = image::imageops::thumbnail(&src, w, h);
+    egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], small.as_raw())
+}
+
+#[cfg(test)]
+mod preview_tests {
+    use super::preview_image;
+
+    #[test]
+    fn preview_fits_gpu_limit() {
+        let rgba = vec![255u8; 100 * 10 * 4];
+        assert_eq!(preview_image(&rgba, [100, 10], 100).size, [100, 10]);
+        assert_eq!(preview_image(&rgba, [100, 10], 50).size, [50, 5]);
+        assert_eq!(preview_image(&rgba, [10, 100], 8).size, [1, 8]);
     }
 }
 
@@ -194,7 +230,7 @@ impl OniriApp {
         }
     }
 
-    fn tf_commit(&mut self) {
+    pub(super) fn tf_commit(&mut self) {
         let (x, m) = (self.ui.transform.xform, self.ui.transform.interp);
         if let Some(mesh) = self.ui.transform.mesh.take() {
             let (gx, gy, pts) = mesh_grid(&mesh);
@@ -406,7 +442,9 @@ impl OniriApp {
             let t = &self.ui.transform;
             if t.tex.is_none() || t.tex_rev != rev || t.tex_mode != mode {
                 let f = self.doc.floating().unwrap();
-                let img = egui::ColorImage::from_rgba_unmultiplied(size, &f.rgba);
+                // Una imagen pegada puede superar el lado máximo de textura de la GPU: solo la vista
+                // previa se reduce (los UV son normalizados); `f.rgba` sigue completo.
+                let img = preview_image(&f.rgba, size, ctx.input(|i| i.max_texture_side));
                 let opts = if mode == ResampleMode::Nearest { egui::TextureOptions::NEAREST } else { egui::TextureOptions::LINEAR };
                 let tex = ctx.load_texture("transform_floating", img, opts);
                 let t = &mut self.ui.transform;

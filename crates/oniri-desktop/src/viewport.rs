@@ -13,6 +13,19 @@ pub struct ViewportState {
     /// Cuadrícula sobre el lienzo (Ver > Cuadrícula) y su paso en px de documento.
     pub show_grid: bool,
     pub grid_px: f32,
+    /// Guías de página del documento (Ver > Guías de página).
+    pub show_guides: bool,
+}
+
+/// Zoom mínimo de los controles (rueda, pasos).
+const MIN_ZOOM: f32 = 0.05;
+/// Zoom mínimo al ajustar a pantalla: una tira de 40000 px también tiene que caber.
+const MIN_FIT_ZOOM: f32 = 0.001;
+
+/// Acota un zoom pedido desde `old`. Si se estaba por debajo del mínimo (tras ajustar un lienzo
+/// enorme), alejar no salta hacia arriba.
+fn clamp_zoom(new: f32, old: f32) -> f32 {
+    new.clamp(MIN_ZOOM.min(old), 64.0)
 }
 
 impl Default for ViewportState {
@@ -25,6 +38,7 @@ impl Default for ViewportState {
             flip_y: false,
             show_grid: false,
             grid_px: 64.0,
+            show_guides: true,
         }
     }
 }
@@ -38,7 +52,7 @@ impl ViewportState {
 
         let scale_w = avail_w / doc_w;
         let scale_h = avail_h / doc_h;
-        self.zoom = scale_w.min(scale_h).clamp(0.05, 50.0);
+        self.zoom = scale_w.min(scale_h).clamp(MIN_FIT_ZOOM, 50.0);
         self.pan = egui::Vec2::ZERO;
         self.rotation_rad = 0.0;
     }
@@ -49,10 +63,18 @@ impl ViewportState {
         egui::vec2(if self.flip_x { -v.x } else { v.x }, if self.flip_y { -v.y } else { v.y })
     }
 
+    /// Dirección de pantalla (radianes, y hacia abajo) → dirección en el documento, deshaciendo la
+    /// rotación y el volteo de la vista.
+    pub fn screen_angle_to_doc(&self, angle: f32) -> f32 {
+        let (s, c) = (angle - self.rotation_rad).sin_cos();
+        let v = self.mirror(egui::vec2(c, s));
+        v.y.atan2(v.x)
+    }
+
     /// Zoom por pasos centrado en `pivot` (pantalla). `factor` > 1 acerca.
     pub fn zoom_step(&mut self, factor: f32, pivot: egui::Pos2, center: egui::Pos2) {
         let old = self.zoom;
-        let new = (old * factor).clamp(0.05, 64.0);
+        let new = clamp_zoom(old * factor, old);
         let rel = pivot - (center + self.pan);
         self.pan += rel * (1.0 - new / old);
         self.zoom = new;
@@ -129,7 +151,7 @@ impl ViewportState {
             let pointer_pos = ui.input(|i| i.pointer.hover_pos()).unwrap_or(center);
             let zoom_factor = if scroll_delta > 0.0 { 1.15 } else { 1.0 / 1.15 };
             let old_zoom = self.zoom;
-            let new_zoom = (old_zoom * zoom_factor).clamp(0.05, 64.0);
+            let new_zoom = clamp_zoom(old_zoom * zoom_factor, old_zoom);
 
             // Ajustar el paneo para que el punto bajo el cursor permanezca inmóvil
             let pivot = pointer_pos - (center + self.pan);
@@ -153,6 +175,36 @@ impl ViewportState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tall_strip_fits_and_zoom_controls_do_not_jump() {
+        let mut v = ViewportState::default();
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        v.fit_to_rect(rect, 1000.0, 40000.0);
+        assert!(v.zoom * 40000.0 <= 600.0);
+        let fit = v.zoom;
+        v.zoom_step(0.8, rect.center(), rect.center());
+        assert_eq!(v.zoom, fit);
+        v.zoom_step(1.25, rect.center(), rect.center());
+        assert!((v.zoom - fit * 1.25).abs() < 1e-6);
+        v.zoom = 0.06;
+        v.zoom_step(0.5, rect.center(), rect.center());
+        assert_eq!(v.zoom, 0.05);
+    }
+
+    #[test]
+    fn screen_angle_matches_point_mapping() {
+        for (rot, fx, fy) in [(0.0, false, false), (0.7, false, false), (0.7, true, false), (-2.0, false, true), (1.3, true, true)] {
+            let v = ViewportState { rotation_rad: rot, flip_x: fx, flip_y: fy, zoom: 1.7, ..Default::default() };
+            let c = egui::pos2(100.0, 80.0);
+            let a = 0.4f32;
+            let p = v.screen_to_doc_unclamped(c, c, 200.0, 100.0);
+            let q = v.screen_to_doc_unclamped(c + egui::vec2(a.cos(), a.sin()) * 10.0, c, 200.0, 100.0);
+            let expected = (q - p).normalized();
+            let got = v.screen_angle_to_doc(a);
+            assert!((egui::vec2(got.cos(), got.sin()) - expected).length() < 1e-4, "{rot} {fx} {fy}");
+        }
+    }
 
     #[test]
     fn test_viewport_coord_roundtrip() {

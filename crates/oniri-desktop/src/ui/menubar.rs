@@ -10,6 +10,12 @@ pub(crate) struct MenubarUi {
     pub about_open: bool,
 }
 
+/// Nombre sugerido al exportar el frame actual (`frame_007.png`; en pre-roll, `frame_-003.png`).
+fn frame_png_name(f: i32) -> String {
+    let sign = if f < 0 { "-" } else { "" };
+    format!("frame_{sign}{:03}.png", f.unsigned_abs())
+}
+
 /// Ítem de menú con atajo alineado a la derecha en `TEXT_DIM`.
 fn menu_item(ui: &mut egui::Ui, label: &str, shortcut: &str, enabled: bool) -> egui::Response {
     let mut b = egui::Button::new(label);
@@ -83,6 +89,7 @@ impl OniriApp {
         }
         self.about_window(ctx);
         self.appearance_window(ctx);
+        self.pen_window(ctx);
     }
 
     /// Ventana modal-ligera "Acerca de Oniri", centrada y fija.
@@ -120,10 +127,8 @@ impl OniriApp {
         ui.menu_button("Archivo", |ui| {
             ui.set_min_width(240.0);
             if menu_item(ui, "Nuevo", "Ctrl+N", true).clicked() {
-                self.doc = Document::new(self.doc.width, self.doc.height);
-                self.canvas_texture = None;
-                self.status_msg = "Nuevo documento".into();
                 ui.close_menu();
+                self.request_new_document();
             }
             self.menu_file_project(ui);
             ui.separator();
@@ -141,11 +146,15 @@ impl OniriApp {
             if menu_item(ui, "Exportar frame como PNG…", "", true).clicked() {
                 if let Some(path) = rfd::FileDialog::new()
                     .add_filter("PNG", &["png"])
-                    .set_file_name(format!("frame_{:03}.png", self.doc.frame))
+                    .set_file_name(frame_png_name(self.doc.frame))
                     .save_file()
                 {
-                    let _ = image::save_buffer(path, &self.doc.composite, self.doc.width, self.doc.height, image::ExtendedColorType::Rgba8);
-                    self.status_msg = "Frame exportado a PNG".into();
+                    self.status_msg = match crate::io::export_frame_png(&path, &mut self.doc) {
+                        Ok(()) => "Frame exportado a PNG".into(),
+                        Err(e) => format!("Error al exportar el frame: {e}"),
+                    };
+                    // La exportación recompone sin papel cebolla: hay que volver a subir la textura.
+                    self.canvas_texture.reset();
                 }
                 ui.close_menu();
             }
@@ -180,6 +189,10 @@ impl OniriApp {
                 ui.close_menu();
             }
             ui.separator();
+            if menu_item(ui, "Lápiz y tableta…", "", true).clicked() {
+                self.open_pen_dialog();
+                ui.close_menu();
+            }
             if menu_item(ui, "Preferencias de apariencia…", "Ctrl+,", true).clicked() {
                 self.ui.appearance.open = true;
                 ui.close_menu();
@@ -257,6 +270,7 @@ impl OniriApp {
             if ui.checkbox(&mut self.show_metrics, "Métricas de rendimiento  (F3)").changed() {
                 ui.close_menu();
             }
+            ui.checkbox(&mut self.viewport.show_guides, "Guías de página").on_hover_text(super::guides::GUIDES_HELP);
             ui.separator();
             self.menu_view_extra(ui);
             ui.separator();

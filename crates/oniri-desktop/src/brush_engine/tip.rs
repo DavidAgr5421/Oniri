@@ -22,10 +22,16 @@ pub enum ProcTip {
     Droplets,
     Splatter,
     RoughEdge,
+    FlatBrush,
+    GouacheBlock,
+    OilBrush,
+    InkBrush,
+    Putty,
+    OilTufts,
 }
 
 impl ProcTip {
-    pub const ALL: [ProcTip; 12] = [
+    pub const ALL: [ProcTip; 18] = [
         Self::PencilGrain1,
         Self::PencilGrain2,
         Self::PencilGrain3,
@@ -38,6 +44,12 @@ impl ProcTip {
         Self::Droplets,
         Self::Splatter,
         Self::RoughEdge,
+        Self::FlatBrush,
+        Self::GouacheBlock,
+        Self::OilBrush,
+        Self::InkBrush,
+        Self::Putty,
+        Self::OilTufts,
     ];
 
     fn index(self) -> usize {
@@ -58,6 +70,12 @@ impl ProcTip {
             Self::Droplets => "Gotas",
             Self::Splatter => "Salpicadura",
             Self::RoughEdge => "Borde áspero",
+            Self::FlatBrush => "Pincel plano",
+            Self::GouacheBlock => "Bloque de gouache",
+            Self::OilBrush => "Brocha de óleo",
+            Self::InkBrush => "Pincel de tinta",
+            Self::Putty => "Masilla",
+            Self::OilTufts => "Mechones de óleo",
         }
     }
 }
@@ -100,10 +118,34 @@ fn smooth(e0: f32, e1: f32, x: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
+/// Cerdas aisladas `(u, v, radio, carga)`. Al arrastrar con intervalo corto cada cobertura > 0
+/// acaba saturando a lo largo del trazo: solo sobreviven los huecos de cobertura exactamente cero,
+/// así que las cerdas son puntos separados (valen para cualquier dirección y giro). La carga
+/// baja deja mechones translúcidos.
+fn tufts(seed: u32) -> Vec<[f32; 4]> {
+    let mut dots: Vec<[f32; 4]> = Vec::with_capacity(TUFTS);
+    for k in 0..400 {
+        if dots.len() == TUFTS {
+            break;
+        }
+        let (u, v) = (hash_f(k, 31, seed) * 1.9 - 0.95, hash_f(k, 32, seed) * 1.9 - 0.95);
+        let rad = 0.06 + 0.05 * hash_f(k, 33, seed);
+        if (u.abs().powi(3) + v.abs().powi(3)).powf(1.0 / 3.0) + rad > 1.04 || dots.iter().any(|d| (u - d[0]).hypot(v - d[1]) < rad + d[2] + 0.07) {
+            continue;
+        }
+        let load = if hash_f(k, 34, seed) < 0.25 { 0.3 } else { 1.0 };
+        dots.push([u, v, rad, load]);
+    }
+    dots
+}
+
+const TUFTS: usize = 22;
+
 fn generate(t: ProcTip) -> TipImage {
     let n = TIP_N;
     let mut a = vec![0u8; n * n];
     let seed = 0x51ED_u32 + t.index() as u32 * 977;
+    let dots = if t == ProcTip::OilTufts { tufts(seed) } else { Vec::new() };
     for j in 0..n {
         for i in 0..n {
             let u = (i as f32 + 0.5) / n as f32 * 2.0 - 1.0;
@@ -181,6 +223,37 @@ fn generate(t: ProcTip) -> TipImage {
                     }
                     m
                 }
+                ProcTip::FlatBrush => {
+                    // Superelipse con puntas deshilachadas y mechones a lo largo del eje ancho.
+                    let fray = (value_noise(j as f32 * 0.4, 3.5, seed, 0) - 0.5) * 0.22;
+                    let d = ((u.abs() * (1.0 + fray)).powi(6) + v.abs().powi(6)).powf(1.0 / 6.0);
+                    let strand = 0.72 + 0.28 * value_noise(0.5, j as f32 * 0.55, seed, 0);
+                    ((1.0 - d) / 0.12).clamp(0.0, 1.0) * strand
+                }
+                ProcTip::GouacheBlock => {
+                    let wob = (fbm(i as f32 * 0.1, j as f32 * 0.1, seed, 3, 0) - 0.5) * 0.28;
+                    let d = (u.abs().powi(3) + (v * 1.12).abs().powi(3)).powf(1.0 / 3.0) + wob;
+                    ((0.95 - d) / 0.1).clamp(0.0, 1.0) * (0.82 + 0.18 * h)
+                }
+                ProcTip::OilBrush => {
+                    // Mechones alargados sobre una base tenue.
+                    let body = ((1.0 - (u.abs().powi(3) + v.abs().powi(3)).powf(1.0 / 3.0)) / 0.16).clamp(0.0, 1.0);
+                    let tuft = value_noise(i as f32 * 0.09, j as f32 * 0.38, seed, 0) * 0.8 + h * 0.2;
+                    body * (0.35 + 0.65 * smooth(0.32, 0.62, tuft))
+                }
+                ProcTip::OilTufts => dots.iter().fold(0.0f32, |m, d| {
+                    m.max(d[3] * smooth(d[2], d[2] * 0.6, (u - d[0]).hypot(v - d[1])))
+                }),
+                ProcTip::InkBrush => {
+                    // Gota: vientre redondo atrás y punta afilada hacia delante (+u).
+                    let t = ((u + 1.0) * 0.5).clamp(0.0, 1.0);
+                    let half = (1.0 - u * u).max(0.0).sqrt() * (1.0 - 0.65 * t);
+                    ((half - v.abs()) * (n as f32 * 0.5) * 0.8 + 0.5).clamp(0.0, 1.0)
+                }
+                ProcTip::Putty => {
+                    let rr = r + (fbm(i as f32 * 0.09, j as f32 * 0.09, seed, 3, 0) - 0.5) * 0.65;
+                    smooth(0.95, 0.55, rr) * (0.55 + 0.45 * value_noise(i as f32 * 0.3, j as f32 * 0.3, seed, 0))
+                }
                 ProcTip::RoughEdge => {
                     let ang = v.atan2(u);
                     let jit = (ang * 7.0).sin() * 0.06 + (value_noise(ang * 3.0 + 10.0, 0.5, seed, 0) - 0.5) * 0.08;
@@ -193,10 +266,19 @@ fn generate(t: ProcTip) -> TipImage {
     TipImage { a }
 }
 
-static TIPS: OnceLock<Vec<TipImage>> = OnceLock::new();
+/// Una caché por punta: solo se genera (y ocupa memoria) la que se llega a usar.
+static TIPS: [OnceLock<TipImage>; ProcTip::ALL.len()] = [const { OnceLock::new() }; ProcTip::ALL.len()];
 
 /// Imagen de punta (generada y cacheada la primera vez).
 pub fn tip_image(t: ProcTip) -> &'static TipImage {
-    let all = TIPS.get_or_init(|| ProcTip::ALL.iter().map(|t| generate(*t)).collect());
-    &all[t.index()]
+    TIPS[t.index()].get_or_init(|| generate(t))
+}
+
+static OUTLINES: [OnceLock<Vec<Vec<[f32; 2]>>>; ProcTip::ALL.len()] = [const { OnceLock::new() }; ProcTip::ALL.len()];
+
+/// Silueta de la punta (polígonos cerrados en `u, v ∈ [-1, 1]`), para el cursor.
+pub fn tip_outline(t: ProcTip) -> &'static [Vec<[f32; 2]>] {
+    // Las cerdas sueltas darían un cursor de puntitos: se usa la envolvente de la brocha.
+    let shape = if t == ProcTip::OilTufts { ProcTip::OilBrush } else { t };
+    OUTLINES[t.index()].get_or_init(|| super::outline::trace(tip_image(shape)))
 }
