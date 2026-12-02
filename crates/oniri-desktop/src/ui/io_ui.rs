@@ -1,6 +1,7 @@
 //! Archivo: abrir/guardar proyecto .oniri y exportar (PNG, secuencia, GIF).
 #![allow(unused_imports, unused_variables)]
 use super::prelude::*;
+use crate::shortcuts::Action;
 use super::session::{DocStamp, PendingAction};
 use crate::io;
 use std::path::PathBuf;
@@ -70,7 +71,7 @@ fn file_name(p: &std::path::Path) -> String {
 
 impl OniriApp {
     pub(crate) fn menu_file_project(&mut self, ui: &mut egui::Ui) {
-        if menu_item(ui, "Abrir…", "Ctrl+O", true).clicked() {
+        if menu_item(ui, "Abrir…", &self.sc(Action::Open), true).clicked() {
             ui.close_menu();
             self.request(PendingAction::Open);
         }
@@ -78,11 +79,11 @@ impl OniriApp {
             ui.close_menu();
             self.request(PendingAction::ImportClip);
         }
-        if menu_item(ui, "Guardar", "Ctrl+S", true).clicked() {
+        if menu_item(ui, "Guardar", &self.sc(Action::Save), true).clicked() {
             ui.close_menu();
             self.io_save(false);
         }
-        if menu_item(ui, "Guardar como…", "Ctrl+Shift+S", true).clicked() {
+        if menu_item(ui, "Guardar como…", &self.sc(Action::SaveAs), true).clicked() {
             ui.close_menu();
             self.io_save(true);
         }
@@ -96,27 +97,6 @@ impl OniriApp {
         if menu_item(ui, "Exportar GIF…", "", true).clicked() {
             ui.close_menu();
             self.io_export_gif();
-        }
-    }
-
-    pub(crate) fn io_shortcuts(&mut self, ctx: &egui::Context) {
-        use egui::{Key, KeyboardShortcut, Modifiers};
-        let save_as = KeyboardShortcut::new(Modifiers::COMMAND | Modifiers::SHIFT, Key::S);
-        let save = KeyboardShortcut::new(Modifiers::COMMAND, Key::S);
-        let open = KeyboardShortcut::new(Modifiers::COMMAND, Key::O);
-        let new = KeyboardShortcut::new(Modifiers::COMMAND, Key::N);
-        // Ctrl+Shift+S primero: `consume_shortcut` de Ctrl+S también coincidiría con Shift extra.
-        let (a, s, o, n) = ctx.input_mut(|i| {
-            (i.consume_shortcut(&save_as), i.consume_shortcut(&save), i.consume_shortcut(&open), i.consume_shortcut(&new))
-        });
-        if a {
-            self.io_save(true);
-        } else if s {
-            self.io_save(false);
-        } else if o {
-            self.request(PendingAction::Open);
-        } else if n {
-            self.request_new_document();
         }
     }
 

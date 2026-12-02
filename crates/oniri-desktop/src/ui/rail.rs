@@ -1,6 +1,7 @@
 //! Riel de herramientas (izquierda, 48 px). Spec: crates/oniri-desktop/UI_SPEC.md
 #![allow(unused_imports)]
 use super::prelude::*;
+use crate::shortcuts::Action;
 use egui::epaint::{CornerRadius, Shape, Stroke};
 use egui::{pos2, vec2, Color32, Painter, Pos2, Rect, Sense, Vec2};
 
@@ -360,11 +361,11 @@ impl OniriApp {
                 ui.painter().rect_filled(sep, 0.0, pal::BORDER());
                 ui.add_space(4.0);
                 let can_undo = self.doc.can_undo();
-                if rail_button(ui, ToolIcon::Local(Glyph::Undo), None, false, can_undo, "Deshacer (Ctrl+Z)").clicked() {
+                if rail_button(ui, ToolIcon::Local(Glyph::Undo), None, false, can_undo, &self.tip("Deshacer", Action::Undo)).clicked() {
                     self.doc.undo();
                 }
                 let can_redo = self.doc.can_redo();
-                if rail_button(ui, ToolIcon::Local(Glyph::Redo), None, false, can_redo, "Rehacer (Ctrl+Y)").clicked() {
+                if rail_button(ui, ToolIcon::Local(Glyph::Redo), None, false, can_redo, &self.tip("Rehacer", Action::Redo)).clicked() {
                     self.doc.redo();
                 }
             });

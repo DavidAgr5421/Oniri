@@ -62,12 +62,6 @@ impl OniriApp {
         l.density.clamp(0.8, 1.4) * (self.appearance.fonts.body_size / 13.0).max(1.0)
     }
 
-    pub(crate) fn appearance_shortcuts(&mut self, ctx: &egui::Context) {
-        if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Comma)) {
-            self.ui.appearance.open = !self.ui.appearance.open;
-        }
-    }
-
     /// Autoguardado diferido; se llama cada fotograma.
     pub(crate) fn appearance_autosave(&mut self, ctx: &egui::Context) {
         if let Some(t) = self.ui.appearance.last_change {

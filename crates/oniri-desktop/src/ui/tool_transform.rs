@@ -1,6 +1,7 @@
 //! Mover (V) y Transformar (Ctrl+T) con gizmo; vista previa en GPU.
 #![allow(unused_imports, unused_variables)]
 use super::prelude::*;
+use crate::shortcuts::Action;
 use crate::document::{homography_grid, Floating, ResampleMode, XForm};
 use egui::{epaint::Mesh, Color32, CursorIcon, Pos2, Rect, Sense, Shape, Stroke, Vec2};
 
@@ -212,7 +213,7 @@ impl OniriApp {
         }
     }
 
-    fn tf_begin(&mut self, gizmo: bool) -> bool {
+    pub(crate) fn tf_begin(&mut self, gizmo: bool) -> bool {
         match self.doc.lift_for_transform() {
             Ok(()) => {
                 let t = &mut self.ui.transform;
@@ -603,10 +604,8 @@ impl OniriApp {
 
     pub(crate) fn transform_shortcuts(&mut self, ctx: &egui::Context) {
         use egui::{Key, Modifiers};
+        // Ctrl+T (empezar a transformar) es una acción con atajo editable (`actions.rs`).
         if !self.doc.is_transforming() {
-            if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::T)) && self.tf_begin(true) {
-                self.tool_mode = ToolMode::Move;
-            }
             return;
         }
         if ctx.wants_keyboard_input() {
@@ -632,7 +631,7 @@ impl OniriApp {
     }
 
     pub(crate) fn menu_edit_transform(&mut self, ui: &mut egui::Ui) {
-        if menu_item(ui, "Transformar (Escalar/Rotar)", "Ctrl+T", !self.doc.is_transforming()).clicked() {
+        if menu_item(ui, "Transformar (Escalar/Rotar)", &self.sc(Action::Transform), !self.doc.is_transforming()).clicked() {
             if self.tf_begin(true) {
                 self.tool_mode = ToolMode::Move;
             }

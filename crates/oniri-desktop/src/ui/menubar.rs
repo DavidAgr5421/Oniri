@@ -1,6 +1,7 @@
 //! Barra de menú (26 px), barra de comandos (30 px) y barra de estado (20 px).
 #![allow(unused_imports)]
 use super::prelude::*;
+use crate::shortcuts::Action;
 use super::rail::{Glyph, ToolIcon};
 use egui::{vec2, Color32, Rect, Sense, Vec2};
 
@@ -90,6 +91,7 @@ impl OniriApp {
         self.about_window(ctx);
         self.appearance_window(ctx);
         self.pen_window(ctx);
+        self.keys_window(ctx);
     }
 
     /// Ventana modal-ligera "Acerca de Oniri", centrada y fija.
@@ -126,7 +128,7 @@ impl OniriApp {
     fn menus(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         ui.menu_button("Archivo", |ui| {
             ui.set_min_width(240.0);
-            if menu_item(ui, "Nuevo", "Ctrl+N", true).clicked() {
+            if menu_item(ui, "Nuevo", &self.sc(Action::New), true).clicked() {
                 ui.close_menu();
                 self.request_new_document();
             }
@@ -193,7 +195,7 @@ impl OniriApp {
                 self.open_pen_dialog();
                 ui.close_menu();
             }
-            if menu_item(ui, "Preferencias de apariencia…", "Ctrl+,", true).clicked() {
+            if menu_item(ui, "Preferencias de apariencia…", &self.sc(Action::Appearance), true).clicked() {
                 self.ui.appearance.open = true;
                 ui.close_menu();
             }
@@ -257,11 +259,11 @@ impl OniriApp {
 
         ui.menu_button("Ver", |ui| {
             ui.set_min_width(240.0);
-            if menu_item(ui, "Ajustar a pantalla", "Ctrl+0", true).clicked() {
+            if menu_item(ui, "Ajustar a pantalla", &self.sc(Action::FitView), true).clicked() {
                 self.viewport_initialized = false;
                 ui.close_menu();
             }
-            if menu_item(ui, "Zoom 100%", "Ctrl+1", true).clicked() {
+            if menu_item(ui, "Zoom 100%", &self.sc(Action::Zoom100), true).clicked() {
                 self.viewport.zoom = 1.0;
                 self.viewport.pan = egui::Vec2::ZERO;
                 ui.close_menu();
@@ -289,7 +291,7 @@ impl OniriApp {
 
         ui.menu_button("Ventana", |ui| {
             ui.set_min_width(240.0);
-            if menu_item(ui, "Apariencia…", "Ctrl+,", true).clicked() {
+            if menu_item(ui, "Apariencia…", &self.sc(Action::Appearance), true).clicked() {
                 self.ui.appearance.open = true;
                 ui.close_menu();
             }
@@ -316,10 +318,10 @@ impl OniriApp {
         egui::TopBottomPanel::top("command_bar").exact_height(h).frame(frame).show(ctx, |ui| {
             ui.horizontal_centered(|ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
-                if cmd_button(ui, ToolIcon::Local(Glyph::Undo), false, self.doc.can_undo(), "Deshacer (Ctrl+Z)").clicked() {
+                if cmd_button(ui, ToolIcon::Local(Glyph::Undo), false, self.doc.can_undo(), &self.tip("Deshacer", Action::Undo)).clicked() {
                     self.doc.undo();
                 }
-                if cmd_button(ui, ToolIcon::Local(Glyph::Redo), false, self.doc.can_redo(), "Rehacer (Ctrl+Y)").clicked() {
+                if cmd_button(ui, ToolIcon::Local(Glyph::Redo), false, self.doc.can_redo(), &self.tip("Rehacer", Action::Redo)).clicked() {
                     self.doc.redo();
                 }
                 cmd_separator(ui);
@@ -329,7 +331,7 @@ impl OniriApp {
                     }
                 }
                 cmd_separator(ui);
-                if cmd_button(ui, ToolIcon::Local(Glyph::Fit), false, true, "Ajustar vista (Ctrl+0)").clicked() {
+                if cmd_button(ui, ToolIcon::Local(Glyph::Fit), false, true, &self.tip("Ajustar vista", Action::FitView)).clicked() {
                     self.viewport_initialized = false;
                 }
                 if cmd_button(ui, ToolIcon::Local(Glyph::Zoom), false, true, "Zoom 100%").clicked() {
@@ -337,20 +339,31 @@ impl OniriApp {
                     self.viewport.pan = egui::Vec2::ZERO;
                 }
                 cmd_separator(ui);
-                if cmd_button(ui, ToolIcon::Local(Glyph::Metrics), self.show_metrics, true, "Métricas (F3)").clicked() {
+                if cmd_button(ui, ToolIcon::Local(Glyph::Metrics), self.show_metrics, true, &self.tip("Métricas", Action::ToggleMetrics)).clicked() {
                     self.show_metrics = !self.show_metrics;
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    // Zoom: el porcentaje abre la lista de pasos (derecha a izquierda: va primero).
+                    let zoom_text = egui::RichText::new(format!("{:.0}%", self.viewport.zoom * 100.0)).size(11.0).color(pal::TEXT_DIM());
+                    ui.menu_button(zoom_text, |ui| {
+                        if ui.button("Ajustar a pantalla").clicked() {
+                            self.viewport_initialized = false;
+                            ui.close_menu();
+                        }
+                        ui.separator();
+                        let c = self.last_canvas_center;
+                        for z in crate::viewport::ZOOM_STEPS.iter().rev() {
+                            let on = (self.viewport.zoom - z).abs() < 1e-3;
+                            if ui.selectable_label(on, format!("{:.0}%", z * 100.0)).clicked() {
+                                self.viewport.zoom_to(*z, c, c);
+                                ui.close_menu();
+                            }
+                        }
+                    });
                     ui.label(
-                        egui::RichText::new(format!(
-                            "{}×{}  ·  {} fps  ·  {:.0}%",
-                            self.doc.width,
-                            self.doc.height,
-                            self.fps,
-                            self.viewport.zoom * 100.0
-                        ))
-                        .size(11.0)
-                        .color(pal::TEXT_DIM()),
+                        egui::RichText::new(format!("{}×{}  ·  {} fps  ·", self.doc.width, self.doc.height, self.fps))
+                            .size(11.0)
+                            .color(pal::TEXT_DIM()),
                     );
                 });
             });

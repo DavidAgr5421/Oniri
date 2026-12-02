@@ -1,6 +1,7 @@
 //! Fase 1 de comandos de CSP: portapapeles (interno + del sistema), rellenar/borrar selección,
 //! conversiones de color, voltear/rotar capa, orden de capas, menús Ver y Ventana.
 use super::prelude::*;
+use crate::shortcuts::Action;
 use crate::clipboard::{self, ClipMark};
 use crate::document::{SelectMode, XForm};
 
@@ -25,7 +26,7 @@ impl OniriApp {
     }
 
     /// Igual que `report` (para usarlo dentro de closures que ya prestan `self.doc`).
-    fn report_mut(&mut self, r: Result<(), &'static str>, ok: &str) {
+    pub(crate) fn report_mut(&mut self, r: Result<(), &'static str>, ok: &str) {
         self.report(r, ok)
     }
 
@@ -139,10 +140,6 @@ impl OniriApp {
         } else if paste {
             self.edit_paste();
         }
-        let shift_cmd = egui::Modifiers::COMMAND | egui::Modifiers::SHIFT;
-        if ctx.input_mut(|i| i.consume_key(shift_cmd, egui::Key::D)) {
-            self.doc.reselect();
-        }
     }
 
     // ----- Menús -------------------------------------------------------------
@@ -168,7 +165,7 @@ impl OniriApp {
             self.report(r, "Borrado fuera de la selección");
             ui.close_menu();
         }
-        if menu_item(ui, "Rellenar con color de dibujo", "Alt+Supr", true).clicked() {
+        if menu_item(ui, "Rellenar con color de dibujo", &self.sc(Action::FillColor), true).clicked() {
             let r = if self.doc.editing_mask() {
                 self.doc.fill_mask(false)
             } else {
@@ -255,7 +252,7 @@ impl OniriApp {
             self.doc.add_folder();
             ui.close_menu();
         }
-        if menu_item(ui, "Crear carpeta e insertar capa", "Ctrl+G", !is_paper).clicked() {
+        if menu_item(ui, "Crear carpeta e insertar capa", &self.sc(Action::GroupFolder), !is_paper).clicked() {
             self.doc.group_active_into_folder();
             ui.close_menu();
         }
@@ -318,12 +315,12 @@ impl OniriApp {
             self.report(r, "Carpeta combinada");
             ui.close_menu();
         }
-        if menu_item(ui, "Combinar capas visibles", "Ctrl+Shift+E", true).clicked() {
+        if menu_item(ui, "Combinar capas visibles", &self.sc(Action::MergeVisible), true).clicked() {
             let r = self.doc.merge_visible(false);
             self.report(r, "Capas visibles combinadas");
             ui.close_menu();
         }
-        if menu_item(ui, "Combinar visibles en capa nueva", "Ctrl+Shift+Alt+E", true).clicked() {
+        if menu_item(ui, "Combinar visibles en capa nueva", &self.sc(Action::MergeVisibleNew), true).clicked() {
             let r = self.doc.merge_visible(true);
             self.report(r, "Visibles combinadas en una capa nueva");
             ui.close_menu();
@@ -335,46 +332,10 @@ impl OniriApp {
         }
     }
 
-    /// Atajos de orden de capas (Ctrl+[ / Ctrl+], con Shift: al fondo / al frente).
-    pub(crate) fn layer_order_shortcuts(&mut self, ctx: &egui::Context) {
-        if ctx.wants_keyboard_input() {
-            return;
-        }
-        let c = egui::Modifiers::COMMAND;
-        let cs = egui::Modifiers::COMMAND | egui::Modifiers::SHIFT;
-        let csa = egui::Modifiers::COMMAND | egui::Modifiers::SHIFT | egui::Modifiers::ALT;
-        ctx.input_mut(|i| {
-            if i.consume_key(csa, egui::Key::E) {
-                let r = self.doc.merge_visible(true);
-                self.report_mut(r, "Visibles combinadas en una capa nueva");
-            } else if i.consume_key(cs, egui::Key::CloseBracket) {
-                self.doc.move_active_to(true);
-            } else if i.consume_key(cs, egui::Key::OpenBracket) {
-                self.doc.move_active_to(false);
-            } else if i.consume_key(c, egui::Key::CloseBracket) {
-                self.doc.move_active(1);
-            } else if i.consume_key(c, egui::Key::OpenBracket) {
-                self.doc.move_active(-1);
-            } else if i.consume_key(egui::Modifiers::ALT, egui::Key::Delete) || i.consume_key(egui::Modifiers::ALT, egui::Key::Backspace) {
-                if self.doc.editing_mask() {
-                    let _ = self.doc.fill_mask(false);
-                } else {
-                    let col = self.brush_color.map(|c| (c.clamp(0.0, 1.0) * 255.0).round() as u8);
-                    let _ = self.doc.fill_selection(col);
-                }
-            } else if i.consume_key(c, egui::Key::G) {
-                self.doc.group_active_into_folder();
-            } else if i.consume_key(cs, egui::Key::E) {
-                let r = self.doc.merge_visible(false);
-                self.report_mut(r, "Capas visibles combinadas");
-            }
-        });
-    }
-
     /// Ítems de Selección añadidos en la fase 1.
     pub(crate) fn menu_selection_extra(&mut self, ui: &mut egui::Ui) {
         let has = self.doc.has_selection();
-        if menu_item(ui, "Volver a seleccionar", "Ctrl+Shift+D", !has).clicked() {
+        if menu_item(ui, "Volver a seleccionar", &self.sc(Action::Reselect), !has).clicked() {
             self.doc.reselect();
             ui.close_menu();
         }
@@ -400,12 +361,12 @@ impl OniriApp {
 
     /// Menú Ver: zoom, volteo, rotación (en tool_shape), cuadrícula.
     pub(crate) fn menu_view_extra(&mut self, ui: &mut egui::Ui) {
-        if menu_item(ui, "Acercar", "Ctrl++", true).clicked() {
-            self.zoom_by(1.25);
+        if menu_item(ui, "Acercar", &self.sc(Action::ZoomIn), true).clicked() {
+            self.zoom_stepped(true);
             ui.close_menu();
         }
-        if menu_item(ui, "Alejar", "Ctrl+-", true).clicked() {
-            self.zoom_by(0.8);
+        if menu_item(ui, "Alejar", &self.sc(Action::ZoomOut), true).clicked() {
+            self.zoom_stepped(false);
             ui.close_menu();
         }
         if menu_item(ui, "Zoom 200%", "", true).clicked() {

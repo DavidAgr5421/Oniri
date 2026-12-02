@@ -1,0 +1,164 @@
+//! Ejecución de los atajos de teclado: `Keymap::poll` convierte las teclas del frame en acciones y
+//! `run_action` las ejecuta. Aquí no hay ninguna tecla escrita a mano; las asignaciones viven en
+//! `shortcuts.rs` y el usuario las edita en Edición › Atajos de teclado.
+
+use super::prelude::*;
+use super::session::PendingAction;
+use crate::shortcuts::Action;
+
+impl OniriApp {
+    /// Texto del atajo de una acción para menús y ayudas (vacío si no tiene).
+    pub(crate) fn sc(&self, a: Action) -> String {
+        self.controls.keymap.label(a)
+    }
+
+    /// Texto de ayuda con el atajo: `"Deshacer (Ctrl+Z)"`.
+    pub(crate) fn tip(&self, text: &str, a: Action) -> String {
+        match self.sc(a) {
+            s if s.is_empty() => text.to_string(),
+            s => format!("{text} ({s})"),
+        }
+    }
+
+    /// ¿Está pulsada la tecla de mano temporal (Espacio por defecto)?
+    pub(crate) fn hand_held(&self, ctx: &egui::Context) -> bool {
+        let Some(k) = self.controls.keymap.hold_key(Action::HandHold) else { return false };
+        !ctx.wants_keyboard_input() && ctx.input(|i| i.key_down(k))
+    }
+
+    /// Consume las teclas del frame y ejecuta las acciones asignadas. `typing`: foco en un campo de texto.
+    pub(crate) fn run_keymap(&mut self, ctx: &egui::Context, typing: bool) {
+        let mut hits = std::mem::take(&mut self.key_actions);
+        hits.clear();
+        ctx.input_mut(|i| self.controls.keymap.poll(i, typing, &mut hits));
+        for a in hits.drain(..) {
+            // Una acción puede abrir un diálogo (Nuevo, Abrir…): el resto de teclas se descarta.
+            if self.modal_open() {
+                break;
+            }
+            self.run_key_action(a);
+        }
+        self.key_actions = hits;
+    }
+
+    /// Zoom por pasos centrado en el lienzo (menú Ver y atajos).
+    pub(crate) fn zoom_stepped(&mut self, up: bool) {
+        let c = self.last_canvas_center;
+        self.viewport.zoom_stepped(up, c, c);
+    }
+
+    pub(crate) fn run_key_action(&mut self, a: Action) {
+        use Action as A;
+        match a {
+            A::New => { self.request_new_document(); }
+            A::Open => { self.request(PendingAction::Open); }
+            A::Save => {
+                self.io_save(false);
+            }
+            A::SaveAs => {
+                self.io_save(true);
+            }
+
+            A::Undo => { self.doc.undo(); }
+            A::Redo => { self.doc.redo(); }
+            A::ClearCel => {
+                if let Err(e) = self.doc.clear_active() {
+                    self.status_msg = e.into();
+                }
+            }
+            A::FillColor => {
+                if self.doc.editing_mask() {
+                    let _ = self.doc.fill_mask(false);
+                } else {
+                    let col = self.brush_color.map(|c| (c.clamp(0.0, 1.0) * 255.0).round() as u8);
+                    let _ = self.doc.fill_selection(col);
+                }
+            }
+            A::SelectAll => { self.doc.select_all(); }
+            A::Deselect => { self.doc.deselect(); }
+            A::Reselect => { self.doc.reselect(); }
+            A::InvertSel => { self.doc.invert_selection(); }
+            A::Transform => {
+                if !self.doc.is_transforming() && self.tf_begin(true) {
+                    self.tool_mode = ToolMode::Move;
+                }
+            }
+
+            A::LayerUp => { self.doc.move_active(1); }
+            A::LayerDown => { self.doc.move_active(-1); }
+            A::LayerFront => { self.doc.move_active_to(true); }
+            A::LayerBack => { self.doc.move_active_to(false); }
+            A::GroupFolder => { self.doc.group_active_into_folder(); }
+            A::MergeVisible => {
+                let r = self.doc.merge_visible(false);
+                self.report_mut(r, "Capas visibles combinadas");
+            }
+            A::MergeVisibleNew => {
+                let r = self.doc.merge_visible(true);
+                self.report_mut(r, "Visibles combinadas en una capa nueva");
+            }
+
+            A::ToolBrush => {
+                self.tool_mode = ToolMode::Brush;
+                if self.brush_settings.preset.is_eraser() || self.is_decoration_preset() {
+                    self.brush_settings = BrushSettings::from_preset(BrushPreset::GPen);
+                }
+                self.follow_dock_group();
+            }
+            A::ToolEraser => { self.select_tool(5); }
+            A::ToolPen => { self.select_tool(2); }
+            A::ToolDecoration => { self.select_decoration(); }
+            A::ToolEyedropper => { self.tool_mode = ToolMode::Eyedropper; }
+            A::ToolFill => { self.tool_mode = ToolMode::Fill; }
+            A::ToolGradient => { self.tool_mode = ToolMode::Gradient; }
+            A::ToolSelect => { self.tool_mode = ToolMode::Select; }
+            A::ToolMove => { self.tool_mode = ToolMode::Move; }
+            A::ToolShape => { self.tool_mode = ToolMode::Shape; }
+            A::ToolRuler => { self.tool_mode = ToolMode::Ruler; }
+            A::ToolLiquify => { self.tool_mode = ToolMode::Liquify; }
+            A::ToolBlend => { self.tool_mode = ToolMode::Blend; }
+            A::ToolText => { self.tool_mode = ToolMode::Text; }
+            A::ToolRotate => { self.tool_mode = ToolMode::Rotate; }
+            A::ToolHand => { self.tool_mode = ToolMode::Pan; }
+
+            A::SwapColors => { self.swap_colors(); }
+            A::TransparentInk => {
+                self.transparent_ink = !self.transparent_ink;
+                self.status_msg = if self.transparent_ink { "Color transparente: Pincel y Goma borran con su punta".into() } else { "Color de dibujo".into() };
+            }
+
+            A::ZoomIn => { self.zoom_stepped(true); }
+            A::ZoomOut => { self.zoom_stepped(false); }
+            A::Zoom100 => {
+                self.viewport.zoom = 1.0;
+                self.viewport.pan = egui::Vec2::ZERO;
+            }
+            A::FitView => { self.viewport_initialized = false; }
+            A::FlipH => { self.viewport.flip_x = !self.viewport.flip_x; }
+            A::FlipV => { self.viewport.flip_y = !self.viewport.flip_y; }
+            A::ToggleGrid => { self.viewport.show_grid = !self.viewport.show_grid; }
+            A::TogglePanels => {
+                if !self.doc.is_transforming() {
+                    self.toggle_all_panels();
+                }
+            }
+            A::ToggleMetrics => { self.show_metrics = !self.show_metrics; }
+            A::Appearance => { self.ui.appearance.open = !self.ui.appearance.open; }
+            A::HandHold => {}
+
+            A::PlayPause => { self.is_playing = !self.is_playing; }
+            A::PrevFrame => {
+                let f = self.doc.frame - 1;
+                self.set_frame(f);
+            }
+            A::NextFrame => {
+                let f = self.doc.frame + 1;
+                self.set_frame(f);
+            }
+            A::ToggleOnion => {
+                self.doc.onion.enabled = !self.doc.onion.enabled;
+                self.doc.mark_all_dirty();
+            }
+        }
+    }
+}

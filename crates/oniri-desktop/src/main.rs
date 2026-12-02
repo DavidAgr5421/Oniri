@@ -10,6 +10,7 @@ mod io_clip;
 mod document;
 mod metrics;
 mod pen;
+mod shortcuts;
 mod theme;
 mod tiles;
 mod ui;
@@ -207,6 +208,10 @@ pub struct OniriApp {
     pen_active: bool,
     /// Ajustes globales del lápiz (`pen.json`).
     pub(crate) pen_settings: pen::PenSettings,
+    /// Atajos de teclado y ajustes de navegación (`controls.json`).
+    pub(crate) controls: shortcuts::Controls,
+    /// Acciones del frame (búfer reutilizado: sin reservas por frame).
+    pub(crate) key_actions: Vec<shortcuts::Action>,
     /// Última muestra del lápiz, también al flotar (`None` hasta la primera).
     pub(crate) pen_live: Option<pen::PenSample>,
     /// Muestras del lápiz recibidas en este frame, en orden (búfer reutilizado).
@@ -271,6 +276,8 @@ impl OniriApp {
             pen_pressure: 1.0,
             pen_active: false,
             pen_settings: pen::PenSettings::default(),
+            controls: shortcuts::Controls::default(),
+            key_actions: Vec::new(),
             pen_live: None,
             pen_frame: Vec::with_capacity(pen::CAPACITY),
             touch_points: Vec::new(),
@@ -685,7 +692,8 @@ impl OniriApp {
             // el lienzo no recibe gestos ni trazos.
             let input_enabled = !self.modal_open();
             if input_enabled {
-                self.viewport.handle_navigation(ui, &response, center);
+                let hand = self.hand_held(ctx);
+                self.viewport.handle_navigation(ui, &response, center, hand, self.controls.nav);
             }
 
             let p0 = self.viewport.doc_to_screen(egui::pos2(0.0, 0.0), center, doc_w, doc_h);
@@ -824,12 +832,6 @@ impl OniriApp {
         }
     }
 
-    /// Zoom por pasos centrado en el lienzo (menú Ver / Ctrl + / Ctrl -).
-    pub(crate) fn zoom_by(&mut self, factor: f32) {
-        let c = self.last_canvas_center;
-        self.viewport.zoom_step(factor, c, c);
-    }
-
     /// Entrada del lienzo: herramientas y trazo.
     fn canvas_input(&mut self, ctx: &egui::Context, response: &egui::Response, canvas_rect: egui::Rect, center: egui::Pos2, doc_w: f32, doc_h: f32) {
         {
@@ -839,13 +841,17 @@ impl OniriApp {
                 return;
             }
 
-            let wants_pan = self.tool_mode == ToolMode::Pan || ctx.input(|i| i.key_down(egui::Key::Space));
-            if wants_pan {
+            // Mano (herramienta o tecla mantenida): es el ÚNICO sitio donde el clic primario mueve la
+            // vista, con el arrastre atenuado según el zoom. Con Ctrl el arrastre hace zoom
+            // (`handle_navigation`), así que aquí no se mueve.
+            let hand = self.hand_held(ctx);
+            if hand || self.tool_mode == ToolMode::Pan {
                 if self.doc.is_stroking() {
                     self.stroke_end();
                 }
-                if response.dragged_by(egui::PointerButton::Primary) {
-                    self.viewport.pan += response.drag_delta();
+                let zooming = hand && ctx.input(|i| i.modifiers.command);
+                if !zooming && response.dragged_by(egui::PointerButton::Primary) {
+                    self.viewport.pan_by(response.drag_delta(), self.controls.nav);
                 }
                 return;
             }
@@ -1050,16 +1056,11 @@ impl OniriApp {
         if typing {
             clipboard::take_paste_request(); // Ctrl+V dentro de un campo de texto: se descarta
         }
-        self.appearance_shortcuts(ctx);
-        // Atajos propios de cada herramienta / menú (Ctrl+A, Ctrl+T, Ctrl+S…).
+        // Teclas propias de cada herramienta (Intro, Esc, flechas, corchetes, Ctrl+C/X/V…): son fijas
+        // y van antes para consumir lo suyo; el resto son acciones con atajo editable.
         if !typing {
             self.select_shortcuts(ctx);
             self.transform_shortcuts(ctx);
-            self.io_shortcuts(ctx);
-            if self.modal_open() {
-                clipboard::take_paste_request();
-                return;
-            }
             self.shape_shortcuts(ctx);
             self.edit_shortcuts(ctx);
             self.gradient_shortcuts(ctx);
@@ -1067,96 +1068,8 @@ impl OniriApp {
             self.liquify_shortcuts(ctx);
             self.blend_shortcuts(ctx);
             self.text_shortcuts(ctx);
-            self.layer_order_shortcuts(ctx);
-            if !self.doc.is_transforming() && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Tab)) {
-                self.toggle_all_panels();
-            }
         }
-        let mut zoom: Option<f32> = None;
-        ctx.input(|i| {
-            if !typing && i.modifiers.command && i.key_pressed(egui::Key::Z) {
-                if i.modifiers.shift { self.doc.redo(); } else { self.doc.undo(); }
-            } else if !typing && i.modifiers.command && i.key_pressed(egui::Key::Y) {
-                self.doc.redo();
-            } else if i.modifiers.command && i.key_pressed(egui::Key::Num0) {
-                self.viewport_initialized = false;
-            } else if i.modifiers.command && (i.key_pressed(egui::Key::Plus) || i.key_pressed(egui::Key::Equals)) {
-                zoom = Some(1.25);
-            } else if i.modifiers.command && i.key_pressed(egui::Key::Minus) {
-                zoom = Some(0.8);
-            } else if i.modifiers.command && i.key_pressed(egui::Key::Num1) {
-                self.viewport.zoom = 1.0;
-                self.viewport.pan = egui::Vec2::ZERO;
-            } else if i.modifiers.command && i.key_pressed(egui::Key::Quote) {
-                self.viewport.show_grid = !self.viewport.show_grid;
-            }
-            if i.key_pressed(egui::Key::F3) {
-                self.show_metrics = !self.show_metrics;
-            }
-            if typing || i.modifiers.command || i.modifiers.alt {
-                return;
-            }
-            // "-" y "^" en CSP; aquí F/Shift+F no chocan con herramientas: F voltea la vista.
-            if i.key_pressed(egui::Key::F) {
-                if i.modifiers.shift { self.viewport.flip_y = !self.viewport.flip_y; } else { self.viewport.flip_x = !self.viewport.flip_x; }
-            }
-            if i.key_pressed(egui::Key::B) {
-                self.tool_mode = ToolMode::Brush;
-                if self.brush_settings.preset.is_eraser() || self.is_decoration_preset() {
-                    self.brush_settings = BrushSettings::from_preset(BrushPreset::GPen);
-                }
-                self.follow_dock_group();
-            } else if i.key_pressed(egui::Key::E) {
-                self.select_tool(5);
-            } else if i.key_pressed(egui::Key::P) {
-                self.select_tool(2);
-            } else if i.key_pressed(egui::Key::D) {
-                self.select_decoration();
-            } else if i.key_pressed(egui::Key::X) {
-                self.swap_colors();
-            } else if i.key_pressed(egui::Key::C) {
-                self.transparent_ink = !self.transparent_ink;
-                self.status_msg = if self.transparent_ink { "Color transparente: Pincel y Goma borran con su punta".into() } else { "Color de dibujo".into() };
-            } else if i.key_pressed(egui::Key::I) {
-                self.tool_mode = ToolMode::Eyedropper;
-            } else if i.key_pressed(egui::Key::G) {
-                self.tool_mode = if i.modifiers.shift { ToolMode::Gradient } else { ToolMode::Fill };
-            } else if i.key_pressed(egui::Key::M) {
-                self.tool_mode = ToolMode::Select;
-            } else if i.key_pressed(egui::Key::V) {
-                self.tool_mode = ToolMode::Move;
-            } else if i.key_pressed(egui::Key::U) {
-                self.tool_mode = if i.modifiers.shift { ToolMode::Ruler } else { ToolMode::Shape };
-            } else if i.key_pressed(egui::Key::L) {
-                self.tool_mode = ToolMode::Liquify;
-            } else if i.key_pressed(egui::Key::N) {
-                self.tool_mode = ToolMode::Blend;
-            } else if i.key_pressed(egui::Key::T) {
-                self.tool_mode = ToolMode::Text;
-            } else if i.key_pressed(egui::Key::R) {
-                self.tool_mode = ToolMode::Rotate;
-            } else if i.key_pressed(egui::Key::H) {
-                self.tool_mode = ToolMode::Pan;
-            } else if i.key_pressed(egui::Key::O) {
-                self.doc.onion.enabled = !self.doc.onion.enabled;
-                self.doc.mark_all_dirty();
-            } else if i.key_pressed(egui::Key::Enter) {
-                self.is_playing = !self.is_playing;
-            } else if i.key_pressed(egui::Key::Delete) {
-                if let Err(e) = self.doc.clear_active() {
-                    self.status_msg = e.into();
-                }
-            } else if i.key_pressed(egui::Key::ArrowLeft) || i.key_pressed(egui::Key::Comma) {
-                let f = self.doc.frame - 1;
-                self.set_frame(f);
-            } else if i.key_pressed(egui::Key::ArrowRight) || i.key_pressed(egui::Key::Period) {
-                let f = self.doc.frame + 1;
-                self.set_frame(f);
-            }
-        });
-        if let Some(f) = zoom {
-            self.zoom_by(f);
-        }
+        self.run_keymap(ctx, typing);
     }
 }
 
@@ -1353,6 +1266,7 @@ fn main() -> eframe::Result<()> {
     pen::install(&mut native_options);
     // El benchmark usa los ajustes de fábrica, como la apariencia.
     let pen_settings = if bench.is_some() { pen::PenSettings::default() } else { pen::PenSettings::load() };
+    let controls = if bench.is_some() { shortcuts::Controls::default() } else { shortcuts::Controls::load() };
 
     eframe::run_native(
         "Oniri",
@@ -1361,6 +1275,7 @@ fn main() -> eframe::Result<()> {
             let font_err = theme::apply(&cc.egui_ctx, &appearance).err();
             let mut app = OniriApp::new(bench, appearance);
             app.pen_settings = pen_settings;
+            app.controls = controls;
             if let Some(e) = font_err {
                 app.status_msg = e;
             }

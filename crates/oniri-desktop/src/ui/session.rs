@@ -74,7 +74,7 @@ impl OniriApp {
 
     /// ¿Hay un diálogo que bloquea lienzo, navegación, atajos y trazos?
     pub(crate) fn modal_open(&self) -> bool {
-        self.pen_dialog_open() || self.new_doc_open() || self.ui.session.confirm.is_some()
+        self.pen_dialog_open() || self.keys_dialog_open() || self.new_doc_open() || self.ui.session.confirm.is_some()
     }
 
     /// Cierra lo que depende de que siga llegando entrada (al abrir un diálogo). El contenido

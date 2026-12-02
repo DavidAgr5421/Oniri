@@ -1,6 +1,7 @@
 //! Herramienta Selección (M): rectángulo, elipse, lazo, polilínea, selección automática.
 #![allow(unused_imports, unused_variables)]
 use super::prelude::*;
+use crate::shortcuts::Action;
 use crate::document::{FillReference, SelPenSession, SelectMode};
 use egui::{Color32, Pos2, Rect, Sense, Shape, Stroke, Vec2};
 
@@ -601,22 +602,7 @@ impl OniriApp {
             return;
         }
         use egui::{Key, Modifiers};
-        let (invert, all, none) = ctx.input_mut(|i| {
-            (
-                i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::I),
-                i.consume_key(Modifiers::COMMAND, Key::A),
-                i.consume_key(Modifiers::COMMAND, Key::D),
-            )
-        });
-        if invert {
-            self.doc.invert_selection();
-        }
-        if all {
-            self.doc.select_all();
-        }
-        if none {
-            self.doc.deselect();
-        }
+        // Seleccionar todo / deseleccionar / invertir son acciones con atajo editable (`actions.rs`).
         if self.tool_mode == ToolMode::Select {
             let (esc, enter) = ctx.input_mut(|i| (i.consume_key(Modifiers::NONE, Key::Escape), i.consume_key(Modifiers::NONE, Key::Enter)));
             if esc {
@@ -629,15 +615,15 @@ impl OniriApp {
     }
 
     pub(crate) fn menu_selection(&mut self, ui: &mut egui::Ui) {
-        if menu_item(ui, "Seleccionar todo", "Ctrl+A", true).clicked() {
+        if menu_item(ui, "Seleccionar todo", &self.sc(Action::SelectAll), true).clicked() {
             self.doc.select_all();
             ui.close_menu();
         }
-        if menu_item(ui, "Deseleccionar", "Ctrl+D", self.doc.has_selection()).clicked() {
+        if menu_item(ui, "Deseleccionar", &self.sc(Action::Deselect), self.doc.has_selection()).clicked() {
             self.doc.deselect();
             ui.close_menu();
         }
-        if menu_item(ui, "Invertir selección", "Ctrl+Shift+I", true).clicked() {
+        if menu_item(ui, "Invertir selección", &self.sc(Action::InvertSel), true).clicked() {
             self.doc.invert_selection();
             ui.close_menu();
         }

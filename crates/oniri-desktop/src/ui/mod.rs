@@ -2,6 +2,7 @@
 //! (los módulos hijos ven los campos privados de `OniriApp`) y su propio estado de UI.
 //! Especificación visual: crates/oniri-desktop/UI_SPEC.md
 
+mod actions;
 mod appearance_ui;
 mod canvas_ui;
 mod color;
@@ -10,6 +11,7 @@ mod edit_menu;
 mod filters;
 mod guides;
 mod io_ui;
+mod keys_ui;
 mod tool_gradient;
 mod tool_ruler;
 mod tool_liquify;
@@ -54,6 +56,7 @@ pub(crate) struct UiState {
     pub appearance: appearance_ui::AppearanceUi,
     pub titlebar: titlebar::TitlebarUi,
     pub pen: pen_settings::PenUi,
+    pub keys: keys_ui::KeysUi,
     pub session: session::SessionUi,
     pub new_doc: new_doc::NewDocUi,
 }
