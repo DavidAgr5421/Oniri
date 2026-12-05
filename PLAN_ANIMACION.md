@@ -1,6 +1,6 @@
 # Oniri animation: implementation plan
 
-Date: 2026-12-04 · Branch: `feat/nuevo-archivo` · Status: **phases 0 to 3 implemented, not committed** (tests: 399 passed, 1 ignored, plus 28; mouse and pen not checked by hand; paste into a cel pending a decision).
+Date: 2026-12-04 · Branch: `feat/nuevo-archivo` · Status: **phases 0-3 implemented and committed** (`33d8bc8`). Handoff for phases 4 and 5: [PLAN_FASES_4_5.md](PLAN_FASES_4_5.md).
 
 Goal: Clip Studio Paint drawing quality and cel workflow, plus Adobe Animate (Flash) style
 interpolation, motion and, later, vector animation.
