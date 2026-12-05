@@ -106,7 +106,8 @@ actions! {
     ToolEyedropper, "tool.eyedropper", "Cuentagotas", Tool, ["I"], 0;
     ToolFill, "tool.fill", "Relleno", Tool, ["G"], 0;
     ToolGradient, "tool.gradient", "Degradado", Tool, ["Shift+G"], 0;
-    ToolSelect, "tool.select", "Selección", Tool, ["M"], 0;
+    ToolSelect, "tool.select", "Área de selección", Tool, ["M"], 0;
+    ToolWand, "tool.wand", "Selección automática", Tool, ["W"], 0;
     ToolMove, "tool.move", "Mover", Tool, ["V"], 0;
     ToolShape, "tool.shape", "Figura", Tool, ["U"], 0;
     ToolRuler, "tool.ruler", "Regla", Tool, ["Shift+U"], 0;
@@ -135,6 +136,11 @@ actions! {
     PrevFrame, "anim.prev", "Frame anterior", Anim, ["Left", "Comma"], 0;
     NextFrame, "anim.next", "Frame siguiente", Anim, ["Right", "Period"], 0;
     ToggleOnion, "anim.onion", "Papel cebolla", Anim, ["O"], 0;
+    InsertFrame, "anim.insert_frame", "Insertar frame (extender exposición)", Anim, ["F5"], 0;
+    RemoveFrame, "anim.remove_frame", "Quitar frame", Anim, ["Shift+F5"], 0;
+    KeyCel, "anim.key_cel", "Cel nuevo como copia en el cabezal", Anim, ["F6"], 0;
+    BlankCel, "anim.blank_cel", "Cel nuevo vacío en el cabezal", Anim, ["F7"], 0;
+    UniqueCel, "anim.unique_cel", "Duplicar dibujo (copia independiente)", Anim, [], 0;
 }
 
 impl Action {

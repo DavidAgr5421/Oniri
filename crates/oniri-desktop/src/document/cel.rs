@@ -14,6 +14,7 @@
 //!   de llamada usan `to_hot()` (copia temporal) o dependen de `Document::ensure_resident`.
 
 use std::borrow::Cow;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use super::{Document, Layer};
@@ -38,10 +39,19 @@ impl std::fmt::Debug for ThumbCache {
     }
 }
 
+/// Siguiente número de serie de dibujo (único mientras dure el programa).
+fn next_serial() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 /// Cel de animación: un dibujo con nombre que puede exponerse durante varios frames.
 #[derive(Clone, Debug)]
 pub struct Cel {
     pub name: String,
+    /// Identidad del dibujo: los clones (historial, portapapeles) la conservan. Los ids de cel
+    /// se pueden repetir tras deshacer; esto no. No se guarda en el proyecto.
+    serial: u64,
     hot: Option<TiledSurface>,
     packed: Option<PackedSurface>,
     /// Último "tick" de residencia en que fue necesario (LRU).
@@ -52,12 +62,26 @@ pub struct Cel {
 impl Cel {
     /// Cel caliente nuevo.
     pub fn new(name: String, surf: TiledSurface) -> Self {
-        Self { name, hot: Some(surf), packed: None, stamp: 0, thumb: ThumbCache::default() }
+        Self { name, serial: next_serial(), hot: Some(surf), packed: None, stamp: 0, thumb: ThumbCache::default() }
     }
 
     /// Cel frío (ya comprimido).
     pub fn from_packed(name: String, packed: PackedSurface) -> Self {
-        Self { name, hot: None, packed: Some(packed), stamp: 0, thumb: ThumbCache::default() }
+        Self { name, serial: next_serial(), hot: None, packed: Some(packed), stamp: 0, thumb: ThumbCache::default() }
+    }
+
+    pub(super) fn serial(&self) -> u64 {
+        self.serial
+    }
+
+    /// Este cel pasa a ser un dibujo distinto de aquel del que se clonó.
+    pub(super) fn renew_serial(&mut self) {
+        self.serial = next_serial();
+    }
+
+    /// Este cel sigue siendo el dibujo `of` (transformado).
+    pub(super) fn keep_serial(&mut self, of: &Cel) {
+        self.serial = of.serial;
     }
 
     #[inline]

@@ -4,6 +4,9 @@
 //! muestra una vista previa a baja resolución (≤ 256 px) y al soltar se aplica a la capa activa
 //! mediante `Document::apply_gradient` (selección, bloqueo de alfa, máscara e historial incluidos).
 #![allow(dead_code)]
+use super::rail::{Glyph, ToolIcon};
+use super::subtool_cfg::{subtool_list, subtool_row_icon};
+use super::widgets;
 use super::prelude::*;
 use crate::document::{GradRepeat, GradShape, Gradient, GradientBlend, GradientPreset, Stop, StopColor};
 use egui::{Color32, Pos2, Sense, Stroke, Vec2};
@@ -58,28 +61,6 @@ fn snap45(start: Pos2, end: Pos2) -> Pos2 {
     let step = std::f32::consts::FRAC_PI_4;
     let ang = (d.y.atan2(d.x) / step).round() * step;
     start + Vec2::angled(ang) * l
-}
-
-fn row(ui: &mut egui::Ui, name: &str, active: bool) -> bool {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 26.0), Sense::click());
-    let p = ui.painter();
-    let (bg, border) = if active {
-        (pal::ACTIVE_FILL(), pal::ACTIVE_BORDER())
-    } else if resp.hovered() {
-        (pal::BG_HOVER(), pal::BORDER())
-    } else {
-        (Color32::TRANSPARENT, Color32::TRANSPARENT)
-    };
-    p.rect_filled(rect, 4.0, bg);
-    p.rect_stroke(rect, 4.0, Stroke::new(1.0_f32, border), egui::StrokeKind::Inside);
-    p.text(
-        Pos2::new(rect.left() + 10.0, rect.center().y),
-        egui::Align2::LEFT_CENTER,
-        name,
-        egui::FontId::proportional(11.5),
-        if active { pal::TEXT() } else { pal::TEXT_DIM() },
-    );
-    resp.clicked()
 }
 
 fn c32(c: [f32; 4]) -> Color32 {
@@ -304,10 +285,10 @@ impl OniriApp {
 
     /// Panel "Subherramientas".
     pub(crate) fn gradient_subtools(&mut self, ui: &mut egui::Ui) {
-        egui::Frame::NONE.inner_margin(egui::Margin::symmetric(6, 6)).show(ui, |ui| {
-            ui.spacing_mut().item_spacing = Vec2::new(0.0, 3.0);
+        let icon = Some(ToolIcon::Local(Glyph::Gradient));
+        subtool_list(ui, |ui| {
             for p in GradientPreset::ALL {
-                if row(ui, p.name(), self.ui.gradient.preset == Some(p)) {
+                if subtool_row_icon(ui, icon, p.name(), self.ui.gradient.preset == Some(p)).clicked() {
                     let (mut g, erase) = p.build();
                     let old = &self.ui.gradient.grad;
                     g.shape = old.shape;
@@ -320,129 +301,110 @@ impl OniriApp {
                     self.ui.gradient.selected_stop = 0;
                 }
             }
+            if self.ui.gradient.preset.is_none() {
+                subtool_row_icon(ui, icon, "Personalizado", true);
+            }
         });
     }
 
     /// Panel "Propiedad de herramienta".
     pub(crate) fn gradient_properties(&mut self, ui: &mut egui::Ui) {
+        const STOP_MODES: [&str; 3] = ["Color fijo", "Color de dibujo", "Color secundario"];
         let (primary, secondary) = (self.brush_color, self.secondary_color);
-        let dim = |ui: &mut egui::Ui, t: &str| {
-            ui.label(egui::RichText::new(t).size(11.0).color(pal::TEXT_DIM()));
-        };
         let u = &mut self.ui.gradient;
         let mut custom = false;
-        egui::Frame::NONE.inner_margin(egui::Margin::symmetric(6, 4)).show(ui, |ui| {
-            ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
-            dim(ui, "Degradado");
-            if stop_bar(ui, &mut u.grad, &mut u.selected_stop, primary, secondary) {
-                custom = true;
-            }
-            dim(ui, "Clic en la barra: añadir parada · arrastrar fuera: quitar");
-            u.selected_stop = u.selected_stop.min(u.grad.stops.len().saturating_sub(1));
-            let sel = u.selected_stop;
-            let can_delete = u.grad.stops.len() > 2;
-            let mut delete = false;
-            if let Some(st) = u.grad.stops.get_mut(sel) {
-                ui.horizontal(|ui| {
-                    dim(ui, "Parada");
-                    let mode = |c: &StopColor| match c {
-                        StopColor::Fixed(_) => 0,
-                        StopColor::Primary => 1,
-                        StopColor::Secondary => 2,
-                    };
-                    let mut m = mode(&st.color);
-                    let before = m;
-                    egui::ComboBox::from_id_salt("grad_stop_mode")
-                        .selected_text(["Color fijo", "Color de dibujo", "Color secundario"][m])
-                        .width(120.0)
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(&mut m, 0, "Color fijo");
-                            ui.selectable_value(&mut m, 1, "Color de dibujo");
-                            ui.selectable_value(&mut m, 2, "Color secundario");
-                        });
-                    if m != before {
-                        let cur = match st.color {
-                            StopColor::Fixed(c) => c,
-                            StopColor::Primary => primary,
-                            StopColor::Secondary => secondary,
-                        };
-                        st.color = match m {
-                            0 => StopColor::Fixed(cur),
-                            1 => StopColor::Primary,
-                            _ => StopColor::Secondary,
-                        };
-                        custom = true;
-                    }
-                    if let StopColor::Fixed(c) = &mut st.color {
-                        if ui.color_edit_button_rgb(c).changed() {
-                            custom = true;
+        ui.label(egui::RichText::new("Degradado").size(11.5).strong().color(pal::TEXT()));
+        if stop_bar(ui, &mut u.grad, &mut u.selected_stop, primary, secondary) {
+            custom = true;
+        }
+        widgets::hint(ui, "Clic en la barra: añadir parada · arrastrar fuera: quitar");
+        u.selected_stop = u.selected_stop.min(u.grad.stops.len().saturating_sub(1));
+        let sel = u.selected_stop;
+        let can_delete = u.grad.stops.len() > 2;
+        let mut delete = false;
+        if let Some(st) = u.grad.stops.get_mut(sel) {
+            widgets::section(ui, "Parada");
+            let mut m = match st.color {
+                StopColor::Fixed(_) => 0,
+                StopColor::Primary => 1,
+                StopColor::Secondary => 2,
+            };
+            let before = m;
+            widgets::field(ui, "Color", |ui| {
+                // El color fijo deja sitio a la muestra editable.
+                let swatch = if before == 0 { ui.spacing().interact_size.x + 4.0 } else { 0.0 };
+                let w = (ui.available_width() - 4.0 - swatch).max(40.0);
+                egui::ComboBox::from_id_salt("grad_stop_mode")
+                    .selected_text(STOP_MODES[before])
+                    .width(w)
+                    .truncate()
+                    .show_ui(ui, |ui| {
+                        for (i, name) in STOP_MODES.iter().enumerate() {
+                            ui.selectable_value(&mut m, i, *name);
                         }
-                    }
-                });
-                ui.horizontal(|ui| {
-                    dim(ui, "Posición");
-                    let mut pct = st.pos * 100.0;
-                    if ui.add(egui::DragValue::new(&mut pct).range(0.0..=100.0).suffix(" %")).changed() {
-                        st.pos = pct / 100.0;
+                    });
+                if let StopColor::Fixed(c) = &mut st.color {
+                    if ui.color_edit_button_rgb(c).changed() {
                         custom = true;
                     }
-                    dim(ui, "Opacidad");
-                    let mut a = st.alpha * 100.0;
-                    if ui.add(egui::DragValue::new(&mut a).range(0.0..=100.0).suffix(" %")).changed() {
-                        st.alpha = a / 100.0;
-                        custom = true;
-                    }
-                });
-                if ui.add_enabled(can_delete, egui::Button::new("Eliminar parada")).clicked() {
-                    delete = true;
                 }
-            }
-            if delete {
-                u.grad.stops.remove(sel);
-                u.selected_stop = sel.saturating_sub(1).min(u.grad.stops.len() - 1);
+            });
+            if m != before {
+                let cur = match st.color {
+                    StopColor::Fixed(c) => c,
+                    StopColor::Primary => primary,
+                    StopColor::Secondary => secondary,
+                };
+                st.color = match m {
+                    0 => StopColor::Fixed(cur),
+                    1 => StopColor::Primary,
+                    _ => StopColor::Secondary,
+                };
                 custom = true;
             }
-            ui.separator();
-            ui.horizontal(|ui| {
-                dim(ui, "Forma");
-                egui::ComboBox::from_id_salt("grad_shape").selected_text(u.grad.shape.name()).show_ui(ui, |ui| {
-                    for s in GradShape::ALL {
-                        ui.selectable_value(&mut u.grad.shape, s, s.name());
-                    }
-                });
-            });
-            if u.grad.shape == GradShape::Elliptic {
-                ui.horizontal(|ui| {
-                    dim(ui, "Relación de ejes");
-                    ui.add(egui::Slider::new(&mut u.grad.ratio, 0.1..=1.0));
-                });
+            let mut pct = st.pos * 100.0;
+            if widgets::num_slider(ui, "Posición", &mut pct, 0.0..=100.0, " %", 0).changed() {
+                st.pos = pct / 100.0;
+                custom = true;
             }
-            ui.horizontal(|ui| {
-                dim(ui, "Repetición");
-                egui::ComboBox::from_id_salt("grad_repeat").selected_text(u.grad.repeat.name()).show_ui(ui, |ui| {
-                    for r in GradRepeat::ALL {
-                        ui.selectable_value(&mut u.grad.repeat, r, r.name());
-                    }
-                });
-            });
-            ui.checkbox(&mut u.grad.reverse, "Invertir");
-            ui.checkbox(&mut u.grad.dither, "Tramado (evita bandas)");
-            ui.checkbox(&mut u.erase, "Borrar (quita opacidad de la capa)");
-            ui.horizontal(|ui| {
-                dim(ui, "Opacidad");
-                let mut pct = u.opacity * 100.0;
-                if ui.add(egui::Slider::new(&mut pct, 0.0..=100.0).suffix(" %")).changed() {
-                    u.opacity = pct / 100.0;
-                }
-            });
-            ui.horizontal(|ui| {
-                dim(ui, "Modo de fusión");
-                egui::ComboBox::from_id_salt("grad_blend").selected_text(u.blend.name()).width(130.0).show_ui(ui, |ui| {
-                    for b in BlendMode::ALL {
-                        ui.selectable_value(&mut u.blend, b, b.name());
-                    }
-                });
-            });
+            let mut a = st.alpha * 100.0;
+            if widgets::num_slider(ui, "Opacidad", &mut a, 0.0..=100.0, " %", 0).changed() {
+                st.alpha = a / 100.0;
+                custom = true;
+            }
+            delete = widgets::button_row(ui, &[("Eliminar parada", can_delete)]).is_some();
+        }
+        if delete {
+            u.grad.stops.remove(sel);
+            u.selected_stop = sel.saturating_sub(1).min(u.grad.stops.len() - 1);
+            custom = true;
+        }
+        widgets::section(ui, "Forma");
+        widgets::select(ui, "Forma", "grad_shape", u.grad.shape.name(), |ui| {
+            for s in GradShape::ALL {
+                ui.selectable_value(&mut u.grad.shape, s, s.name());
+            }
+        });
+        if u.grad.shape == GradShape::Elliptic {
+            widgets::num_slider(ui, "Relación ejes", &mut u.grad.ratio, 0.1..=1.0, "", 2);
+        }
+        widgets::select(ui, "Repetición", "grad_repeat", u.grad.repeat.name(), |ui| {
+            for r in GradRepeat::ALL {
+                ui.selectable_value(&mut u.grad.repeat, r, r.name());
+            }
+        });
+        widgets::section(ui, "Opciones");
+        widgets::check(ui, &mut u.grad.reverse, "Invertir");
+        widgets::check(ui, &mut u.grad.dither, "Tramado (evita bandas)");
+        widgets::check(ui, &mut u.erase, "Borrar (quita opacidad de la capa)");
+        let mut pct = u.opacity * 100.0;
+        if widgets::num_slider(ui, "Opacidad", &mut pct, 0.0..=100.0, " %", 0).changed() {
+            u.opacity = pct / 100.0;
+        }
+        widgets::select(ui, "Modo de fusión", "grad_blend", u.blend.name(), |ui| {
+            for b in BlendMode::ALL {
+                ui.selectable_value(&mut u.blend, b, b.name());
+            }
         });
         if custom {
             u.preset = None;

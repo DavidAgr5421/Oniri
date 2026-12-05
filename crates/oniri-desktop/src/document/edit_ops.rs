@@ -50,7 +50,8 @@ impl Document {
         let w = self.width;
         // El bloqueo de alfa no se aplica a la máscara.
         let lock = self.layers.get(self.active).is_some_and(|l| l.lock_alpha) && !self.editing_mask();
-        self.begin_stroke()?;
+        // Solo las operaciones que pueden crear teselas (rellenar) crean contenido.
+        self.begin_stroke_for(if create { StrokeIntent::Paint } else { StrokeIntent::Modify })?;
         let mask = self.selection.as_ref().map(|s| s.mask.clone());
         if let Some(mut c) = self.stroke_canvas() {
             c.for_each_chunk_mut(region, create, &mut |d, stride, ox, oy, a| {

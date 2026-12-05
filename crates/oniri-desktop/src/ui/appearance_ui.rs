@@ -28,29 +28,7 @@ pub(crate) struct AppearanceUi {
     pub search: String,
 }
 
-/// Dimensión de panel redimensionable que se persiste en `Layout`.
-#[derive(Clone, Copy)]
-pub(crate) enum PanelDim {
-    LeftDock,
-    Layers,
-    Timeline,
-}
-
 impl OniriApp {
-    /// Guarda el tamaño real de un panel (por si el usuario lo arrastró), sin tocar `generation`.
-    pub(crate) fn sync_panel_size(&mut self, dim: PanelDim, actual: f32) {
-        let l = &mut self.appearance.layout;
-        let slot = match dim {
-            PanelDim::LeftDock => &mut l.left_dock_width,
-            PanelDim::Layers => &mut l.right_panel_width,
-            PanelDim::Timeline => &mut l.timeline_height,
-        };
-        if (*slot - actual).abs() > 0.5 {
-            *slot = actual;
-            self.appearance_touch();
-        }
-    }
-
     /// Marca la apariencia como modificada (se guardará en breve).
     pub(crate) fn appearance_touch(&mut self) {
         self.ui.appearance.last_change = Some(Instant::now());
@@ -137,15 +115,12 @@ impl OniriApp {
         let mut close = false;
         ui.horizontal(|ui| {
             if ui.button("Restablecer todo").clicked() {
-                let gen = self.appearance.layout.generation.wrapping_add(1);
                 self.appearance = Appearance::default();
-                self.appearance.layout.generation = gen;
             }
             if ui.button("Importar tema…").clicked() {
                 if let Some(path) = rfd::FileDialog::new().add_filter("Tema de Oniri", &["oniritheme", "json"]).pick_file() {
                     match Appearance::load_from(&path) {
-                        Ok(mut a) => {
-                            a.layout.generation = self.appearance.layout.generation.wrapping_add(1);
+                        Ok(a) => {
                             self.appearance = a;
                             self.status_msg = "Tema importado".into();
                         }
@@ -350,35 +325,14 @@ impl OniriApp {
         ui.checkbox(&mut l.shadows, "Sombras");
 
         ui.add_space(10.0);
-        ui.heading("Paneles");
-        ui.checkbox(&mut l.show_command_bar, "Barra de comandos");
-        ui.checkbox(&mut l.show_status_bar, "Barra de estado");
-        ui.checkbox(&mut l.show_left_dock, "Panel izquierdo (herramientas / color)");
-        ui.checkbox(&mut l.show_layers, "Panel de capas");
-        ui.checkbox(&mut l.show_timeline, "Línea de tiempo");
+        ui.heading("Ventana");
         ui.checkbox(&mut l.show_watermark, "Marca de agua en el lienzo");
         ui.checkbox(&mut l.custom_title_bar, "Barra de título integrada (sin barra de Windows)");
-        ui.add_space(4.0);
-        ui.checkbox(&mut l.swap_side_panels, "Intercambiar paneles laterales");
-        ui.checkbox(&mut l.rail_on_right, "Riel de herramientas a la derecha");
 
         ui.add_space(10.0);
-        ui.heading("Tamaños");
-        let mut resized = false;
-        egui::Grid::new("layout_sizes").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
-            ui.label("Ancho panel izquierdo");
-            resized |= ui.add(egui::Slider::new(&mut l.left_dock_width, 160.0..=600.0).suffix(" px")).changed();
-            ui.end_row();
-            ui.label("Ancho panel de capas");
-            resized |= ui.add(egui::Slider::new(&mut l.right_panel_width, 160.0..=600.0).suffix(" px")).changed();
-            ui.end_row();
-            ui.label("Alto línea de tiempo");
-            resized |= ui.add(egui::Slider::new(&mut l.timeline_height, 90.0..=600.0).suffix(" px")).changed();
-            ui.end_row();
-        });
-        if resized {
-            l.generation = l.generation.wrapping_add(1);
-        }
+        ui.heading("Paneles");
+        ui.label(egui::RichText::new("Arrastra las pestañas para recolocar los paneles. Cada espacio de trabajo recuerda su disposición.").color(pal::TEXT_DIM()));
+        ui.menu_button("Espacio de trabajo", |ui| self.menu_workspaces(ui));
     }
 }
 

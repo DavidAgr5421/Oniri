@@ -138,7 +138,9 @@ pub fn apply(ctx: &egui::Context, a: &crate::appearance::Appearance) -> Result<(
         s.spacing.interact_size = Vec2::new(36.0, (18.0 + 4.0 * d).max(f.body_size + 6.0));
         s.spacing.slider_rail_height = 4.0;
         s.spacing.indent = 14.0 * d;
-        s.visuals.handle_shape = egui::style::HandleShape::Circle;
+        s.spacing.icon_width = 14.0;
+        s.spacing.icon_width_inner = 8.0;
+        s.visuals.handle_shape = egui::style::HandleShape::Rect { aspect_ratio: 0.4 };
         s.text_styles = [
             (TextStyle::Heading, FontId::proportional(f.heading_size)),
             (TextStyle::Body, FontId::proportional(f.body_size)),

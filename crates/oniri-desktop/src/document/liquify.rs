@@ -137,7 +137,7 @@ impl Document {
         if self.editing_mask() {
             return Err("No se puede licuar la máscara");
         }
-        self.begin_stroke()?;
+        self.begin_stroke_for(StrokeIntent::Modify)?;
         let (w, h) = (self.width, self.height);
         let mut src = vec![0u8; (w * h * 4) as usize];
         {

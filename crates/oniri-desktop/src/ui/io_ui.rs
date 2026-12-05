@@ -35,9 +35,14 @@ impl ClipJob {
 
     /// Importación ya terminada con `doc` como resultado.
     pub(super) fn finished(doc: crate::document::Document) -> Self {
+        Self::finished_with(doc, 1, 1)
+    }
+
+    /// `finished` con el primer frame con contenido y el último de la línea de tiempo importada.
+    pub(super) fn finished_with(doc: crate::document::Document, first: i32, total: i32) -> Self {
         let (tx, rx) = std::sync::mpsc::channel();
-        let report = crate::io_clip::ImportReport { start_frame: 1, ..Default::default() };
-        tx.send(Ok((doc, 24, 1, report))).unwrap();
+        let report = crate::io_clip::ImportReport { start_frame: first, ..Default::default() };
+        tx.send(Ok((doc, 24, total, report))).unwrap();
         Self { name: "x.clip".into(), progress: Default::default(), rx, discard_ok: None }
     }
 }
@@ -191,7 +196,9 @@ impl OniriApp {
 
     pub(super) fn apply_clip(&mut self, done: ClipDone) {
         let ClipDone { name, doc, fps, total, report: rep } = done;
-        let range = crate::document::FrameRange::new(rep.start_frame, total);
+        // El inicio y el fin de la línea de tiempo del .clip son el rango de reproducción; los cels
+        // anteriores (pre-roll) quedan en la línea de tiempo, a la izquierda del inicio.
+        let range = crate::document::FrameRange::new(1, total);
         let stem = std::path::Path::new(&name).file_stem().map(|s| s.to_string_lossy().into_owned());
         self.replace_document(doc, fps, range, None, stem);
         self.status_msg = format!(
@@ -252,7 +259,7 @@ impl OniriApp {
             .map(|s| s.to_string_lossy().into_owned())
             .or_else(|| self.ui.session.doc_name.as_deref().map(safe_stem).filter(|s| !s.is_empty()))
             .unwrap_or_else(|| "frame".into());
-        let range = self.frame_range();
+        let range = self.doc.export_range();
         match io::export_png_sequence(&dir, &base, &mut self.doc, range) {
             Ok(ms) => {
                 self.canvas_texture.reset();
@@ -269,7 +276,7 @@ impl OniriApp {
         if path.extension().is_none() {
             path.set_extension("gif");
         }
-        let range = self.frame_range();
+        let range = self.doc.export_range();
         match io::export_gif(&path, &mut self.doc, range, self.fps) {
             Ok(ms) => {
                 self.canvas_texture.reset();
@@ -294,8 +301,18 @@ mod tests {
         a.ui.io.current_path = Some("viejo.oniri".into());
         a.ui.io.clip_job = Some(ClipJob::finished(Document::new(40, 20)));
         a.io_poll_clip(&ctx);
-        assert_eq!((a.doc.width, a.total_frames, a.fps), (40, 1, 24));
+        assert_eq!((a.doc.width, a.frame_range().end, a.fps), (40, 1, 24));
         assert!(a.ui.io.current_path.is_none() && a.ui.io.clip_job.is_none() && !a.has_unsaved_changes());
+    }
+
+    #[test]
+    fn clip_timeline_maps_to_the_playback_range() {
+        let (mut a, ctx) = (app(), egui::Context::default());
+        // Con cels en pre-roll (desde -4): el rango sigue siendo el de la línea de tiempo del .clip.
+        a.ui.io.clip_job = Some(ClipJob::finished_with(Document::new(40, 20), -4, 43));
+        a.io_poll_clip(&ctx);
+        assert_eq!(a.frame_range(), crate::document::FrameRange::new(1, 43));
+        assert_eq!(a.doc.export_range(), a.frame_range());
     }
 
     #[test]

@@ -4,6 +4,9 @@
 //! Flujo: clic en el lienzo → se abre una sesión de edición (capa nueva o la de texto bajo el
 //! cursor). Cada cambio re-renderiza la capa en vivo (sin historial). Esc, clic fuera o cambiar de
 //! herramienta confirman: se registra UN paso de historial (alta de capa o `TextSwap`).
+use super::rail::{Glyph, ToolIcon};
+use super::subtool_cfg::{subtool_list, subtool_row_icon};
+use super::widgets;
 use super::prelude::*;
 use crate::document::{TextAlign, TextData};
 use crate::tiles::TiledSurface;
@@ -51,26 +54,14 @@ fn from_c32(c: Color32) -> [u8; 4] {
     c.to_srgba_unmultiplied()
 }
 
-fn sub_row(ui: &mut egui::Ui, name: &str, active: bool) -> bool {
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 26.0), egui::Sense::click());
-    let p = ui.painter();
-    let (bg, border) = if active {
-        (pal::ACTIVE_FILL(), pal::ACTIVE_BORDER())
-    } else if resp.hovered() {
-        (pal::BG_HOVER(), pal::BORDER())
-    } else {
-        (Color32::TRANSPARENT, Color32::TRANSPARENT)
-    };
-    p.rect_filled(rect, 4.0, bg);
-    p.rect_stroke(rect, 4.0, Stroke::new(1.0_f32, border), egui::StrokeKind::Inside);
-    p.text(
-        Pos2::new(rect.left() + 10.0, rect.center().y),
-        egui::Align2::LEFT_CENTER,
-        name,
-        egui::FontId::proportional(11.5),
-        if active { pal::TEXT() } else { pal::TEXT_DIM() },
-    );
-    resp.clicked()
+/// Botón cuadrado de estilo (negrita / cursiva) con la letra como icono.
+fn style_toggle(ui: &mut egui::Ui, on: &mut bool, letter: egui::RichText, tip: &str) {
+    let (fill, border, fg) =
+        if *on { (pal::ACTIVE_FILL(), pal::ACTIVE_BORDER(), pal::TEXT()) } else { (pal::BG_WIDGET(), pal::BORDER(), pal::TEXT_DIM()) };
+    let b = egui::Button::new(letter.size(12.0).color(fg)).fill(fill).stroke(Stroke::new(1.0_f32, border)).corner_radius(widgets::RADIUS);
+    if ui.add_sized(egui::vec2(28.0, widgets::CTRL_H), b).on_hover_text(tip).clicked() {
+        *on = !*on;
+    }
 }
 
 impl OniriApp {
@@ -203,7 +194,7 @@ impl OniriApp {
                 egui::Frame::new()
                     .fill(pal::BG_LIST())
                     .stroke(Stroke::new(1.0_f32, pal::ACTIVE_BORDER()))
-                    .corner_radius(4.0)
+                    .corner_radius(widgets::RADIUS)
                     .inner_margin(egui::Margin::same(4))
                     .show(ui, |ui| {
                         let r = ui.add(
@@ -230,15 +221,15 @@ impl OniriApp {
 
     /// Panel "Subherramientas".
     pub(crate) fn text_subtools(&mut self, ui: &mut egui::Ui) {
-        egui::Frame::NONE.inner_margin(egui::Margin::symmetric(6, 6)).show(ui, |ui| {
-            ui.spacing_mut().item_spacing = egui::vec2(0.0, 3.0);
+        subtool_list(ui, |ui| {
             let mut td = self.text_current();
             let circular = td.circular_radius > 0.0;
-            if sub_row(ui, "Texto", !circular) && circular {
+            let icon = Some(ToolIcon::Local(Glyph::Text));
+            if subtool_row_icon(ui, icon, "Texto", !circular).clicked() && circular {
                 td.circular_radius = 0.0;
                 self.text_set(td.clone());
             }
-            if sub_row(ui, "Texto circular", circular) && !circular {
+            if subtool_row_icon(ui, icon, "Texto circular", circular).clicked() && !circular {
                 td.circular_radius = 150.0;
                 td.vertical = false;
                 self.text_set(td);
@@ -254,16 +245,14 @@ impl OniriApp {
         let mut filter = std::mem::take(&mut self.ui.text.filter);
         let mut own_color = self.ui.text.own_color;
         let brush = self.brush_color;
-        let lbl = |ui: &mut egui::Ui, t: &str| {
-            ui.label(egui::RichText::new(t).size(11.0).color(pal::TEXT_DIM()));
-        };
         let mut commit = false;
         let mut rasterize = false;
 
-        lbl(ui, "Fuente");
+        widgets::section(ui, "Fuente");
         match crate::document::font_families_ready() {
             Some(fams) => {
-                egui::ComboBox::from_id_salt("oniri_text_font").selected_text(td.family.clone()).width(ui.available_width() - 8.0).show_ui(ui, |ui| {
+                let family = td.family.clone();
+                widgets::select(ui, "Familia", "oniri_text_font", &family, |ui| {
                     ui.add(egui::TextEdit::singleline(&mut filter).hint_text("Buscar…").desired_width(180.0));
                     let q = filter.to_lowercase();
                     egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
@@ -276,50 +265,48 @@ impl OniriApp {
                 });
             }
             None => {
-                lbl(ui, "Cargando fuentes…");
+                widgets::hint(ui, "Cargando fuentes…");
                 ui.ctx().request_repaint_after(std::time::Duration::from_millis(150));
             }
         }
-        ui.add_space(4.0);
-        lbl(ui, "Tamaño");
-        ui.add(egui::Slider::new(&mut td.size, 6.0..=400.0).logarithmic(true).suffix(" px"));
-        ui.horizontal(|ui| {
+        widgets::num_slider_log(ui, "Tamaño", &mut td.size, 6.0..=400.0, " px", 1);
+        widgets::field(ui, "Color", |ui| {
             let mut col = c32(td.color);
             if egui::color_picker::color_edit_button_srgba(ui, &mut col, egui::color_picker::Alpha::Opaque).changed() {
                 td.color = from_c32(col);
                 own_color = true;
             }
-            if ui.selectable_label(!own_color, "Color de dibujo").clicked() {
-                own_color = false;
-                td.color = [(brush[0] * 255.0).round() as u8, (brush[1] * 255.0).round() as u8, (brush[2] * 255.0).round() as u8, 255];
-            }
         });
-        ui.add_space(4.0);
-        lbl(ui, "Interlineado");
+        // Marcado mientras el texto siga el color de dibujo; pulsarlo vuelve a copiarlo.
+        if widgets::segmented(ui, &["Color de dibujo"], usize::from(own_color)).is_some() {
+            own_color = false;
+            td.color = [(brush[0] * 255.0).round() as u8, (brush[1] * 255.0).round() as u8, (brush[2] * 255.0).round() as u8, 255];
+        }
+        widgets::field(ui, "Estilo", |ui| {
+            style_toggle(ui, &mut td.bold, egui::RichText::new("N").strong(), "Negrita");
+            style_toggle(ui, &mut td.italic, egui::RichText::new("K").italics(), "Cursiva");
+        });
+
+        widgets::section(ui, "Párrafo");
         let mut ls = td.line_spacing * 100.0;
-        if ui.add(egui::Slider::new(&mut ls, 50.0..=300.0).suffix(" %")).changed() {
+        if widgets::num_slider(ui, "Interlineado", &mut ls, 50.0..=300.0, " %", 0).changed() {
             td.line_spacing = ls / 100.0;
         }
-        lbl(ui, "Alineación");
-        ui.horizontal(|ui| {
-            for (n, a) in [("Izquierda", TextAlign::Left), ("Centro", TextAlign::Center), ("Derecha", TextAlign::Right)] {
-                if ui.selectable_label(td.align == a, n).clicked() {
-                    td.align = a;
-                }
-            }
-        });
-        ui.horizontal(|ui| {
-            ui.toggle_value(&mut td.bold, egui::RichText::new("N").strong());
-            ui.toggle_value(&mut td.italic, egui::RichText::new("K").italics());
-            ui.checkbox(&mut td.vertical, "Vertical");
-        });
-        ui.add_space(4.0);
-        lbl(ui, "Radio circular (0 = recto)");
-        ui.add(egui::DragValue::new(&mut td.circular_radius).range(0.0..=3000.0).speed(1.0).suffix(" px"));
-        ui.add_space(4.0);
-        lbl(ui, "Borde");
-        ui.horizontal(|ui| {
-            ui.add(egui::Slider::new(&mut td.outline_width, 0.0..=30.0).suffix(" px"));
+        widgets::hint(ui, "Alineación");
+        const ALIGNS: [TextAlign; 3] = [TextAlign::Left, TextAlign::Center, TextAlign::Right];
+        let cur = ALIGNS.iter().position(|a| *a == td.align).unwrap_or(0);
+        if let Some(i) = widgets::segmented(ui, &["Izquierda", "Centro", "Derecha"], cur) {
+            td.align = ALIGNS[i];
+        }
+        widgets::check(ui, &mut td.vertical, "Vertical");
+        if widgets::num_slider(ui, "Radio circular", &mut td.circular_radius, 0.0..=3000.0, " px", 0).changed() {
+            td.circular_radius = td.circular_radius.round();
+        }
+        widgets::hint(ui, "Radio circular 0 = texto recto.");
+
+        widgets::section(ui, "Borde y fondo");
+        widgets::num_slider(ui, "Borde", &mut td.outline_width, 0.0..=30.0, " px", 1);
+        widgets::field(ui, "Color de borde", |ui| {
             let mut oc = c32(td.outline_color);
             if egui::color_picker::color_edit_button_srgba(ui, &mut oc, egui::color_picker::Alpha::Opaque).changed() {
                 td.outline_color = from_c32(oc);
@@ -327,7 +314,7 @@ impl OniriApp {
         });
         ui.horizontal(|ui| {
             let mut has_bg = td.background.is_some();
-            if ui.checkbox(&mut has_bg, "Caja de fondo").changed() {
+            if widgets::check(ui, &mut has_bg, "Caja de fondo").changed() {
                 td.background = has_bg.then_some([255, 255, 255, 255]);
             }
             if let Some(bg) = td.background.as_mut() {
@@ -337,27 +324,24 @@ impl OniriApp {
                 }
             }
         });
-        ui.add_space(4.0);
-        lbl(ui, "Proporción horizontal / vertical");
+
+        widgets::section(ui, "Proporción");
         let (mut hp, mut vp) = (td.h_scale * 100.0, td.v_scale * 100.0);
-        if ui.add(egui::Slider::new(&mut hp, 25.0..=300.0).suffix(" % H")).changed() {
+        if widgets::num_slider(ui, "Horizontal", &mut hp, 25.0..=300.0, " %", 0).changed() {
             td.h_scale = hp / 100.0;
         }
-        if ui.add(egui::Slider::new(&mut vp, 25.0..=300.0).suffix(" % V")).changed() {
+        if widgets::num_slider(ui, "Vertical", &mut vp, 25.0..=300.0, " %", 0).changed() {
             td.v_scale = vp / 100.0;
         }
-        ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            if ui.add_enabled(self.ui.text.edit.is_some(), egui::Button::new("Confirmar")).clicked() {
-                commit = true;
-            }
-            let is_text = self.doc.layer_text(self.doc.active).is_some();
-            if ui.add_enabled(is_text, egui::Button::new("Rasterizar capa")).clicked() {
-                rasterize = true;
-            }
-        });
-        ui.add_space(4.0);
-        ui.label(egui::RichText::new("Clic: texto nuevo o editar el existente · Esc: confirmar").size(10.5).color(pal::TEXT_DIM()));
+
+        widgets::separator(ui);
+        let is_text = self.doc.layer_text(self.doc.active).is_some();
+        match widgets::button_row(ui, &[("Confirmar", self.ui.text.edit.is_some()), ("Rasterizar capa", is_text)]) {
+            Some(0) => commit = true,
+            Some(_) => rasterize = true,
+            None => {}
+        }
+        widgets::hint(ui, "Clic: texto nuevo o editar el existente · Esc: confirmar");
 
         self.ui.text.filter = filter;
         self.ui.text.own_color = own_color;

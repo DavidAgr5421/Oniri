@@ -1,5 +1,9 @@
-//! Herramienta Selección (M): rectángulo, elipse, lazo, polilínea, selección automática.
+//! Selección en dos herramientas, como en Clip Studio: Área de selección (M: rectángulo, elipse,
+//! lazo, polilínea, pincel) y Selección automática (W: varita según la imagen de referencia).
 #![allow(unused_imports, unused_variables)]
+use super::rail::{Glyph, ToolIcon};
+use super::subtool_cfg::{subtool_list, subtool_row_icon};
+use super::widgets;
 use super::prelude::*;
 use crate::shortcuts::Action;
 use crate::document::{FillReference, SelPenSession, SelectMode};
@@ -11,7 +15,6 @@ pub(crate) enum SelectSub {
     Ellipse,
     Lasso,
     Polyline,
-    Magic,
     /// Pincel de selección: pinta dentro de la selección.
     Pen,
     /// Borrar selección: pinta fuera de la selección.
@@ -19,16 +22,22 @@ pub(crate) enum SelectSub {
 }
 
 impl SelectSub {
-    const ALL: [(SelectSub, &'static str); 7] = [
-        (SelectSub::Rect, "Rectángulo"),
-        (SelectSub::Ellipse, "Elipse"),
-        (SelectSub::Lasso, "Lazo"),
-        (SelectSub::Polyline, "Polilínea"),
-        (SelectSub::Magic, "Selección automática"),
-        (SelectSub::Pen, "Pincel de selección"),
-        (SelectSub::Erase, "Borrar selección"),
+    const ALL: [(SelectSub, &'static str, Glyph); 6] = [
+        (SelectSub::Rect, "Rectángulo", Glyph::Select),
+        (SelectSub::Ellipse, "Elipse", Glyph::Ellipse),
+        (SelectSub::Lasso, "Lazo", Glyph::Lasso),
+        (SelectSub::Polyline, "Polilínea", Glyph::Polyline),
+        (SelectSub::Pen, "Pincel de selección", Glyph::SelPen),
+        (SelectSub::Erase, "Borrar selección", Glyph::SelErase),
     ];
 }
+
+/// Subherramientas de Selección automática: de qué imagen se leen los colores.
+const WAND_SUBS: [(FillReference, &str); 3] = [
+    (FillReference::AllLayers, "Referir a todas las capas"),
+    (FillReference::Editing, "Solo la capa de edición"),
+    (FillReference::ReferenceLayers, "Capas de referencia"),
+];
 
 /// Estado de UI de este módulo.
 pub(crate) struct SelectUi {
@@ -95,7 +104,7 @@ impl Default for SelectUi {
             sub: SelectSub::Rect,
             mode: SelectMode::New,
             tolerance: 10.0,
-            reference: FillReference::Editing,
+            reference: FillReference::AllLayers,
             contiguous: true,
             drag: None,
             lasso: Vec::new(),
@@ -127,7 +136,7 @@ impl SelectUi {
         self.fill.dragging = false;
     }
 
-    fn cancel(&mut self) {
+    pub(super) fn cancel(&mut self) {
         self.drag = None;
         self.lasso.clear();
         self.lassoing = false;
@@ -155,28 +164,6 @@ fn effective_mode(base: SelectMode, m: egui::Modifiers) -> SelectMode {
     } else {
         base
     }
-}
-
-fn chip(ui: &mut egui::Ui, label: &str, active: bool, w: f32) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 22.0), Sense::click());
-    let p = ui.painter();
-    let (bg, border) = if active {
-        (pal::ACTIVE_FILL(), pal::ACTIVE_BORDER())
-    } else if resp.hovered() {
-        (pal::BG_HOVER(), pal::BORDER())
-    } else {
-        (pal::BG_WIDGET(), pal::BORDER())
-    };
-    p.rect_filled(rect, 4.0, bg);
-    p.rect_stroke(rect, 4.0, Stroke::new(1.0_f32, border), egui::StrokeKind::Inside);
-    p.text(
-        rect.center(),
-        egui::Align2::CENTER_CENTER,
-        label,
-        egui::FontId::proportional(11.0),
-        if active { pal::TEXT() } else { pal::TEXT_DIM() },
-    );
-    resp
 }
 
 /// Ítem de menú con atajo alineado a la derecha en `TEXT_DIM`.
@@ -227,6 +214,17 @@ impl OniriApp {
         let sub = self.ui.select.sub;
         let base_mode = self.ui.select.mode;
         let press_on_canvas = pressed.filter(|_| response.hovered());
+
+        // Selección automática (W).
+        if self.tool_mode == ToolMode::AutoSelect {
+            if let Some(sp) = press_on_canvas {
+                let d = self.to_doc(cv, sp);
+                let mode = effective_mode(base_mode, mods);
+                let (tol, reference, cont) = (self.ui.select.tolerance, self.ui.select.reference, self.ui.select.contiguous);
+                self.doc.select_magic(d.x, d.y, tol, reference, cont, mode);
+            }
+            return;
+        }
 
         // Pincel de selección / Borrar selección: la máscara se actualiza en vivo.
         if !matches!(sub, SelectSub::Pen | SelectSub::Erase) {
@@ -284,17 +282,6 @@ impl OniriApp {
             }
             if response.double_clicked() && !self.ui.select.poly.is_empty() {
                 self.select_finish_polyline();
-            }
-            return;
-        }
-
-        // Selección automática.
-        if sub == SelectSub::Magic {
-            if let Some(sp) = press_on_canvas {
-                let d = self.to_doc(cv, sp);
-                let mode = effective_mode(base_mode, mods);
-                let (tol, reference, cont) = (self.ui.select.tolerance, self.ui.select.reference, self.ui.select.contiguous);
-                self.doc.select_magic(d.x, d.y, tol, reference, cont, mode);
             }
             return;
         }
@@ -471,28 +458,10 @@ impl OniriApp {
     }
 
     pub(crate) fn select_subtools(&mut self, ui: &mut egui::Ui) {
-        egui::Frame::NONE.inner_margin(egui::Margin::symmetric(6, 6)).show(ui, |ui| {
-            ui.spacing_mut().item_spacing = Vec2::new(0.0, 3.0);
-            for (sub, name) in SelectSub::ALL {
+        subtool_list(ui, |ui| {
+            for (sub, name, glyph) in SelectSub::ALL {
                 let active = self.ui.select.sub == sub;
-                let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 26.0), Sense::click());
-                let p = ui.painter();
-                let (bg, border) = if active {
-                    (pal::ACTIVE_FILL(), pal::ACTIVE_BORDER())
-                } else if resp.hovered() {
-                    (pal::BG_HOVER(), pal::BORDER())
-                } else {
-                    (Color32::TRANSPARENT, Color32::TRANSPARENT)
-                };
-                p.rect_filled(rect, 4.0, bg);
-                p.rect_stroke(rect, 4.0, Stroke::new(1.0_f32, border), egui::StrokeKind::Inside);
-                p.text(
-                    Pos2::new(rect.left() + 10.0, rect.center().y),
-                    egui::Align2::LEFT_CENTER,
-                    name,
-                    egui::FontId::proportional(11.5),
-                    if active { pal::TEXT() } else { pal::TEXT_DIM() },
-                );
+                let resp = subtool_row_icon(ui, Some(ToolIcon::Local(glyph)), name, active);
                 if resp.clicked() && !active {
                     self.ui.select.cancel();
                     self.ui.select.sub = sub;
@@ -501,100 +470,85 @@ impl OniriApp {
         });
     }
 
-    pub(crate) fn select_properties(&mut self, ui: &mut egui::Ui) {
-        let labels = [
-            (SelectMode::New, "Nueva"),
-            (SelectMode::Add, "Añadir"),
-            (SelectMode::Subtract, "Restar"),
-            (SelectMode::Intersect, "Intersecar"),
-        ];
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing = Vec2::new(3.0, 0.0);
-            let w = ((ui.available_width() - 9.0) / 4.0).max(40.0);
-            for (m, name) in labels {
-                if chip(ui, name, self.ui.select.mode == m, w).clicked() {
-                    self.ui.select.mode = m;
+    pub(crate) fn wand_subtools(&mut self, ui: &mut egui::Ui) {
+        subtool_list(ui, |ui| {
+            for (reference, name) in WAND_SUBS {
+                let active = self.ui.select.reference == reference;
+                if subtool_row_icon(ui, Some(ToolIcon::Local(Glyph::Wand)), name, active).clicked() {
+                    self.ui.select.reference = reference;
                 }
             }
         });
-        ui.add_space(6.0);
+    }
 
-        if matches!(self.ui.select.sub, SelectSub::Pen | SelectSub::Erase) {
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("Tamaño del pincel").size(11.0).color(pal::TEXT_DIM()));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(egui::RichText::new(format!("{:.0} px", self.ui.select.pen_size)).size(11.0).color(pal::HIGHLIGHT()));
-                });
-            });
-            ui.spacing_mut().slider_width = (ui.available_width() - 8.0).max(40.0);
-            ui.add(egui::Slider::new(&mut self.ui.select.pen_size, 1.0..=300.0).show_value(false));
-            ui.label(
-                egui::RichText::new("Pincel de selección añade a la selección; Borrar selección la quita. Alt invierte la acción.")
-                    .size(10.5)
-                    .color(pal::TEXT_DIM()),
-            );
-            ui.add_space(6.0);
+    /// Fila "Modo de selección": nueva, añadir, quitar, intersecar.
+    fn selection_mode_row(&mut self, ui: &mut egui::Ui) {
+        const MODES: [(SelectMode, Glyph, &str); 4] = [
+            (SelectMode::New, Glyph::SelNew, "Nueva selección"),
+            (SelectMode::Add, Glyph::SelAdd, "Añadir a la selección (Mayús)"),
+            (SelectMode::Subtract, Glyph::SelSub, "Quitar de la selección (Alt)"),
+            (SelectMode::Intersect, Glyph::SelIntersect, "Intersecar con la selección"),
+        ];
+        let items = MODES.map(|(_, g, tip)| (ToolIcon::Local(g), tip));
+        let cur = MODES.iter().position(|(m, ..)| *m == self.ui.select.mode).unwrap_or(0);
+        if let Some(i) = widgets::icon_toggles(ui, "Modo", &items, cur) {
+            self.ui.select.mode = MODES[i].0;
         }
-        if self.ui.select.sub == SelectSub::Magic {
-            let s = &mut self.ui.select;
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("Margen de color").size(11.0).color(pal::TEXT_DIM()));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(egui::RichText::new(format!("{:.0} %", s.tolerance)).size(11.0).color(pal::HIGHLIGHT()));
-                });
-            });
-            ui.spacing_mut().slider_width = (ui.available_width() - 8.0).max(40.0);
-            ui.add(egui::Slider::new(&mut s.tolerance, 0.0..=100.0).show_value(false));
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("Referir a").size(11.0).color(pal::TEXT_DIM()));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    egui::ComboBox::from_id_salt("select_ref")
-                        .selected_text(s.reference.name())
-                        .width(140.0)
-                        .show_ui(ui, |ui| {
-                            for r in FillReference::ALL {
-                                ui.selectable_value(&mut s.reference, r, r.name());
-                            }
-                        });
-                });
-            });
-            ui.checkbox(&mut s.contiguous, egui::RichText::new("Solo píxeles conectados").size(11.0));
-            ui.add_space(6.0);
-        }
+    }
 
-        ui.horizontal(|ui| {
-            if ui.button("Seleccionar todo").clicked() {
-                self.doc.select_all();
-            }
-            if ui.button("Deseleccionar").clicked() {
-                self.doc.deselect();
-            }
-        });
-        ui.add_space(3.0);
-        if ui.button("Invertir selección").clicked() {
+    /// Acciones sobre la selección actual (comunes a M y W).
+    fn selection_actions(&mut self, ui: &mut egui::Ui) {
+        widgets::section(ui, "Selección actual");
+        let has = self.doc.has_selection();
+        match widgets::button_row(ui, &[("Seleccionar todo", true), ("Deseleccionar", has)]) {
+            Some(0) => self.doc.select_all(),
+            Some(_) => self.doc.deselect(),
+            None => {}
+        }
+        if widgets::wide_button(ui, "Invertir selección").clicked() {
             self.doc.invert_selection();
         }
-        ui.add_space(3.0);
-        let has = self.doc.has_selection();
-        ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("Cantidad").size(11.0).color(pal::TEXT_DIM()));
-            ui.add(egui::DragValue::new(&mut self.ui.select.grow_px).range(1..=50).suffix(" px"));
-        });
-        ui.horizontal(|ui| {
-            let px = self.ui.select.grow_px.clamp(1, 50);
-            if ui.add_enabled(has, egui::Button::new("Expandir")).clicked() {
-                self.doc.grow_selection(px);
-            }
-            if ui.add_enabled(has, egui::Button::new("Contraer")).clicked() {
-                self.doc.grow_selection(-px);
-            }
-        });
-        ui.add_space(6.0);
-        ui.label(
-            egui::RichText::new("Mayús: añadir · Alt: restar · Ctrl: proporción 1:1. Polilínea: doble clic, Enter o clic en el primer punto para cerrar; Esc cancela.")
-                .size(10.5)
-                .color(pal::TEXT_DIM()),
+        widgets::int_slider(ui, "Cantidad", &mut self.ui.select.grow_px, 1..=50, " px");
+        let px = self.ui.select.grow_px.clamp(1, 50);
+        match widgets::button_row(ui, &[("Expandir", has), ("Contraer", has)]) {
+            Some(0) => self.doc.grow_selection(px),
+            Some(_) => self.doc.grow_selection(-px),
+            None => {}
+        }
+    }
+
+    pub(crate) fn select_properties(&mut self, ui: &mut egui::Ui) {
+        self.selection_mode_row(ui);
+        let sub = self.ui.select.sub;
+        if matches!(sub, SelectSub::Pen | SelectSub::Erase) {
+            widgets::num_slider_log(ui, "Tamaño", &mut self.ui.select.pen_size, 1.0..=300.0, " px", 0);
+            widgets::hint(ui, "El pincel de selección añade a la selección y Borrar selección la quita. Alt invierte la acción.");
+        }
+        self.selection_actions(ui);
+        widgets::separator(ui);
+        widgets::hint(
+            ui,
+            match sub {
+                SelectSub::Rect | SelectSub::Ellipse => "Mayús: añadir · Alt: quitar · Ctrl: proporción 1:1.",
+                SelectSub::Polyline => "Doble clic, Enter o clic en el primer punto para cerrar; Esc cancela.",
+                _ => "Mayús: añadir · Alt: quitar.",
+            },
         );
+    }
+
+    pub(crate) fn wand_properties(&mut self, ui: &mut egui::Ui) {
+        self.selection_mode_row(ui);
+        let s = &mut self.ui.select;
+        widgets::check(ui, &mut s.contiguous, "Solo píxeles conectados");
+        widgets::num_slider(ui, "Margen de color", &mut s.tolerance, 0.0..=100.0, " %", 0);
+        widgets::select(ui, "Referir a", "select_ref", s.reference.name(), |ui| {
+            for r in FillReference::ALL {
+                ui.selectable_value(&mut s.reference, r, r.name());
+            }
+        });
+        self.selection_actions(ui);
+        widgets::separator(ui);
+        widgets::hint(ui, "Clic en el lienzo para seleccionar por color. Mayús: añadir · Alt: quitar.");
     }
 
     pub(crate) fn select_shortcuts(&mut self, ctx: &egui::Context) {

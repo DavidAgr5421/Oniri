@@ -133,6 +133,9 @@ impl OniriApp {
                 }
             }
         });
+        if (copy || cut || paste) && self.timeline_clipboard(ctx, copy, cut, paste) {
+            return;
+        }
         if copy {
             self.edit_copy(false);
         } else if cut {
@@ -395,38 +398,5 @@ impl OniriApp {
             ui.label(egui::RichText::new("Paso").color(pal::TEXT_DIM()));
             ui.add(egui::DragValue::new(&mut self.viewport.grid_px).range(4.0..=1024.0).suffix(" px"));
         });
-    }
-
-    /// Menú Ventana: mostrar/ocultar paneles y restablecer la disposición.
-    pub(crate) fn menu_window(&mut self, ui: &mut egui::Ui) {
-        let l = &mut self.appearance.layout;
-        ui.checkbox(&mut l.show_left_dock, "Herramientas y color");
-        ui.checkbox(&mut l.show_layers, "Capas");
-        ui.checkbox(&mut l.show_timeline, "Línea de tiempo");
-        ui.checkbox(&mut l.show_command_bar, "Barra de comandos");
-        ui.checkbox(&mut l.show_status_bar, "Barra de estado");
-        ui.separator();
-        if menu_item(ui, "Ocultar / mostrar todos los paneles", "Tab", true).clicked() {
-            self.toggle_all_panels();
-            ui.close_menu();
-        }
-        if menu_item(ui, "Restablecer disposición", "", true).clicked() {
-            let l = &mut self.appearance.layout;
-            l.show_left_dock = true;
-            l.show_layers = true;
-            l.show_timeline = true;
-            l.show_command_bar = true;
-            l.show_status_bar = true;
-            ui.close_menu();
-        }
-    }
-
-    /// Tab (como CSP): oculta todos los paneles; otra vez los devuelve.
-    pub(crate) fn toggle_all_panels(&mut self) {
-        let l = &mut self.appearance.layout;
-        let any = l.show_left_dock || l.show_layers || l.show_timeline;
-        l.show_left_dock = !any;
-        l.show_layers = !any;
-        l.show_timeline = !any;
     }
 }

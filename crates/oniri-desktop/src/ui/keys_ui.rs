@@ -615,6 +615,48 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Un frame con la barra de menú; devuelve los textos pintados y dónde quedaron.
+    fn menu_frame(app: &mut OniriApp, ctx: &egui::Context, events: Vec<egui::Event>) -> Vec<(String, egui::Pos2)> {
+        fn texts(s: &egui::Shape, out: &mut Vec<(String, egui::Pos2)>) {
+            match s {
+                egui::Shape::Text(t) => out.push((t.galley.text().to_string(), t.visual_bounding_rect().center())),
+                egui::Shape::Vec(v) => v.iter().for_each(|s| texts(s, out)),
+                _ => {}
+            }
+        }
+        let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 900.0))), events, ..Default::default() };
+        let full = ctx.run(input, |ctx| app.top_bar(ctx));
+        let mut out = Vec::new();
+        full.shapes.iter().for_each(|c| texts(&c.shape, &mut out));
+        out
+    }
+
+    fn click_text(app: &mut OniriApp, ctx: &egui::Context, text: &str) {
+        let mut seen = Vec::new();
+        for _ in 0..3 {
+            seen = menu_frame(app, ctx, vec![]);
+        }
+        let pos = seen.iter().find(|(t, _)| t == text).unwrap_or_else(|| panic!("no se ve «{text}»: {seen:?}")).1;
+        let btn = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        menu_frame(app, ctx, vec![egui::Event::PointerMoved(pos)]);
+        menu_frame(app, ctx, vec![btn(true)]);
+        menu_frame(app, ctx, vec![btn(false)]);
+    }
+
+    #[test]
+    fn dialog_is_reachable_from_the_menus() {
+        for (menu, item) in [("Edición", "Atajos de teclado y navegación…"), ("Ayuda", "Atajos de teclado…")] {
+            let ctx = egui::Context::default();
+            let mut app = new_app();
+            click_text(&mut app, &ctx, menu);
+            click_text(&mut app, &ctx, item);
+            assert!(app.keys_dialog_open(), "{menu} › {item}");
+            let seen = menu_frame(&mut app, &ctx, vec![]);
+            let seen = if seen.iter().any(|(t, _)| t == "Guardar como nuevo") { seen } else { menu_frame(&mut app, &ctx, vec![]) };
+            assert!(seen.iter().any(|(t, _)| t == "Guardar como nuevo"), "la ventana muestra los conjuntos");
+        }
+    }
+
     #[test]
     fn event_modifiers_become_binding() {
         let b = binding_from(egui::Key::S, Modifiers::COMMAND | Modifiers::SHIFT);

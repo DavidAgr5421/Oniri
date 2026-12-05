@@ -15,6 +15,7 @@ mod theme;
 mod tiles;
 mod ui;
 mod viewport;
+mod workspace;
 
 use brush::{BrushPreset, BrushSettings, StrokeTracker};
 use brush_engine::TipShape;
@@ -33,8 +34,10 @@ pub enum ToolMode {
     Eyedropper,
     Fill,
     Pan,
-    /// Selección (rectángulo, elipse, lazo, polilínea, varita): `ui/tool_select.rs`.
+    /// Área de selección (rectángulo, elipse, lazo, polilínea, pincel): `ui/tool_select.rs`.
     Select,
+    /// Selección automática (varita): `ui/tool_select.rs`.
+    AutoSelect,
     /// Mover contenido de la capa / Transformar (Ctrl+T): `ui/tool_transform.rs`.
     Move,
     /// Figura (línea, rectángulo, elipse, polilínea): `ui/tool_shape.rs`.
@@ -182,12 +185,10 @@ struct Bench {
 
 pub struct OniriApp {
     doc: Document,
-    /// Primer frame de la línea de tiempo (`MIN_START_FRAME..=1`; < 1 = pre-roll).
-    start_frame: i32,
-    /// Último frame de la línea de tiempo (la duración es `total_frames - start_frame + 1`).
-    total_frames: i32,
     fps: u32,
     is_playing: bool,
+    /// Al llegar al fin del rango: volver al inicio (`true`) o detenerse.
+    loop_playback: bool,
     last_playback_tick: Instant,
 
     tool_mode: ToolMode,
@@ -257,10 +258,9 @@ impl OniriApp {
         }
         let mut app = Self {
             doc,
-            start_frame: 1,
-            total_frames: 24,
             fps: 12,
             is_playing: false,
+            loop_playback: true,
             last_playback_tick: Instant::now(),
             tool_mode: ToolMode::Brush,
             brush_settings: BrushSettings::from_preset(BrushPreset::GPen),
@@ -334,7 +334,15 @@ impl OniriApp {
     // ----- Trazo (compartido por el puntero real y el benchmark) -------------
 
     pub(crate) fn stroke_begin(&mut self, pos: egui::Pos2, pressure: f32) {
-        if let Err(e) = self.doc.begin_stroke() {
+        // La goma, la tinta transparente y las herramientas de difuminar solo actúan sobre lo que
+        // ya hay: en un frame vacío no crean cel.
+        let eraser = self.brush_settings.preset.is_eraser() || self.pen_stroke.eraser;
+        let alters = match self.tool_mode {
+            ToolMode::Blend => self.ui.blend_only_alters(),
+            _ => eraser || self.ink_transparent(),
+        };
+        let intent = if alters { document::StrokeIntent::Erase } else { document::StrokeIntent::Paint };
+        if let Err(e) = self.doc.begin_stroke_for(intent) {
             self.status_msg = e.to_string();
             self.pen_stroke = PenStroke::default();
             return;
@@ -349,7 +357,6 @@ impl OniriApp {
         let blend_params = self.blend_stroke_setup(pos);
         // En máscara: el pincel revela (borra ocultación) y el borrador oculta.
         // El extremo borrador del lápiz cuenta como goma.
-        let eraser = self.brush_settings.preset.is_eraser() || self.pen_stroke.eraser;
         let erase = stroke_erase(blend_params.is_some(), eraser, self.ink_transparent(), self.doc.editing_mask());
         let dirty = {
             let tracker = &mut self.stroke_tracker;
@@ -443,28 +450,43 @@ impl OniriApp {
         self.metrics.record_upload(t1.elapsed().as_secs_f32() * 1000.0, bytes);
     }
 
+    /// Mueve el cabezal a cualquier frame de la extensión editable, dentro o fuera del rango de
+    /// reproducción.
     pub(crate) fn set_frame(&mut self, f: i32) {
-        let f = f.clamp(self.start_frame, self.total_frames);
+        let f = f.clamp(document::MIN_START_FRAME, document::MAX_FRAME);
         if f != self.doc.frame && !self.doc.is_stroking() {
             self.doc.set_frame(f);
         }
     }
 
+    /// Muestra en la barra de estado el aviso de cel creado automáticamente.
+    pub(crate) fn poll_cel_notice(&mut self) -> bool {
+        let Some(n) = self.doc.take_cel_notice() else { return false };
+        self.status_msg = n;
+        true
+    }
+
+    /// Rango de reproducción.
     pub(crate) fn frame_range(&self) -> document::FrameRange {
-        document::FrameRange::new(self.start_frame, self.total_frames)
+        self.doc.playback_range()
     }
 
-    /// Devuelve el frame actual al rango visible (p. ej. si deshacer saltó a pre-roll oculto).
-    pub(crate) fn clamp_frame_to_range(&mut self) {
-        let f = self.doc.frame;
-        self.set_frame(f);
+    /// Reproducir / pausar. Al arrancar fuera del rango se empieza por su inicio.
+    pub(crate) fn toggle_play(&mut self) {
+        self.is_playing = !self.is_playing;
+        if self.is_playing {
+            let f = self.frame_range().play_from(self.doc.frame, self.loop_playback);
+            self.set_frame(f);
+            self.last_playback_tick = Instant::now();
+        }
     }
 
-    /// Cambia el inicio de la línea de tiempo. No entra en el historial; subirlo solo oculta
-    /// los cels anteriores (no se borran).
-    pub(crate) fn set_start_frame(&mut self, start: i32) {
-        self.start_frame = start.clamp(document::MIN_START_FRAME, 1);
-        self.clamp_frame_to_range();
+    /// Avanza un frame de reproducción (o la detiene al final si no hay bucle).
+    fn playback_step(&mut self) {
+        match self.frame_range().next_playback_frame(self.doc.frame, self.loop_playback) {
+            Some(f) => self.set_frame(f),
+            None => self.is_playing = false,
+        }
     }
 
     // ----- Benchmark -----------------------------------------------------------
@@ -874,7 +896,7 @@ impl OniriApp {
                 return;
             }
             match self.tool_mode {
-                ToolMode::Select => self.select_input(ctx, response, cv),
+                ToolMode::Select | ToolMode::AutoSelect => self.select_input(ctx, response, cv),
                 ToolMode::Move => self.transform_input(ctx, response, cv),
                 ToolMode::Shape => self.shape_input(ctx, response, cv),
                 ToolMode::Rotate => self.rotate_input(ctx, response, cv),
@@ -889,7 +911,7 @@ impl OniriApp {
                         }
                     }
                     if response.drag_stopped() || response.clicked() {
-                        self.tool_mode = ToolMode::Brush;
+                        self.tool_mode = if self.brush_settings.preset.is_eraser() { ToolMode::Eraser } else { ToolMode::Brush };
                     }
                 }
                 ToolMode::Fill => self.fill_input(ctx, response, cv),
@@ -1056,9 +1078,13 @@ impl OniriApp {
         if typing {
             clipboard::take_paste_request(); // Ctrl+V dentro de un campo de texto: se descarta
         }
+        // La selección de frames se pone al día antes de que ninguna orden la use.
+        self.timeline_sync(ctx);
         // Teclas propias de cada herramienta (Intro, Esc, flechas, corchetes, Ctrl+C/X/V…): son fijas
         // y van antes para consumir lo suyo; el resto son acciones con atajo editable.
         if !typing {
+            // Esc en pleno arrastre de frames lo cancela antes de que lo vea ninguna herramienta.
+            self.timeline_cancel_drag(ctx);
             self.select_shortcuts(ctx);
             self.transform_shortcuts(ctx);
             self.shape_shortcuts(ctx);
@@ -1068,6 +1094,7 @@ impl OniriApp {
             self.liquify_shortcuts(ctx);
             self.blend_shortcuts(ctx);
             self.text_shortcuts(ctx);
+            self.timeline_escape(ctx);
         }
         self.run_keymap(ctx, typing);
     }
@@ -1085,8 +1112,7 @@ impl eframe::App for OniriApp {
             let frame_dur = Duration::from_secs_f32(1.0 / self.fps.max(1) as f32);
             if self.last_playback_tick.elapsed() >= frame_dur {
                 self.last_playback_tick = Instant::now();
-                let next = if self.doc.frame >= self.total_frames { self.start_frame } else { self.doc.frame + 1 };
-                self.set_frame(next);
+                self.playback_step();
             }
             ctx.request_repaint();
         }
@@ -1095,29 +1121,35 @@ impl eframe::App for OniriApp {
             ctx.request_repaint_after(Duration::from_millis(250));
         }
 
-        // Orden: barras de ventana, laterales y luego la línea de tiempo (solo entre los docks,
-        // como en la versión web) y el lienzo.
+        // Orden: barras de ventana, riel, columnas acopladas, franja inferior (solo entre las
+        // columnas) y el lienzo; los paneles flotantes van encima.
         self.window_frame(ctx);
         self.top_bar(ctx);
-        if self.appearance.layout.show_status_bar {
+        if self.arrangement().status_bar {
             self.status_bar(ctx);
         }
         self.tools_panel(ctx);
-        if self.appearance.layout.show_left_dock {
-            self.left_dock(ctx);
+        self.dock_panels(ctx);
+        // Un arrastre de rangos termina al soltar, aunque su panel ya no esté a la vista.
+        if !ctx.input(|i| i.pointer.any_down()) {
+            self.doc.end_range_edit();
         }
-        if self.appearance.layout.show_layers {
-            self.right_panel(ctx);
-        }
-        if self.appearance.layout.show_timeline {
-            self.timeline_panel(ctx);
-        }
-        // Deshacer/rehacer (atajo o menú) puede haber saltado fuera del rango: antes de componer.
-        self.clamp_frame_to_range();
         self.canvas(ctx);
+        self.floating_panels(ctx);
         self.session_windows(ctx);
+        self.workspaces_tick(ctx);
+        self.tool_memory_tick(ctx);
+        if self.poll_cel_notice() {
+            ctx.request_repaint();
+        }
         self.window_outline(ctx);
         self.metrics.end_frame();
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.ui.tools.remember(&self.brush_settings);
+        self.save_tool_memory();
+        self.save_workspaces();
     }
 }
 
@@ -1276,6 +1308,11 @@ fn main() -> eframe::Result<()> {
             let mut app = OniriApp::new(bench, appearance);
             app.pen_settings = pen_settings;
             app.controls = controls;
+            if app.bench.is_none() {
+                app.load_tool_memory(ui::ToolMemory::default_path());
+                app.load_workspaces(workspace::profiles::Workspaces::config_path());
+                app.load_anim_prefs(document::AutoCel::default_path());
+            }
             if let Some(e) = font_err {
                 app.status_msg = e;
             }

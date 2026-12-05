@@ -14,6 +14,8 @@ use rayon::prelude::*;
 pub use text::{font_families_ready, prefetch_fonts, text_bounds, TextAlign, TextData};
 use crate::tiles::{Canvas, Tile, TiledSurface, TILE, TILE_BYTES};
 
+mod anim;
+mod anim_move;
 mod canvas_ops;
 mod cel;
 mod edit_ops;
@@ -29,6 +31,9 @@ mod selection;
 mod text;
 mod transform;
 mod tree;
+#[allow(unused_imports)] // `CelSpan` es parte de la API pública de `Layer::spans`
+pub use anim::{AutoCel, CelLength, CelSpan, FrameRange, HeldFrame, Ranges, StrokeIntent, MAX_FRAME, MIN_START_FRAME};
+pub use anim_move::{resize_target, DropMode, Edge, FrameSel, OPEN};
 pub use cel::{Cel, DEFAULT_CEL_BUDGET};
 #[allow(unused_imports)] // API para el diálogo "Nuevo"
 pub use meta::{
@@ -41,7 +46,7 @@ pub use gradient::{preview_rgba as gradient_preview_rgba, LUT_N, GradRepeat, Gra
 pub use filter_ops::FilterKind;
 pub use transform::{homography_grid, Floating, ResampleMode, XForm};
 pub use liquify::LiquifyMode;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 
 /// Rectángulo en píxeles de documento `[x0, y0, x1, y1)` (fin exclusivo).
 pub type Rect = [u32; 4];
@@ -487,47 +492,6 @@ pub struct Layer {
     pub text: Option<TextData>,
 }
 
-/// Tramo de la hoja de exposición: el cel `cel` se ve en los frames `start..end`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct CelSpan {
-    pub start: i32,
-    pub end: i32,
-    pub cel: u32,
-}
-
-impl CelSpan {
-    /// Duración en frames (saturada: el último tramo de `span_at` termina en `i32::MAX`).
-    pub fn len(&self) -> i32 {
-        self.end.saturating_sub(self.start)
-    }
-}
-
-/// Límite inferior del inicio de la línea de tiempo (frames de pre-roll: 0, -1, ...).
-pub const MIN_START_FRAME: i32 = -240;
-
-/// Rango `start..=end` de la línea de tiempo (reproducción, guardado y exportación).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct FrameRange {
-    pub start: i32,
-    pub end: i32,
-}
-
-impl FrameRange {
-    /// Normaliza: `start` en `MIN_START_FRAME..=1` y `end >= 1`.
-    pub fn new(start: i32, end: i32) -> Self {
-        Self { start: start.clamp(MIN_START_FRAME, 1), end: end.max(1) }
-    }
-
-    /// Duración en frames.
-    pub fn count(&self) -> i32 {
-        self.end.saturating_sub(self.start).saturating_add(1)
-    }
-
-    pub fn frames(&self) -> std::ops::RangeInclusive<i32> {
-        self.start..=self.end
-    }
-}
-
 impl Layer {
     pub(crate) fn new(id: u32, name: impl Into<String>, animated: bool) -> Self {
         Self {
@@ -575,12 +539,6 @@ impl Layer {
         self.mask.as_ref()
     }
 
-    /// Cel expuesto en `frame` (o `None` si está vacío).
-    #[inline]
-    pub fn cel_at(&self, frame: i32) -> Option<u32> {
-        self.exposure.range(..=frame).next_back().and_then(|(_, c)| *c)
-    }
-
     #[inline]
     pub fn surface(&self, frame: i32) -> Option<&TiledSurface> {
         if self.animated {
@@ -606,99 +564,9 @@ impl Layer {
         self.cels.get_mut(&id)
     }
 
-    /// Cels de la carpeta en orden de creación: (id, nombre, primer frame donde se expone).
-    pub fn cel_list(&self) -> Vec<(u32, String, Option<i32>)> {
-        self.cels
-            .iter()
-            .map(|(id, c)| (*id, c.name.clone(), self.exposure.iter().find(|(_, v)| **v == Some(*id)).map(|(f, _)| *f)))
-            .collect()
-    }
-
-    /// Tramos de exposición visibles en `min_frame..=max_frame` (recortados a ese rango).
-    pub fn spans(&self, min_frame: i32, max_frame: i32) -> Vec<CelSpan> {
-        let limit = max_frame.saturating_add(1);
-        let keys: Vec<(i32, Option<u32>)> = self.exposure.iter().map(|(k, v)| (*k, *v)).collect();
-        let mut out = Vec::new();
-        for (i, (start, v)) in keys.iter().enumerate() {
-            let Some(cel) = v else { continue };
-            let end = keys.get(i + 1).map_or(limit, |n| n.0);
-            let (s, e) = ((*start).max(min_frame), end.min(limit));
-            if e > s {
-                out.push(CelSpan { start: s, end: e, cel: *cel });
-            }
-        }
-        out
-    }
-
-    /// Tramo que contiene `frame`, si hay un cel expuesto ahí.
-    pub fn span_at(&self, frame: i32) -> Option<CelSpan> {
-        let (start, cel) = self.exposure.range(..=frame).next_back().map(|(k, v)| (*k, *v))?;
-        let cel = cel?;
-        let end = self.exposure.range(frame + 1..).next().map_or(i32::MAX, |(k, _)| *k);
-        Some(CelSpan { start, end, cel })
-    }
-
-    /// Cels vecinos para el papel cebolla: el del tramo anterior y el del siguiente.
-    pub fn neighbor_cels(&self, frame: i32) -> (Option<u32>, Option<u32>) {
-        let cur = self.cel_at(frame);
-        let cur_start = self.exposure.range(..=frame).next_back().map_or(i32::MIN, |(k, _)| *k);
-        let prev = self.exposure.range(..cur_start).rev().find_map(|(_, v)| v.filter(|c| Some(*c) != cur));
-        let next = self.exposure.range(frame + 1..).find_map(|(_, v)| v.filter(|c| Some(*c) != cur));
-        (prev, next)
-    }
-
     /// Hay dibujo visible en ese frame.
     pub fn has_cel(&self, frame: i32) -> bool {
         self.surface(frame).is_some_and(|s| !s.is_empty())
-    }
-
-    /// Número de tramos de cel visibles en `min_frame..=max_frame`.
-    pub fn cel_count(&self, min_frame: i32, max_frame: i32) -> usize {
-        self.spans(min_frame, max_frame).len()
-    }
-
-    /// Crea un cel vacío (nombre = número consecutivo) y devuelve su id.
-    fn create_cel(&mut self, w: u32, h: u32) -> u32 {
-        let id = self.next_cel;
-        self.next_cel += 1;
-        let n = self.cels.len() + 1;
-        let mut name = n.to_string();
-        let mut k = n;
-        while self.cels.values().any(|c| c.name == name) {
-            k += 1;
-            name = k.to_string();
-        }
-        self.cels.insert(id, Cel::new(name, TiledSurface::new(w, h)));
-        id
-    }
-
-    /// Expone `cel` solo en `frame` (1 frame); lo que se veía después continúa desde `frame + 1`.
-    fn expose_one(&mut self, frame: i32, cel: Option<u32>) {
-        let before_next = self.raw_at(frame + 1);
-        self.exposure.insert(frame, cel);
-        self.exposure.entry(frame + 1).or_insert(before_next);
-        self.normalize_exposure();
-    }
-
-    /// Valor de exposición vigente en `frame` (incluye vacío explícito).
-    fn raw_at(&self, frame: i32) -> Option<u32> {
-        self.exposure.range(..=frame).next_back().and_then(|(_, v)| *v)
-    }
-
-    /// Elimina claves redundantes (igual a la anterior) y vacíos iniciales.
-    fn normalize_exposure(&mut self) {
-        let mut prev: Option<Option<u32>> = None;
-        let mut remove = Vec::new();
-        for (k, v) in self.exposure.iter() {
-            match prev {
-                None if v.is_none() => remove.push(*k),
-                Some(p) if p == *v => remove.push(*k),
-                _ => prev = Some(*v),
-            }
-        }
-        for k in remove {
-            self.exposure.remove(&k);
-        }
     }
 
     /// Bytes de píxeles reservados por esta capa.
@@ -808,6 +676,8 @@ enum HistoryEntry {
         selection: Option<Selection>,
         geom: Box<canvas_ops::CanvasGeom>,
     },
+    /// Rangos de reproducción / exportación: intercambia con los actuales. Simétrico.
+    Range(Ranges),
 }
 
 impl HistoryEntry {
@@ -821,7 +691,7 @@ impl HistoryEntry {
                 (before.len() + after.len()) * std::mem::size_of::<LayerMeta>() + spare.iter().map(|l| l.bytes()).sum::<usize>()
             }
             HistoryEntry::MaskSwap { other, .. } => other.as_ref().map_or(0, |s| s.bytes()),
-            HistoryEntry::MaskEnabled { .. } => 0,
+            HistoryEntry::MaskEnabled { .. } | HistoryEntry::Range(_) => 0,
             HistoryEntry::TextSwap { surf, .. } => surf.as_ref().and_then(|s| s.as_ref()).map_or(0, |s| s.bytes()),
             HistoryEntry::Batch(v) => v.iter().map(|e| e.bytes()).sum(),
             HistoryEntry::LayerAdded { layer, .. } | HistoryEntry::LayerRemoved { layer, .. } => {
@@ -882,6 +752,8 @@ struct StrokeSession {
     dirty: Option<Rect>,
     saved: Vec<bool>,
     backups: Vec<(usize, Option<Tile>)>,
+    /// Cel creado para este trazo, aún fuera del historial (ver `anim.rs`).
+    pending: Option<anim::PendingCel>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -937,7 +809,15 @@ pub struct Document {
     /// filtros / borrar actúan sobre la máscara y no sobre los píxeles (ver `editing_mask`).
     pub edit_mask: bool,
     pub frame: i32,
+    /// Rangos de reproducción y exportación (ver `anim.rs`).
+    ranges: Ranges,
+    /// Rangos previos al arrastre en curso (aún fuera del historial).
+    range_gesture: Option<Ranges>,
     pub onion: OnionSkin,
+    /// Preferencias del cel automático (de la aplicación, no se guardan en el proyecto).
+    pub auto_cel: AutoCel,
+    /// Aviso pendiente de "cel nuevo" para la interfaz.
+    new_cel_notice: Option<String>,
     /// Composición final RGBA (no premultiplicada), tamaño completo del documento.
     pub composite: Vec<u8>,
     dirty: Option<Rect>,
@@ -961,8 +841,12 @@ pub struct Document {
     edit_serial: u64,
     /// Portapapeles de cels (copiar / pegar en la línea de tiempo).
     cel_clipboard: Option<TiledSurface>,
+    /// Portapapeles de frames (varios tramos, ver `anim_move.rs`).
+    frame_clipboard: Option<anim_move::FrameClip>,
     /// Presupuesto de píxeles descomprimidos de cels de animación (ver `cel.rs`).
     cel_budget_bytes: usize,
+    /// Máximo de memoria de los cels que puede crear una sola orden de claves (ver `anim_move.rs`).
+    key_cap_bytes: usize,
     /// Contador LRU de residencia de cels.
     cel_tick: u64,
     /// Última selección descartada (para "Reseleccionar").
@@ -986,6 +870,10 @@ impl Document {
             active: 0,
             edit_mask: false,
             frame: 1,
+            ranges: Ranges::default(),
+            range_gesture: None,
+            auto_cel: AutoCel::default(),
+            new_cel_notice: None,
             onion: OnionSkin {
                 enabled: true,
                 opacity: 0.35,
@@ -1007,7 +895,9 @@ impl Document {
             revision: 0,
             edit_serial: 0,
             cel_clipboard: None,
+            frame_clipboard: None,
             cel_budget_bytes: cel::DEFAULT_CEL_BUDGET,
+            key_cap_bytes: anim_move::DEFAULT_KEY_CAP_BYTES,
             cel_tick: 0,
             last_selection: None,
             clipboard: None,
@@ -1208,10 +1098,18 @@ impl Document {
 
     // ----- Trazos ------------------------------------------------------------
 
-    /// Prepara la capa activa para recibir un trazo. Devuelve error si no es editable.
-    /// Coste O(1): no copia píxeles (copia-en-escritura por tesela).
+    /// Prepara la capa activa para recibir un trazo que crea contenido. Devuelve error si no es
+    /// editable. Coste O(1): no copia píxeles (copia-en-escritura por tesela).
     pub fn begin_stroke(&mut self) -> Result<(), &'static str> {
-        let (w, h, frame, idx, tiles) = (self.width, self.height, self.frame, self.active, self.tile_count());
+        self.begin_stroke_for(StrokeIntent::Paint)
+    }
+
+    /// Como `begin_stroke`, indicando qué va a hacer la operación (ver `StrokeIntent`).
+    pub fn begin_stroke_for(&mut self, intent: StrokeIntent) -> Result<(), &'static str> {
+        let (w, h, idx, tiles) = (self.width, self.height, self.active, self.tile_count());
+        if self.stroke.is_some() {
+            return Err("Hay una operación en curso");
+        }
         if idx >= self.layers.len() {
             return Err("No hay capa activa");
         }
@@ -1226,11 +1124,6 @@ impl Document {
         if !self.is_shown(idx) {
             return Err("La capa está oculta");
         }
-        let layer = &mut self.layers[idx];
-        if !to_mask {
-            // Pintar sobre una capa de texto la rasteriza (deja de ser editable como texto).
-            layer.text = None;
-        }
         if to_mask {
             // La máscara existe en cualquier capa (también carpetas) y no crea cels.
             self.stroke = Some(StrokeSession {
@@ -1240,30 +1133,20 @@ impl Document {
                 dirty: None,
                 saved: vec![false; tiles],
                 backups: Vec::new(),
+                pending: None,
             });
             return Ok(());
         }
-        if layer.folder {
+        if self.layers[idx].folder {
             return Err("Selecciona una capa dentro de la carpeta");
         }
-        let cel = if layer.animated {
-            match layer.cel_at(frame) {
-                Some(c) => Some(c),
-                None => {
-                    // Frame vacío: como en Flash, dibujar crea un cel nuevo de 1 frame.
-                    let before = layer.exposure.clone();
-                    let id = layer.create_cel(w, h);
-                    layer.expose_one(frame, Some(id));
-                    let after = layer.exposure.clone();
-                    let layer_id = layer.id;
-                    self.push_history(HistoryEntry::Anim { layer_id, before, after, added: vec![(id, None)], removed: vec![] });
-                    Some(id)
-                }
-            }
+        let (mut cel, mut pending, mut redraw) = (None, None, false);
+        if self.layers[idx].animated {
+            let (id, p, changes) = self.stroke_target_cel(idx, intent)?;
+            (cel, pending, redraw) = (Some(id), p, changes);
         } else {
-            layer.cel_surface_mut(None, w, h);
-            None
-        };
+            self.layers[idx].cel_surface_mut(None, w, h);
+        }
         self.stroke = Some(StrokeSession {
             layer_idx: idx,
             target: StrokeTarget::Pixels,
@@ -1271,7 +1154,13 @@ impl Document {
             dirty: None,
             saved: vec![false; tiles],
             backups: Vec::new(),
+            pending,
         });
+        // El cel pendiente (y el retenido que pasa a papel cebolla) deben estar descomprimidos.
+        self.ensure_resident();
+        if redraw {
+            self.mark_all_dirty();
+        }
         Ok(())
     }
 
@@ -1360,22 +1249,63 @@ impl Document {
     }
 
     /// Cierra el trazo: libera teselas que quedaron vacías y guarda en el historial solo las
-    /// teselas que cambiaron.
+    /// teselas que cambiaron. Todo el trazo (incluido el cel que haya creado) es un solo paso;
+    /// si no cambió nada, no deja rastro.
     pub fn end_stroke(&mut self) {
-        let Some(s) = self.stroke.take() else { return };
+        let Some(mut s) = self.stroke.take() else { return };
         let (w, h) = (self.width, self.height);
-        let layer_id = self.layers[s.layer_idx].id;
-        let Some(surf) = stroke_surface(&mut self.layers, &s, w, h) else { return };
+        let (idx, cel, mask) = (s.layer_idx, s.cel, s.target == StrokeTarget::Mask);
         let mut patches = Vec::new();
-        for (t, before) in s.backups {
-            surf.compact_tile(t);
-            let after = surf.clone_tile(t);
-            if before != after {
-                patches.push(TilePatch { t, before, after });
+        if let Some(surf) = stroke_surface(&mut self.layers, &s, w, h) {
+            for (t, before) in std::mem::take(&mut s.backups) {
+                surf.compact_tile(t);
+                let after = surf.clone_tile(t);
+                if before != after {
+                    patches.push(TilePatch { t, before, after });
+                }
             }
         }
-        if !patches.is_empty() {
-            self.push_history(HistoryEntry::Pixels { layer_id, cel: s.cel, mask: s.target == StrokeTarget::Mask, patches });
+        if patches.is_empty() {
+            if let Some(p) = s.pending {
+                self.discard_pending_cel(idx, p);
+            }
+            return;
+        }
+        let mut batch = Vec::new();
+        if let Some(p) = s.pending {
+            batch.push(self.confirm_pending_cel(idx, p));
+        }
+        let layer = &mut self.layers[idx];
+        let layer_id = layer.id;
+        if !mask {
+            // Pintar sobre una capa de texto la rasteriza (deja de ser editable como texto).
+            if let Some(td) = layer.text.take() {
+                batch.push(HistoryEntry::TextSwap { layer_id, text: Some(td), surf: None });
+            }
+        }
+        let pixels = HistoryEntry::Pixels { layer_id, cel, mask, patches };
+        if batch.is_empty() {
+            self.push_history(pixels);
+        } else {
+            batch.push(pixels);
+            self.push_history(HistoryEntry::Batch(batch));
+        }
+    }
+
+    /// Cancela el trazo en curso: restaura las teselas y retira el cel pendiente. No toca el
+    /// historial (rehacer se conserva).
+    pub fn cancel_stroke(&mut self) {
+        let Some(mut s) = self.stroke.take() else { return };
+        let (w, h) = (self.width, self.height);
+        let backups = std::mem::take(&mut s.backups);
+        if let Some(surf) = stroke_surface(&mut self.layers, &s, w, h) {
+            for (t, before) in backups {
+                surf.replace_tile(t, before);
+            }
+        }
+        match s.pending {
+            Some(p) => self.discard_pending_cel(s.layer_idx, p),
+            None => self.mark_all_dirty(),
         }
     }
 
@@ -1384,9 +1314,10 @@ impl Document {
         self.edit_serial
     }
 
-    /// Cuenta `e` como cambio de contenido (la selección no se guarda en el proyecto).
+    /// Cuenta `e` como cambio de contenido (la selección no se guarda en el proyecto; los rangos
+    /// ya van en la huella del proyecto, así que volver al valor guardado deja el documento limpio).
     fn note_edit(&mut self, e: &HistoryEntry) {
-        if !matches!(e, HistoryEntry::Selection { .. }) {
+        if !matches!(e, HistoryEntry::Selection { .. } | HistoryEntry::Range(_)) {
             self.edit_serial += 1;
         }
     }
@@ -1413,6 +1344,10 @@ impl Document {
     }
 
     pub fn undo(&mut self) -> bool {
+        if self.has_pending_cel() {
+            return false;
+        }
+        self.end_range_edit();
         let Some(e) = self.undo.pop() else { return false };
         self.note_edit(&e);
         let old = e.bytes();
@@ -1424,6 +1359,10 @@ impl Document {
     }
 
     pub fn redo(&mut self) -> bool {
+        if self.has_pending_cel() {
+            return false;
+        }
+        self.end_range_edit();
         let Some(e) = self.redo.pop() else { return false };
         self.note_edit(&e);
         let old = e.bytes();
@@ -1585,6 +1524,10 @@ impl Document {
                 self.after_canvas_change();
                 HistoryEntry::Canvas { w, h, layers, selection, geom }
             }
+            HistoryEntry::Range(mut other) => {
+                std::mem::swap(&mut self.ranges, &mut other);
+                HistoryEntry::Range(other)
+            }
         }
     }
 
@@ -1618,7 +1561,7 @@ impl Document {
 
     /// Borra el contenido del cel/capa activo (deshacible). Libera todas sus teselas.
     pub fn clear_active(&mut self) -> Result<(), &'static str> {
-        self.begin_stroke()?;
+        self.begin_stroke_for(StrokeIntent::Modify)?;
         let (w, h) = (self.width, self.height);
         let s = self.stroke.as_mut().unwrap();
         let Some(surf) = stroke_surface(&mut self.layers, s, w, h) else { return Ok(()) };
@@ -1678,26 +1621,10 @@ impl Document {
         // Pares (cel superior → cel inferior) a combinar; en capas estáticas, (None → None).
         let mut pairs: Vec<(Option<u32>, Option<u32>)> = Vec::new();
         if upper.animated {
-            let mut seen = HashSet::new();
-            // Todo el rango, incluido el pre-roll (aunque esté oculto): fusionar no pierde cels.
-            for span in upper.spans(i32::MIN, i32::MAX - 1) {
-                let lo = &mut self.layers[i - 1];
-                let target = match lo.cel_at(span.start) {
-                    Some(c) => c,
-                    None => {
-                        let id = lo.create_cel(w, h);
-                        let after_end = lo.raw_at(span.end);
-                        lo.exposure.insert(span.start, Some(id));
-                        lo.exposure.retain(|k, _| *k <= span.start || *k >= span.end);
-                        lo.exposure.entry(span.end).or_insert(after_end);
-                        lo.normalize_exposure();
-                        id
-                    }
-                };
-                if seen.insert((span.cel, target)) {
-                    pairs.push((Some(span.cel), Some(target)));
-                }
-            }
+            // Toda la hoja, incluido el pre-roll (aunque esté oculto): cada frame conserva lo que
+            // mostraban las dos capas.
+            let merged = self.layers[i - 1].merge_exposure(&upper, opacity <= 0.0, w, h);
+            pairs.extend(merged.into_iter().map(|(src, dst)| (Some(src), Some(dst))));
         } else {
             pairs.push((None, None));
         }
@@ -1737,135 +1664,6 @@ impl Document {
     #[allow(dead_code)]
     pub fn active_rgba(&self) -> Option<Vec<u8>> {
         self.active_layer()?.surface(self.frame).map(|s| s.to_rgba())
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Hoja de exposición (cels de animación)
-// ---------------------------------------------------------------------------
-
-impl Document {
-    /// Aplica `f` a la capa de animación activa registrando el cambio en el historial.
-    fn anim_edit(&mut self, f: impl FnOnce(&mut Layer, u32, u32, &mut Vec<(u32, Option<Cel>)>, &mut Vec<(u32, Option<Cel>)>) -> Result<(), &'static str>) -> Result<(), &'static str> {
-        let (w, h) = (self.width, self.height);
-        let l = self.layers.get_mut(self.active).ok_or("No hay capa activa")?;
-        if !l.animated {
-            return Err("La capa activa no es una capa de animación");
-        }
-        if l.locked {
-            return Err("La capa está bloqueada");
-        }
-        let before = l.exposure.clone();
-        let (mut added, mut removed) = (Vec::new(), Vec::new());
-        f(l, w, h, &mut added, &mut removed)?;
-        l.normalize_exposure();
-        let after = l.exposure.clone();
-        let layer_id = l.id;
-        if before != after || !added.is_empty() || !removed.is_empty() {
-            self.push_history(HistoryEntry::Anim { layer_id, before, after, added, removed });
-            self.mark_all_dirty();
-        }
-        self.ensure_resident();
-        Ok(())
-    }
-
-    /// Crea un cel vacío expuesto en `frame` (1 frame) en la capa de animación activa.
-    pub fn anim_new_cel(&mut self, frame: i32) -> Result<(), &'static str> {
-        self.anim_edit(|l, w, h, added, _| {
-            let id = l.create_cel(w, h);
-            l.expose_one(frame, Some(id));
-            added.push((id, None));
-            Ok(())
-        })
-    }
-
-    /// Deja vacío el tramo que contiene `frame` (el cel sigue existiendo en la carpeta).
-    pub fn anim_clear_span(&mut self, frame: i32) -> Result<(), &'static str> {
-        self.anim_edit(|l, _, _, _, _| {
-            let span = l.span_at(frame).ok_or("No hay cel en ese frame")?;
-            l.exposure.insert(span.start, None);
-            Ok(())
-        })
-    }
-
-    /// Cambia la duración (en frames) del tramo que empieza en `start`. Se detiene en el siguiente cel.
-    pub fn anim_set_duration(&mut self, start: i32, len: i32) -> Result<(), &'static str> {
-        self.anim_edit(|l, _, _, _, _| {
-            let span = l.span_at(start).filter(|s| s.start == start).ok_or("No hay cel que empiece en ese frame")?;
-            let next_cel_key = l.exposure.range(start + 1..).find(|(_, v)| v.is_some()).map_or(i32::MAX, |(k, _)| *k);
-            let new_end = (start + len.max(1)).min(next_cel_key);
-            if new_end == span.end {
-                return Ok(());
-            }
-            let after = if new_end < span.end { None } else { l.raw_at(new_end) };
-            l.exposure.retain(|k, _| *k <= start || *k >= new_end);
-            l.exposure.insert(new_end, after);
-            Ok(())
-        })
-    }
-
-    /// Copia el cel visible en `frame` al portapapeles de cels.
-    pub fn anim_copy(&mut self, frame: i32) -> Result<(), &'static str> {
-        let l = self.active_layer().ok_or("No hay capa activa")?;
-        let surf = l.animated.then(|| l.surface_cow(frame)).flatten().ok_or("No hay cel en ese frame")?;
-        self.cel_clipboard = Some(surf.into_owned());
-        Ok(())
-    }
-
-    pub fn has_cel_clipboard(&self) -> bool {
-        self.cel_clipboard.is_some()
-    }
-
-    /// Pega el portapapeles como un cel nuevo de 1 frame en `frame`.
-    pub fn anim_paste(&mut self, frame: i32) -> Result<(), &'static str> {
-        let clip = self.cel_clipboard.clone().ok_or("El portapapeles de cels está vacío")?;
-        self.anim_edit(|l, w, h, added, _| {
-            let id = l.create_cel(w, h);
-            l.cels.get_mut(&id).unwrap().set_surf(clip);
-            l.expose_one(frame, Some(id));
-            added.push((id, None));
-            Ok(())
-        })
-    }
-
-    /// Expone un cel existente de la carpeta en `frame` (1 frame).
-    pub fn anim_expose(&mut self, frame: i32, cel: u32) -> Result<(), &'static str> {
-        self.anim_edit(|l, _, _, _, _| {
-            if !l.cels.contains_key(&cel) {
-                return Err("Ese cel no existe");
-            }
-            l.expose_one(frame, Some(cel));
-            Ok(())
-        })
-    }
-
-    /// Elimina un cel de la carpeta y todas sus exposiciones.
-    pub fn anim_delete_cel(&mut self, cel: u32) -> Result<(), &'static str> {
-        self.anim_edit(|l, _, _, _, removed| {
-            let c = l.cels.remove(&cel).ok_or("Ese cel no existe")?;
-            for v in l.exposure.values_mut() {
-                if *v == Some(cel) {
-                    *v = None;
-                }
-            }
-            removed.push((cel, Some(c)));
-            Ok(())
-        })
-    }
-
-    /// Renombra un cel de la capa activa.
-    pub fn anim_rename_cel(&mut self, cel: u32, name: String) {
-        if let Some(c) = self.layers.get_mut(self.active).and_then(|l| l.cel_mut(cel)) {
-            c.name = name;
-        }
-    }
-
-    /// Miniatura de un cel concreto (para la lista de cels de la carpeta).
-    pub fn cel_thumbnail(&self, idx: usize, cel: u32, tw: u32, th: u32) -> Vec<u8> {
-        match self.layers.get(idx).and_then(|l| l.cel(cel)) {
-            Some(c) => (*c.thumbnail(self.width, self.height, tw, th)).clone(),
-            None => vec![0u8; (tw * th * 4) as usize],
-        }
     }
 }
 
@@ -2412,7 +2210,7 @@ fn to_u8(v: f32) -> u8 {
 mod tests {
     use super::*;
 
-    fn paint(doc: &mut Document, x: u32, y: u32, rgba: [u8; 4]) {
+    pub(super) fn paint(doc: &mut Document, x: u32, y: u32, rgba: [u8; 4]) {
         doc.begin_stroke().unwrap();
         {
             let mut c = doc.stroke_canvas().unwrap();
@@ -2608,134 +2406,10 @@ mod tests {
     }
 
     #[test]
-    fn cel_duration_hold_and_clamp() {
-        let mut d = Document::new(64, 64);
-        paint(&mut d, 1, 1, [0, 0, 0, 255]); // frame 1 → cel "1" (1 frame)
-        let l = d.active;
-        assert_eq!(d.layers[l].spans(1, 24), vec![CelSpan { start: 1, end: 2, cel: 1 }]);
-        // Extender a 4 frames: el mismo cel se ve en 1..=4.
-        d.anim_set_duration(1, 4).unwrap();
-        assert_eq!(d.layers[l].cel_at(4), Some(1));
-        assert_eq!(d.layers[l].cel_at(5), None);
-        // Dibujar en el frame 3 (retenido) edita el MISMO cel, no crea otro.
-        d.set_frame(3);
-        paint(&mut d, 2, 2, [0, 0, 0, 255]);
-        assert_eq!(d.layers[l].cel_list().len(), 1);
-        // Nuevo cel en el frame 6, luego extender el primero: se detiene en el 6.
-        d.anim_new_cel(6).unwrap();
-        d.anim_set_duration(1, 20).unwrap();
-        let spans = d.layers[l].spans(1, 24);
-        assert_eq!(spans[0], CelSpan { start: 1, end: 6, cel: 1 });
-        assert_eq!(spans[1].start, 6);
-        // Acortar a 2 frames deja vacío 3..6.
-        d.anim_set_duration(1, 2).unwrap();
-        assert_eq!(d.layers[l].cel_at(3), None);
-        assert_eq!(d.layers[l].cel_at(6), Some(spans[1].cel));
-        // Deshacer restaura la duración anterior.
-        d.undo();
-        assert_eq!(d.layers[l].cel_at(5), Some(1));
-    }
-
-    #[test]
-    fn preroll_spans_and_len() {
-        let mut d = Document::new(64, 64);
-        d.set_frame(-3);
-        paint(&mut d, 1, 1, [0, 0, 0, 255]); // cel 1 en -3
-        d.anim_set_duration(-3, 6).unwrap(); // -3..=2
-        let l = &d.layers[d.active];
-        assert_eq!(l.spans(MIN_START_FRAME, 24), vec![CelSpan { start: -3, end: 3, cel: 1 }]);
-        assert_eq!(l.spans(1, 24), vec![CelSpan { start: 1, end: 3, cel: 1 }]); // inicio subido: se recorta
-        assert!(l.spans(3, 24).is_empty());
-        assert_eq!(l.cel_count(-3, 24), 1);
-        assert_eq!(l.cel_at(-3), Some(1)); // ocultar no borra
-        assert_eq!(l.span_at(-2).map(|s| s.len()), Some(6));
-        // Tramo abierto que empieza en negativo: `len` satura en vez de desbordar.
-        let open = CelSpan { start: -3, end: i32::MAX, cel: 1 };
-        assert_eq!(open.len(), i32::MAX);
-        assert_eq!(FrameRange::new(-3, 10).count(), 14);
-        assert_eq!(FrameRange::new(-999, 0), FrameRange { start: MIN_START_FRAME, end: 1 });
-    }
-
-    #[test]
-    fn merge_down_keeps_preroll_exposures() {
-        let mut d = Document::new(64, 64);
-        d.set_frame(-3);
-        paint(&mut d, 1, 1, [10, 0, 0, 255]); // capa inferior en -3
-        d.add_layer(true);
-        d.set_frame(-5);
-        paint(&mut d, 2, 2, [0, 20, 0, 255]);
-        d.set_frame(0);
-        paint(&mut d, 3, 3, [0, 0, 30, 255]);
-        d.set_frame(2);
-        paint(&mut d, 4, 4, [40, 40, 0, 255]);
-        d.merge_down().unwrap();
-        let l = &d.layers[d.active];
-        let at = |f: i32, x: u32| l.surface(f).map(|s| s.pixel(x, x));
-        assert_eq!(at(-5, 2), Some([0, 20, 0, 255]));
-        assert_eq!(at(-3, 1), Some([10, 0, 0, 255]));
-        assert_eq!(at(0, 3), Some([0, 0, 30, 255]));
-        assert_eq!(at(2, 4), Some([40, 40, 0, 255]));
-    }
-
-    #[test]
-    fn undo_jumps_to_negative_frame() {
-        let mut d = Document::new(64, 64);
-        d.anim_new_cel(-3).unwrap();
-        d.set_frame(-3);
-        paint(&mut d, 1, 1, [1, 2, 3, 255]);
-        d.set_frame(5);
-        assert!(d.undo());
-        assert_eq!(d.frame, -3);
-        d.set_frame(5);
-        assert!(d.redo());
-        assert_eq!(d.frame, -3);
-    }
-
-    #[test]
-    fn cel_copy_paste_remove_delete() {
-        let mut d = Document::new(64, 64);
-        paint(&mut d, 1, 1, [9, 9, 9, 255]);
-        let l = d.active;
-        d.anim_copy(1).unwrap();
-        d.anim_paste(5).unwrap();
-        let c5 = d.layers[l].cel_at(5).unwrap();
-        assert_ne!(c5, 1);
-        assert_eq!(d.layers[l].surface(5).unwrap().pixel(1, 1), [9, 9, 9, 255]);
-        // Quitar la exposición deja el frame vacío pero el cel sigue en la carpeta.
-        d.anim_clear_span(5).unwrap();
-        assert_eq!(d.layers[l].cel_at(5), None);
-        assert_eq!(d.layers[l].cel_list().len(), 2);
-        // Volver a exponerlo y luego eliminar el cel por completo (deshacible).
-        d.anim_expose(8, c5).unwrap();
-        d.anim_delete_cel(c5).unwrap();
-        assert_eq!(d.layers[l].cel_list().len(), 1);
-        assert_eq!(d.layers[l].cel_at(8), None);
-        d.undo();
-        assert_eq!(d.layers[l].cel_at(8), Some(c5));
-        assert_eq!(d.layers[l].cel(c5).unwrap().surf().pixel(1, 1), [9, 9, 9, 255]);
-    }
-
-    #[test]
-    fn onion_uses_neighbor_cels_not_frames() {
-        let mut d = Document::new(16, 16);
-        paint(&mut d, 1, 1, [0, 0, 0, 255]); // cel A en 1
-        d.anim_set_duration(1, 3).unwrap(); // A en 1..=3
-        d.set_frame(4);
-        paint(&mut d, 2, 2, [0, 0, 0, 255]); // cel B en 4
-        d.set_frame(7);
-        paint(&mut d, 3, 3, [0, 0, 0, 255]); // cel C en 7
-        let l = &d.layers[d.active];
-        let (a, b, c) = (l.cel_at(1).unwrap(), l.cel_at(4).unwrap(), l.cel_at(7).unwrap());
-        // En el frame 4 (cel B): anterior = A, siguiente = C (aunque el frame 5 esté vacío).
-        assert_eq!(l.neighbor_cels(4), (Some(a), Some(c)));
-        // En el frame 2 (A retenido): no hay anterior, siguiente = B.
-        assert_eq!(l.neighbor_cels(2), (None, Some(b)));
-    }
-
-    #[test]
     fn onion_tints_survive_gray_and_mono() {
         for mode in [ColorMode::Gray, ColorMode::Mono] {
             let mut d = Document::new(8, 4);
+            d.auto_cel.length = CelLength::OneFrame;
             // Cels en los frames 1, 2 y 3, cada uno con un píxel propio.
             for f in 1..=3 {
                 d.set_frame(f);

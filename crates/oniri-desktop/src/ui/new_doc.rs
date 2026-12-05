@@ -1011,14 +1011,14 @@ mod tests {
         s.width = px(64.0);
         s.height = px(32.0);
         app.create_document(s.plan().unwrap(), "  Boceto ").unwrap();
-        assert_eq!((app.doc.width, app.doc.height, app.start_frame, app.total_frames), (64, 32, 1, 1));
+        assert_eq!((app.doc.width, app.doc.height, app.frame_range()), (64, 32, FrameRange::new(1, 1)));
         assert!(!app.doc.layers[1].animated && app.ui.io.current_path.is_none() && !app.has_unsaved_changes());
         assert_eq!(app.ui.session.doc_name.as_deref(), Some("Boceto"));
         // Pintar, componer y avanzar frames en un documento de un solo frame.
         app.stroke_begin(egui::pos2(5.0, 5.0), 1.0);
         app.stroke_end();
         app.set_frame(2);
-        assert_eq!(app.doc.frame, 1);
+        assert_eq!(app.doc.frame, 2);
         assert!(app.has_unsaved_changes());
     }
 }

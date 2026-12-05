@@ -152,6 +152,7 @@ impl Document {
                 .map(|(k, c)| {
                     // Un cel frío se transforma y vuelve a comprimirse (no se acumulan calientes).
                     let mut nc = Cel::new(c.name.clone(), f(&c.to_hot()));
+                    nc.keep_serial(c);
                     if !c.is_hot() {
                         nc.pack();
                     }
@@ -169,6 +170,9 @@ impl Document {
         self.last_selection = None;
         if self.cel_clipboard.as_ref().is_some_and(|c| c.w != self.width || c.h != self.height) {
             self.cel_clipboard = None;
+        }
+        if self.frame_clipboard.as_ref().is_some_and(|c| c.w != self.width || c.h != self.height) {
+            self.frame_clipboard = None;
         }
         self.selection_rev += 1;
         self.mark_all_dirty();
@@ -326,6 +330,7 @@ mod tests {
     /// Documento con estática + 2 cels + máscara.
     fn rich() -> Document {
         let mut d = Document::new(128, 96);
+        d.auto_cel.length = crate::document::CelLength::OneFrame;
         d.active = 1;
         dot(&mut d, 10, 10); // cel 1 (frame 1)
         d.set_frame(2);

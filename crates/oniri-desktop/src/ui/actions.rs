@@ -3,7 +3,9 @@
 //! `shortcuts.rs` y el usuario las edita en Edición › Atajos de teclado.
 
 use super::prelude::*;
+use super::rail::RailTool;
 use super::session::PendingAction;
+use super::timeline::FrameCmd;
 use crate::shortcuts::Action;
 
 impl OniriApp {
@@ -98,20 +100,15 @@ impl OniriApp {
                 self.report_mut(r, "Visibles combinadas en una capa nueva");
             }
 
-            A::ToolBrush => {
-                self.tool_mode = ToolMode::Brush;
-                if self.brush_settings.preset.is_eraser() || self.is_decoration_preset() {
-                    self.brush_settings = BrushSettings::from_preset(BrushPreset::GPen);
-                }
-                self.follow_dock_group();
-            }
-            A::ToolEraser => { self.select_tool(5); }
-            A::ToolPen => { self.select_tool(2); }
-            A::ToolDecoration => { self.select_decoration(); }
+            A::ToolBrush => { self.select_tool(RailTool::Brush); }
+            A::ToolEraser => { self.select_tool(RailTool::Eraser); }
+            A::ToolPen => { self.select_tool(RailTool::Pen); }
+            A::ToolDecoration => { self.select_tool(RailTool::Decoration); }
             A::ToolEyedropper => { self.tool_mode = ToolMode::Eyedropper; }
             A::ToolFill => { self.tool_mode = ToolMode::Fill; }
             A::ToolGradient => { self.tool_mode = ToolMode::Gradient; }
-            A::ToolSelect => { self.tool_mode = ToolMode::Select; }
+            A::ToolSelect => { self.select_tool(RailTool::Select); }
+            A::ToolWand => { self.select_tool(RailTool::Wand); }
             A::ToolMove => { self.tool_mode = ToolMode::Move; }
             A::ToolShape => { self.tool_mode = ToolMode::Shape; }
             A::ToolRuler => { self.tool_mode = ToolMode::Ruler; }
@@ -146,7 +143,7 @@ impl OniriApp {
             A::Appearance => { self.ui.appearance.open = !self.ui.appearance.open; }
             A::HandHold => {}
 
-            A::PlayPause => { self.is_playing = !self.is_playing; }
+            A::PlayPause => { self.toggle_play(); }
             A::PrevFrame => {
                 let f = self.doc.frame - 1;
                 self.set_frame(f);
@@ -155,6 +152,11 @@ impl OniriApp {
                 let f = self.doc.frame + 1;
                 self.set_frame(f);
             }
+            A::InsertFrame => { self.frame_command(FrameCmd::Insert); }
+            A::RemoveFrame => { self.frame_command(FrameCmd::Remove); }
+            A::KeyCel => { self.frame_command(FrameCmd::Key); }
+            A::BlankCel => { self.frame_command(FrameCmd::Blank); }
+            A::UniqueCel => { self.frame_command(FrameCmd::Unique); }
             A::ToggleOnion => {
                 self.doc.onion.enabled = !self.doc.onion.enabled;
                 self.doc.mark_all_dirty();

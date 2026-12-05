@@ -82,10 +82,11 @@ impl OniriApp {
                 ui.label(egui::RichText::new("oniri").strong().color(pal::ACCENT_LAVENDER()));
                 ui.add_space(8.0);
                 self.menus(ui, ctx);
+                self.workspace_switcher(ui);
                 self.title_bar_tail(ui);
             });
         });
-        if self.appearance.layout.show_command_bar {
+        if self.arrangement().command_bar {
             self.command_bar(ctx);
         }
         self.about_window(ctx);
@@ -191,6 +192,10 @@ impl OniriApp {
                 ui.close_menu();
             }
             ui.separator();
+            if menu_item(ui, "Atajos de teclado y navegación…", "", true).clicked() {
+                self.open_keys_dialog();
+                ui.close_menu();
+            }
             if menu_item(ui, "Lápiz y tableta…", "", true).clicked() {
                 self.open_pen_dialog();
                 ui.close_menu();
@@ -204,14 +209,20 @@ impl OniriApp {
         ui.menu_button("Animación", |ui| {
             ui.set_min_width(240.0);
             if menu_item(ui, if self.is_playing { "Pausar" } else { "Reproducir" }, "Espacio", true).clicked() {
-                self.is_playing = !self.is_playing;
+                self.toggle_play();
                 ui.close_menu();
             }
+            ui.checkbox(&mut self.loop_playback, "Reproducir en bucle");
             if ui.checkbox(&mut self.doc.onion.enabled, "Papel cebolla").changed() {
                 self.doc.mark_all_dirty();
             }
             ui.separator();
-            disabled_items(ui, &[("Nuevo frame", ""), ("Duplicar frame", ""), ("Eliminar frame", ""), ("Propiedades de animación…", "")]);
+            if let Some(cmd) = self.frame_menu_items(ui) {
+                self.frame_command(cmd);
+                ui.close_menu();
+            }
+            ui.separator();
+            disabled_items(ui, &[("Propiedades de animación…", "")]);
         });
 
         ui.menu_button("Capa", |ui| {
@@ -301,7 +312,11 @@ impl OniriApp {
 
         ui.menu_button("Ayuda", |ui| {
             ui.set_min_width(240.0);
-            disabled_items(ui, &[("Atajos de teclado", "F1"), ("Documentación", "")]);
+            if menu_item(ui, "Atajos de teclado…", "", true).clicked() {
+                self.open_keys_dialog();
+                ui.close_menu();
+            }
+            disabled_items(ui, &[("Documentación", "")]);
             if menu_item(ui, "Acerca de Oniri", "", true).clicked() {
                 self.ui.menubar.about_open = true;
                 ui.close_menu();

@@ -1,13 +1,14 @@
 //! Riel de herramientas (izquierda, 48 px). Spec: crates/oniri-desktop/UI_SPEC.md
 #![allow(unused_imports)]
 use super::prelude::*;
+use super::tool_memory::Family;
 use crate::shortcuts::Action;
+use super::dock_area::Dragged;
+use crate::workspace::Side;
 use egui::epaint::{CornerRadius, Shape, Stroke};
 use egui::{pos2, vec2, Color32, Painter, Pos2, Rect, Sense, Vec2};
 
 pub(crate) struct RailUi {
-    /// Dock izquierdo desplegado (el botón chevron del riel lo conmuta).
-    pub dock_open: bool,
     /// Qué muestra del widget de color está activo (false = principal).
     secondary_active: bool,
     picker: egui::ecolor::Hsva,
@@ -15,7 +16,7 @@ pub(crate) struct RailUi {
 
 impl Default for RailUi {
     fn default() -> Self {
-        Self { dock_open: true, secondary_active: false, picker: egui::ecolor::Hsva::new(0.0, 0.0, 0.0, 1.0) }
+        Self { secondary_active: false, picker: egui::ecolor::Hsva::new(0.0, 0.0, 0.0, 1.0) }
     }
 }
 
@@ -42,6 +43,17 @@ pub(crate) enum Glyph {
     Fit,
     Zoom,
     Metrics,
+    Gear,
+    Wand,
+    Ellipse,
+    Lasso,
+    Polyline,
+    SelPen,
+    SelErase,
+    SelNew,
+    SelAdd,
+    SelSub,
+    SelIntersect,
 }
 
 /// Icono: del set del tema o glifo local.
@@ -167,6 +179,74 @@ pub(crate) fn paint_glyph(p: &Painter, rect: Rect, g: Glyph, col: Color32) {
             p.circle_stroke(pt(-0.2, -0.2), 0.65 * r, st);
             line(&[(0.28, 0.28), (0.95, 0.95)]);
         }
+        Glyph::Gear => {
+            // Ocho dientes: dos vértices exteriores y dos interiores por diente.
+            let mut v: Vec<(f32, f32)> = Vec::with_capacity(33);
+            for k in 0..8 {
+                for (off, rad) in [(-13.0f32, 1.0f32), (4.0, 1.0), (12.0, 0.72), (24.0, 0.72)] {
+                    let a = (k as f32 * 45.0 + off).to_radians();
+                    v.push((rad * a.cos(), rad * a.sin()));
+                }
+            }
+            v.push(v[0]);
+            line(&v);
+            p.circle_stroke(c, 0.32 * r, st);
+        }
+        Glyph::Wand => {
+            line(&[(-0.9, 0.9), (0.15, -0.15)]);
+            for (x, y, s) in [(0.45f32, -0.5f32, 0.45f32), (-0.35, -0.65, 0.22), (0.7, 0.35, 0.22)] {
+                line(&[(x - s, y), (x + s, y)]);
+                line(&[(x, y - s), (x, y + s)]);
+            }
+        }
+        Glyph::Ellipse => {
+            let v: Vec<Pos2> = arc(0.0, 0.0, 0.9, 0.0, 360.0).iter().map(|&(x, y)| pt(x, y * 0.8)).collect();
+            p.extend(Shape::dashed_line(&v, st, 2.5, 2.0));
+        }
+        Glyph::Lasso => {
+            let v: Vec<(f32, f32)> = arc(0.0, -0.25, 0.9, 0.0, 360.0).iter().map(|&(x, y)| (x, y * 0.7 - 0.05)).collect();
+            line(&v);
+            line(&[(-0.5, 0.25), (-0.75, 0.55), (-0.45, 0.95)]);
+        }
+        Glyph::Polyline => {
+            let v = [(-0.9, 0.7), (-0.55, -0.75), (0.15, -0.1), (0.85, -0.8), (0.75, 0.75), (-0.9, 0.7)];
+            line(&v);
+            for &(x, y) in &v[..5] {
+                p.circle_filled(pt(x, y), 0.14 * r, col);
+            }
+        }
+        Glyph::SelPen | Glyph::SelErase => {
+            let v: Vec<Pos2> = arc(-0.25, 0.25, 0.65, 0.0, 360.0).iter().map(|&(x, y)| pt(x, y)).collect();
+            p.extend(Shape::dashed_line(&v, st, 2.0, 1.6));
+            line(&[(0.3, -0.55), (0.95, -0.55)]);
+            if g == Glyph::SelPen {
+                line(&[(0.625, -0.9), (0.625, -0.2)]);
+            }
+        }
+        Glyph::SelNew => {
+            p.rect_filled(Rect::from_two_pos(pt(-0.7, -0.7), pt(0.7, 0.7)), 0.0, col);
+        }
+        Glyph::SelAdd | Glyph::SelSub | Glyph::SelIntersect => {
+            let a = Rect::from_two_pos(pt(-0.95, -0.95), pt(0.3, 0.3));
+            let b = Rect::from_two_pos(pt(-0.3, -0.3), pt(0.95, 0.95));
+            let soft = col.gamma_multiply(0.85);
+            match g {
+                Glyph::SelAdd => {
+                    p.rect_filled(a, 0.0, soft);
+                    p.rect_filled(b, 0.0, soft);
+                }
+                Glyph::SelSub => {
+                    p.rect_filled(a, 0.0, soft);
+                    p.rect_filled(a.intersect(b), 0.0, pal::BG_INPUT());
+                    p.rect_stroke(b, 0.0, Stroke::new(1.0, col), egui::StrokeKind::Inside);
+                }
+                _ => {
+                    p.rect_filled(a.intersect(b), 0.0, soft);
+                    p.rect_stroke(a, 0.0, Stroke::new(1.0, col), egui::StrokeKind::Inside);
+                    p.rect_stroke(b, 0.0, Stroke::new(1.0, col), egui::StrokeKind::Inside);
+                }
+            }
+        }
         Glyph::Metrics => {
             line(&[(-0.9, 0.9), (0.9, 0.9)]);
             line(&[(-0.6, 0.9), (-0.6, 0.2)]);
@@ -191,40 +271,70 @@ pub(crate) fn paint_checker(p: &Painter, rect: Rect, cell: f32) {
     }
 }
 
-struct Tool {
-    key: &'static str,
-    tip: &'static str,
-    icon: ToolIcon,
-    enabled: bool,
+/// Herramientas del riel. El orden de `TOOLS` es el de pantalla.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum RailTool {
+    Move,
+    Select,
+    Wand,
+    Eyedropper,
+    Pen,
+    Brush,
+    Decoration,
+    Eraser,
+    Blend,
+    Fill,
+    Gradient,
+    Shape,
+    Ruler,
+    Text,
+    Liquify,
+    Bone,
+    Hand,
+    Rotate,
 }
 
-const TOOLS: [Tool; 17] = [
-    Tool { key: "V", tip: "Mover", icon: ToolIcon::Local(Glyph::Move), enabled: true },
-    Tool { key: "M", tip: "Selección", icon: ToolIcon::Local(Glyph::Select), enabled: true },
-    Tool { key: "P", tip: "Pluma", icon: ToolIcon::Theme(Icon::GPen), enabled: true },
-    Tool { key: "B", tip: "Pincel", icon: ToolIcon::Theme(Icon::Airbrush), enabled: true },
-    Tool { key: "D", tip: "Decoración", icon: ToolIcon::Local(Glyph::Decoration), enabled: true },
-    Tool { key: "E", tip: "Borrador", icon: ToolIcon::Theme(Icon::HardEraser), enabled: true },
-    Tool { key: "I", tip: "Cuentagotas", icon: ToolIcon::Theme(Icon::Eyedropper), enabled: true },
-    Tool { key: "G", tip: "Relleno", icon: ToolIcon::Local(Glyph::Fill), enabled: true },
-    Tool { key: "U", tip: "Figura", icon: ToolIcon::Local(Glyph::Shape), enabled: true },
-    Tool { key: "J", tip: "Hueso", icon: ToolIcon::Local(Glyph::Bone), enabled: false },
-    Tool { key: "H", tip: "Mano (Espacio)", icon: ToolIcon::Theme(Icon::Hand), enabled: true },
-    Tool { key: "R", tip: "Rotar", icon: ToolIcon::Local(Glyph::Rotate), enabled: true },
-    Tool { key: "S+G", tip: "Degradado", icon: ToolIcon::Local(Glyph::Gradient), enabled: true },
-    Tool { key: "S+U", tip: "Regla", icon: ToolIcon::Local(Glyph::Ruler), enabled: true },
-    Tool { key: "L", tip: "Licuar", icon: ToolIcon::Local(Glyph::Liquify), enabled: true },
-    Tool { key: "N", tip: "Difuminar", icon: ToolIcon::Local(Glyph::Blend), enabled: true },
-    Tool { key: "T", tip: "Texto", icon: ToolIcon::Local(Glyph::Text), enabled: true },
+struct Tool {
+    id: RailTool,
+    tip: &'static str,
+    action: Option<Action>,
+    icon: ToolIcon,
+    /// Línea separadora antes del botón (cambio de grupo).
+    gap: bool,
+}
+
+const fn tool(id: RailTool, tip: &'static str, action: Option<Action>, icon: ToolIcon, gap: bool) -> Tool {
+    Tool { id, tip, action, icon, gap }
+}
+
+const TOOLS: [Tool; 18] = [
+    tool(RailTool::Move, "Mover", Some(Action::ToolMove), ToolIcon::Local(Glyph::Move), false),
+    tool(RailTool::Select, "Área de selección", Some(Action::ToolSelect), ToolIcon::Local(Glyph::Select), false),
+    tool(RailTool::Wand, "Selección automática", Some(Action::ToolWand), ToolIcon::Local(Glyph::Wand), false),
+    tool(RailTool::Eyedropper, "Cuentagotas", Some(Action::ToolEyedropper), ToolIcon::Theme(Icon::Eyedropper), false),
+    tool(RailTool::Pen, "Pluma", Some(Action::ToolPen), ToolIcon::Theme(Icon::GPen), true),
+    tool(RailTool::Brush, "Pincel", Some(Action::ToolBrush), ToolIcon::Theme(Icon::Airbrush), false),
+    tool(RailTool::Decoration, "Decoración", Some(Action::ToolDecoration), ToolIcon::Local(Glyph::Decoration), false),
+    tool(RailTool::Eraser, "Borrador", Some(Action::ToolEraser), ToolIcon::Theme(Icon::HardEraser), false),
+    tool(RailTool::Blend, "Difuminar", Some(Action::ToolBlend), ToolIcon::Local(Glyph::Blend), false),
+    tool(RailTool::Fill, "Relleno", Some(Action::ToolFill), ToolIcon::Local(Glyph::Fill), true),
+    tool(RailTool::Gradient, "Degradado", Some(Action::ToolGradient), ToolIcon::Local(Glyph::Gradient), false),
+    tool(RailTool::Shape, "Figura", Some(Action::ToolShape), ToolIcon::Local(Glyph::Shape), false),
+    tool(RailTool::Ruler, "Regla", Some(Action::ToolRuler), ToolIcon::Local(Glyph::Ruler), false),
+    tool(RailTool::Text, "Texto", Some(Action::ToolText), ToolIcon::Local(Glyph::Text), false),
+    tool(RailTool::Liquify, "Licuar", Some(Action::ToolLiquify), ToolIcon::Local(Glyph::Liquify), false),
+    tool(RailTool::Bone, "Hueso", None, ToolIcon::Local(Glyph::Bone), false),
+    tool(RailTool::Hand, "Mano", Some(Action::ToolHand), ToolIcon::Theme(Icon::Hand), true),
+    tool(RailTool::Rotate, "Rotar vista", Some(Action::ToolRotate), ToolIcon::Local(Glyph::Rotate), false),
 ];
 
-/// Botón del riel (36x38 con letra, 36x30 sin ella): icono 20 px + atajo.
-fn rail_button(ui: &mut egui::Ui, icon: ToolIcon, key: Option<&str>, active: bool, enabled: bool, tip: &str) -> egui::Response {
+/// Botón del riel: cuadro de 34x29 con icono de 19 px; el atajo va en el texto emergente.
+fn rail_button(ui: &mut egui::Ui, icon: ToolIcon, active: bool, enabled: bool, tip: &str) -> egui::Response {
     let sense = if enabled { Sense::click() } else { Sense::hover() };
-    let (rect, resp) = ui.allocate_exact_size(vec2(36.0, if key.is_some() { 38.0 } else { 30.0 }), sense);
+    let (rect, resp) = ui.allocate_exact_size(vec2(34.0, 29.0), sense);
     if ui.is_rect_visible(rect) {
         let p = ui.painter();
-        let r = CornerRadius::same(5);
+        let r = CornerRadius::same(3);
         let hovered = resp.hovered() && enabled;
         if active {
             p.rect_filled(rect, r, pal::ACTIVE_FILL());
@@ -232,154 +342,157 @@ fn rail_button(ui: &mut egui::Ui, icon: ToolIcon, key: Option<&str>, active: boo
         } else if hovered {
             p.rect_filled(rect, r, pal::BG_HOVER());
         }
-        let dim = pal::TEXT_DIM().gamma_multiply(0.45);
         let fg = if !enabled {
-            dim
+            pal::TEXT_DIM().gamma_multiply(0.45)
         } else if active || hovered {
             pal::TEXT()
         } else {
             pal::TEXT_DIM()
         };
-        let icon_c = if key.is_some() { rect.center() - vec2(0.0, 6.0) } else { rect.center() };
-        icon.paint(p, Rect::from_center_size(icon_c, Vec2::splat(20.0)), fg);
-        if let Some(k) = key {
-            p.text(
-                pos2(rect.center().x, rect.bottom() - 6.0),
-                egui::Align2::CENTER_CENTER,
-                k,
-                egui::FontId::proportional(8.0),
-                if enabled { pal::TEXT_DIM() } else { dim },
-            );
-        }
+        icon.paint(p, Rect::from_center_size(rect.center(), Vec2::splat(19.0)), fg);
     }
-    let text = if !enabled {
-        "Próximamente".to_string()
-    } else {
-        match key {
-            Some(k) => format!("{tip} ({k})"),
-            None => tip.to_string(),
-        }
-    };
-    resp.on_hover_text(text)
+    resp.on_hover_text(if enabled { tip.to_string() } else { format!("{tip}: próximamente") })
+}
+
+fn rail_line(ui: &mut egui::Ui) {
+    ui.add_space(2.0);
+    let (sep, _) = ui.allocate_exact_size(vec2(28.0, 1.0), Sense::hover());
+    ui.painter().rect_filled(sep, 0.0, pal::BORDER());
+    ui.add_space(2.0);
 }
 
 impl OniriApp {
-    /// Botón "Pluma": grupos Pluma y Lápiz.
-    fn is_pen_preset(&self) -> bool {
-        use crate::brush::BrushGroup as G;
-        matches!(self.brush_settings.preset.group(), G::Pluma | G::Lapiz)
-    }
-
-    /// Botón "Pincel": grupos Acuarela, Tinta y Aerógrafo.
-    fn is_brush_group_preset(&self) -> bool {
-        use crate::brush::BrushGroup as G;
-        matches!(self.brush_settings.preset.group(), G::Acuarela | G::Tinta | G::Aerografo)
-    }
-
     /// Resincroniza el picker del riel con la muestra activa (tras cambios externos de color).
     pub(crate) fn sync_rail_picker(&mut self) {
         let cur = if self.ui.rail.secondary_active { self.secondary_color } else { self.brush_color };
         self.ui.rail.picker = egui::ecolor::Hsva::from_rgb(cur);
     }
 
-    pub(crate) fn select_tool(&mut self, idx: usize) {
-        match idx {
-            2 => {
-                if !self.is_pen_preset() {
-                    self.brush_settings = BrushSettings::from_preset(BrushPreset::GPen);
-                }
-                self.tool_mode = ToolMode::Brush;
-            }
-            3 => {
-                if !self.is_brush_group_preset() {
-                    self.brush_settings = BrushSettings::from_preset(BrushPreset::Airbrush);
-                }
-                self.tool_mode = ToolMode::Brush;
-            }
-            4 => self.select_decoration(),
-            5 => {
-                if !self.brush_settings.preset.is_eraser() {
-                    self.brush_settings = BrushSettings::from_preset(BrushPreset::HardEraser);
-                }
-                self.tool_mode = ToolMode::Eraser;
-            }
-            6 => self.tool_mode = ToolMode::Eyedropper,
-            7 => self.tool_mode = ToolMode::Fill,
-            0 => self.tool_mode = ToolMode::Move,
-            1 => self.tool_mode = ToolMode::Select,
-            8 => self.tool_mode = ToolMode::Shape,
-            11 => self.tool_mode = ToolMode::Rotate,
-            10 => self.tool_mode = ToolMode::Pan,
-            12 => self.tool_mode = ToolMode::Gradient,
-            13 => self.tool_mode = ToolMode::Ruler,
-            14 => self.tool_mode = ToolMode::Liquify,
-            15 => self.tool_mode = ToolMode::Blend,
-            16 => self.tool_mode = ToolMode::Text,
-            _ => {}
+    pub(crate) fn select_tool(&mut self, t: RailTool) {
+        let mode = match t {
+            RailTool::Pen => return self.select_family(Family::Pen),
+            RailTool::Brush => return self.select_family(Family::Brush),
+            RailTool::Decoration => return self.select_family(Family::Decoration),
+            RailTool::Eraser => return self.select_family(Family::Eraser),
+            RailTool::Move => ToolMode::Move,
+            RailTool::Select => ToolMode::Select,
+            RailTool::Wand => ToolMode::AutoSelect,
+            RailTool::Eyedropper => ToolMode::Eyedropper,
+            RailTool::Blend => ToolMode::Blend,
+            RailTool::Fill => ToolMode::Fill,
+            RailTool::Gradient => ToolMode::Gradient,
+            RailTool::Shape => ToolMode::Shape,
+            RailTool::Ruler => ToolMode::Ruler,
+            RailTool::Text => ToolMode::Text,
+            RailTool::Liquify => ToolMode::Liquify,
+            RailTool::Hand => ToolMode::Pan,
+            RailTool::Rotate => ToolMode::Rotate,
+            RailTool::Bone => return,
+        };
+        if mode != self.tool_mode {
+            // Un lazo o polilínea a medias no pasa a la herramienta siguiente.
+            self.ui.select.cancel();
         }
-        if matches!(idx, 2 | 3 | 5) {
-            self.follow_dock_group();
-        }
+        self.tool_mode = mode;
     }
 
-    fn tool_active(&self, idx: usize) -> bool {
-        match idx {
-            2 => self.tool_mode == ToolMode::Brush && self.is_pen_preset(),
-            3 => self.tool_mode == ToolMode::Brush && !self.is_pen_preset() && !self.is_decoration_preset(),
-            4 => self.tool_mode == ToolMode::Brush && self.is_decoration_preset(),
-            5 => self.tool_mode == ToolMode::Eraser,
-            6 => self.tool_mode == ToolMode::Eyedropper,
-            7 => self.tool_mode == ToolMode::Fill,
-            0 => self.tool_mode == ToolMode::Move,
-            1 => self.tool_mode == ToolMode::Select,
-            8 => self.tool_mode == ToolMode::Shape,
-            11 => self.tool_mode == ToolMode::Rotate,
-            10 => self.tool_mode == ToolMode::Pan,
-            12 => self.tool_mode == ToolMode::Gradient,
-            13 => self.tool_mode == ToolMode::Ruler,
-            14 => self.tool_mode == ToolMode::Liquify,
-            15 => self.tool_mode == ToolMode::Blend,
-            16 => self.tool_mode == ToolMode::Text,
-            _ => false,
+    fn tool_active(&self, t: RailTool) -> bool {
+        let painting = |f| self.tool_mode == ToolMode::Brush && Family::of(self.brush_settings.preset) == f;
+        let mode = self.tool_mode;
+        match t {
+            RailTool::Pen => painting(Family::Pen),
+            RailTool::Brush => painting(Family::Brush),
+            RailTool::Decoration => painting(Family::Decoration),
+            RailTool::Eraser => mode == ToolMode::Eraser,
+            RailTool::Move => mode == ToolMode::Move,
+            RailTool::Select => mode == ToolMode::Select,
+            RailTool::Wand => mode == ToolMode::AutoSelect,
+            RailTool::Eyedropper => mode == ToolMode::Eyedropper,
+            RailTool::Blend => mode == ToolMode::Blend,
+            RailTool::Fill => mode == ToolMode::Fill,
+            RailTool::Gradient => mode == ToolMode::Gradient,
+            RailTool::Shape => mode == ToolMode::Shape,
+            RailTool::Ruler => mode == ToolMode::Ruler,
+            RailTool::Text => mode == ToolMode::Text,
+            RailTool::Liquify => mode == ToolMode::Liquify,
+            RailTool::Hand => mode == ToolMode::Pan,
+            RailTool::Rotate => mode == ToolMode::Rotate,
+            RailTool::Bone => false,
         }
     }
 
     pub(crate) fn tools_panel(&mut self, ctx: &egui::Context) {
         let frame = egui::Frame::new().fill(pal::BG_RAIL()).inner_margin(egui::Margin::symmetric(6, 6));
-        let panel = if self.appearance.layout.rail_on_right { egui::SidePanel::right("tools_panel") } else { egui::SidePanel::left("tools_panel") };
+        let panel = if self.arrangement().rail_right { egui::SidePanel::right("tools_panel") } else { egui::SidePanel::left("tools_panel") };
         panel.resizable(false).exact_width(48.0).frame(frame).show(ctx, |ui| {
-            ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
-            ui.with_layout(egui::Layout::top_down(egui::Align::Center), |ui| {
-                for (i, t) in TOOLS.iter().enumerate() {
-                    let active = self.tool_active(i);
-                    if rail_button(ui, t.icon, Some(t.key), active, t.enabled, t.tip).clicked() {
-                        self.select_tool(i);
+            ui.spacing_mut().item_spacing = vec2(0.0, 1.0);
+            // Primero el pie, para que la lista de herramientas se desplace si no cabe.
+            ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
+                // Pliega a iconos (o despliega) las columnas del lado del riel; si no hay, las otras.
+                let near = if self.arrangement().rail_right { Side::Right } else { Side::Left };
+                let side = if self.arrangement().columns(near).is_empty() { near.other() } else { near };
+                let open = self.arrangement().columns(side).iter().any(|c| !c.iconized);
+                let g = if open == (side == Side::Left) { Glyph::ChevronLeft } else { Glyph::ChevronRight };
+                let tip = if open { "Plegar paneles a iconos" } else { "Desplegar paneles" };
+                if rail_button(ui, ToolIcon::Local(g), false, true, tip).clicked() {
+                    for c in self.arrangement_mut().columns_mut(side) {
+                        c.iconized = open;
                     }
                 }
                 ui.add_space(4.0);
-                let (sep, _) = ui.allocate_exact_size(vec2(28.0, 1.0), Sense::hover());
-                ui.painter().rect_filled(sep, 0.0, pal::BORDER());
+                self.color_widget(ui);
                 ui.add_space(4.0);
-                let can_undo = self.doc.can_undo();
-                if rail_button(ui, ToolIcon::Local(Glyph::Undo), None, false, can_undo, &self.tip("Deshacer", Action::Undo)).clicked() {
-                    self.doc.undo();
-                }
                 let can_redo = self.doc.can_redo();
-                if rail_button(ui, ToolIcon::Local(Glyph::Redo), None, false, can_redo, &self.tip("Rehacer", Action::Redo)).clicked() {
+                if rail_button(ui, ToolIcon::Local(Glyph::Redo), false, can_redo, &self.tip("Rehacer", Action::Redo)).clicked() {
                     self.doc.redo();
                 }
-            });
-
-            ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
-                let open = self.ui.rail.dock_open;
-                let (g, tip) = if open { (Glyph::ChevronLeft, "Plegar panel") } else { (Glyph::ChevronRight, "Desplegar panel") };
-                if rail_button(ui, ToolIcon::Local(g), None, false, true, tip).clicked() {
-                    self.ui.rail.dock_open = !open;
+                let can_undo = self.doc.can_undo();
+                if rail_button(ui, ToolIcon::Local(Glyph::Undo), false, can_undo, &self.tip("Deshacer", Action::Undo)).clicked() {
+                    self.doc.undo();
                 }
-                ui.add_space(4.0);
-                self.color_widget(ui);
+                rail_line(ui);
+
+                ui.with_layout(egui::Layout::top_down(egui::Align::Center), |ui| {
+                    self.rail_grip(ui);
+                    egui::ScrollArea::vertical()
+                        .id_salt("rail_tools")
+                        .auto_shrink([false, false])
+                        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing = vec2(0.0, 1.0);
+                            ui.vertical_centered(|ui| {
+                                for t in &TOOLS {
+                                    if t.gap {
+                                        rail_line(ui);
+                                    }
+                                    let tip = match t.action {
+                                        Some(a) => self.tip(t.tip, a),
+                                        None => t.tip.to_string(),
+                                    };
+                                    if rail_button(ui, t.icon, self.tool_active(t.id), t.action.is_some(), &tip).clicked() {
+                                        self.select_tool(t.id);
+                                    }
+                                }
+                            });
+                        });
+                });
             });
         });
+    }
+
+    /// Asa superior del riel: arrastrándola pasa al otro lado de la ventana.
+    fn rail_grip(&mut self, ui: &mut egui::Ui) {
+        let (rect, resp) = ui.allocate_exact_size(vec2(28.0, 8.0), Sense::click_and_drag());
+        let c = if resp.hovered() { pal::TEXT() } else { pal::TEXT_DIM().gamma_multiply(0.6) };
+        for dx in [-6.0, -2.0, 2.0, 6.0] {
+            for dy in [-1.5, 1.5] {
+                ui.painter().circle_filled(rect.center() + vec2(dx, dy), 0.8, c);
+            }
+        }
+        if resp.drag_started() {
+            self.start_drag(Dragged::Rail, Vec2::ZERO);
+        }
+        resp.on_hover_text("Arrastra para pasar el riel al otro lado");
     }
 
     fn color_widget(&mut self, ui: &mut egui::Ui) {

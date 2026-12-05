@@ -1,5 +1,9 @@
 //! Mover (V) y Transformar (Ctrl+T) con gizmo; vista previa en GPU.
 #![allow(unused_imports, unused_variables)]
+use super::rail::{Glyph, ToolIcon};
+use super::subtool_cfg::{subtool_list, subtool_row_icon};
+use super::tool_shape::line_icon_row;
+use super::widgets;
 use super::prelude::*;
 use crate::shortcuts::Action;
 use crate::document::{homography_grid, Floating, ResampleMode, XForm};
@@ -102,6 +106,19 @@ impl Default for TransformUi {
     }
 }
 
+/// Icono de lista de cada transformación de cuatro puntos (coordenadas -1..1).
+fn mesh_icon(k: MeshKind) -> &'static [&'static [(f32, f32)]] {
+    match k {
+        MeshKind::Mesh => &[
+            &[(-0.9, -0.9), (0.9, -0.9), (0.9, 0.9), (-0.9, 0.9), (-0.9, -0.9)],
+            &[(0.0, -0.9), (0.2, 0.0), (0.0, 0.9)],
+            &[(-0.9, 0.0), (0.0, 0.2), (0.9, 0.0)],
+        ],
+        MeshKind::Distort => &[&[(-0.5, -0.8), (0.55, -0.55), (0.95, 0.8), (-0.95, 0.65), (-0.5, -0.8)]],
+        MeshKind::Skew => &[&[(-0.4, -0.7), (1.0, -0.7), (0.4, 0.7), (-1.0, 0.7), (-0.4, -0.7)]],
+    }
+}
+
 /// Imagen de la vista previa flotante, reducida (conservando proporción) si algún lado supera
 /// `max_side`.
 fn preview_image(rgba: &[u8], size: [usize; 2], max_side: usize) -> egui::ColorImage {
@@ -139,34 +156,31 @@ fn interp_name(m: ResampleMode) -> &'static str {
     }
 }
 
+/// Fila "rótulo | número" sin límites (desplazamientos, escalas y ángulos libres).
+pub(super) fn drag_row(ui: &mut egui::Ui, label: &str, v: &mut f32, suffix: &str) -> egui::Response {
+    widgets::field(ui, label, |ui| {
+        let w = (ui.available_width() - 4.0).max(40.0);
+        ui.scope(|ui| {
+            ui.style_mut().override_font_id = Some(egui::FontId::monospace(11.0));
+            let wv = &mut ui.visuals_mut().widgets;
+            for s in [&mut wv.inactive, &mut wv.hovered, &mut wv.active] {
+                s.weak_bg_fill = pal::BG_INPUT();
+                s.bg_fill = pal::BG_INPUT();
+            }
+            ui.spacing_mut().button_padding = Vec2::new(3.0, 1.0);
+            ui.spacing_mut().interact_size = Vec2::new(w, widgets::CTRL_H - 4.0);
+            ui.add_sized(Vec2::new(w, widgets::CTRL_H - 2.0), egui::DragValue::new(v).speed(0.5).suffix(suffix))
+        })
+        .inner
+    })
+}
+
 fn menu_item(ui: &mut egui::Ui, label: &str, shortcut: &str, enabled: bool) -> egui::Response {
     let mut b = egui::Button::new(label);
     if !shortcut.is_empty() {
         b = b.shortcut_text(egui::RichText::new(shortcut).color(pal::TEXT_DIM()));
     }
     ui.add_enabled(enabled, b)
-}
-
-fn subtool_row(ui: &mut egui::Ui, name: &str, active: bool) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 26.0), Sense::click());
-    let p = ui.painter();
-    let (bg, border) = if active {
-        (pal::ACTIVE_FILL(), pal::ACTIVE_BORDER())
-    } else if resp.hovered() {
-        (pal::BG_HOVER(), pal::BORDER())
-    } else {
-        (Color32::TRANSPARENT, Color32::TRANSPARENT)
-    };
-    p.rect_filled(rect, 4.0, bg);
-    p.rect_stroke(rect, 4.0, Stroke::new(1.0_f32, border), egui::StrokeKind::Inside);
-    p.text(
-        Pos2::new(rect.left() + 10.0, rect.center().y),
-        egui::Align2::LEFT_CENTER,
-        name,
-        egui::FontId::proportional(11.5),
-        if active { pal::TEXT() } else { pal::TEXT_DIM() },
-    );
-    resp
 }
 
 fn scale_drag(f: &Floating, x0: XForm, handle: usize, anchor: [f32; 2], p: [f32; 2], uniform: bool) -> XForm {
@@ -493,36 +507,31 @@ impl OniriApp {
     }
 
     pub(crate) fn transform_subtools(&mut self, ui: &mut egui::Ui) {
-        egui::Frame::NONE.inner_margin(egui::Margin::symmetric(6, 6)).show(ui, |ui| {
-            ui.spacing_mut().item_spacing = Vec2::new(0.0, 3.0);
+        subtool_list(ui, |ui| {
             let transforming = self.doc.is_transforming();
             let kind = self.ui.transform.mesh.as_ref().map(|m| m.kind);
             let gizmo = self.ui.transform.gizmo && kind.is_none();
-            if subtool_row(ui, "Mover capa", !self.ui.transform.gizmo).clicked() && transforming && self.ui.transform.gizmo {
+            let mv = subtool_row_icon(ui, Some(ToolIcon::Local(Glyph::Move)), "Mover capa", !self.ui.transform.gizmo);
+            if mv.clicked() && transforming && self.ui.transform.gizmo {
                 self.tf_cancel();
             }
-            if subtool_row(ui, "Escalar / Rotar (Ctrl+T)", gizmo).clicked() && !transforming {
+            if subtool_row_icon(ui, Some(ToolIcon::Local(Glyph::Fit)), "Escalar / Rotar (Ctrl+T)", gizmo).clicked() && !transforming {
                 if self.tf_begin(true) {
                     self.tool_mode = ToolMode::Move;
                 }
             }
-            if subtool_row(ui, "Malla", kind == Some(MeshKind::Mesh)).clicked() {
-                self.tf_begin_mesh(MeshKind::Mesh);
-            }
-            if subtool_row(ui, "Distorsionar", kind == Some(MeshKind::Distort)).clicked() {
-                self.tf_begin_mesh(MeshKind::Distort);
-            }
-            if subtool_row(ui, "Sesgar", kind == Some(MeshKind::Skew)).clicked() {
-                self.tf_begin_mesh(MeshKind::Skew);
+            for (name, k) in [("Malla", MeshKind::Mesh), ("Distorsionar", MeshKind::Distort), ("Sesgar", MeshKind::Skew)] {
+                if line_icon_row(ui, name, kind == Some(k), mesh_icon(k)).clicked() {
+                    self.tf_begin_mesh(k);
+                }
             }
         });
     }
 
     pub(crate) fn transform_properties(&mut self, ui: &mut egui::Ui) {
         if !self.doc.is_transforming() {
-            ui.label(egui::RichText::new("Arrastra sobre el lienzo para mover la capa (o la selección). Ctrl+T para escalar y rotar.").color(pal::TEXT_DIM()).size(11.0));
-            ui.add_space(6.0);
-            if ui.button("Transformar (Ctrl+T)").clicked() && self.tf_begin(true) {
+            widgets::hint(ui, "Arrastra sobre el lienzo para mover la capa (o la selección). Ctrl+T para escalar y rotar.");
+            if widgets::wide_button(ui, "Transformar (Ctrl+T)").clicked() && self.tf_begin(true) {
                 self.tool_mode = ToolMode::Move;
             }
             return;
@@ -537,63 +546,47 @@ impl OniriApp {
             let t = &mut self.ui.transform;
             let keep = t.keep_aspect;
             let x = &mut t.xform;
-            egui::Grid::new("tf_props").num_columns(2).spacing([8.0, 4.0]).show(ui, |ui| {
-                ui.label("X (px)");
-                ui.add(egui::DragValue::new(&mut x.dx).speed(0.5));
-                ui.end_row();
-                ui.label("Y (px)");
-                ui.add(egui::DragValue::new(&mut x.dy).speed(0.5));
-                ui.end_row();
-                let (mut pw, mut ph) = (x.sx * 100.0, x.sy * 100.0);
-                ui.label("Escala W %");
-                if ui.add(egui::DragValue::new(&mut pw).speed(0.5).suffix("%")).changed() {
-                    let old = x.sx;
-                    let nw = if pw.abs() < 1.0 { 1.0_f32.copysign(pw) } else { pw } / 100.0;
-                    x.sx = nw;
-                    if keep && old != 0.0 {
-                        x.sy *= nw / old;
-                    }
+            drag_row(ui, "X (px)", &mut x.dx, "");
+            drag_row(ui, "Y (px)", &mut x.dy, "");
+            let (mut pw, mut ph) = (x.sx * 100.0, x.sy * 100.0);
+            if drag_row(ui, "Escala W %", &mut pw, "%").changed() {
+                let old = x.sx;
+                let nw = if pw.abs() < 1.0 { 1.0_f32.copysign(pw) } else { pw } / 100.0;
+                x.sx = nw;
+                if keep && old != 0.0 {
+                    x.sy *= nw / old;
                 }
-                ui.end_row();
-                ui.label("Escala H %");
-                if ui.add(egui::DragValue::new(&mut ph).speed(0.5).suffix("%")).changed() {
-                    let old = x.sy;
-                    let nh = if ph.abs() < 1.0 { 1.0_f32.copysign(ph) } else { ph } / 100.0;
-                    x.sy = nh;
-                    if keep && old != 0.0 {
-                        x.sx *= nh / old;
-                    }
+            }
+            if drag_row(ui, "Escala H %", &mut ph, "%").changed() {
+                let old = x.sy;
+                let nh = if ph.abs() < 1.0 { 1.0_f32.copysign(ph) } else { ph } / 100.0;
+                x.sy = nh;
+                if keep && old != 0.0 {
+                    x.sx *= nh / old;
                 }
-                ui.end_row();
-                let mut deg = x.rot.to_degrees();
-                ui.label("Rotación");
-                if ui.add(egui::DragValue::new(&mut deg).speed(0.5).suffix("°")).changed() {
-                    x.rot = deg.to_radians();
-                }
-                ui.end_row();
-            });
-            ui.add_space(4.0);
-            ui.checkbox(&mut t.keep_aspect, "Mantener proporción");
-            ui.horizontal(|ui| {
-                if ui.button("Voltear H").clicked() {
-                    t.xform.sx = -t.xform.sx;
-                }
-                if ui.button("Voltear V").clicked() {
-                    t.xform.sy = -t.xform.sy;
-                }
-            });
-            ui.add_space(4.0);
-            ui.label("Interpolación");
-            egui::ComboBox::from_id_salt("tf_interp").selected_text(interp_name(t.interp)).width(200.0).show_ui(ui, |ui| {
+            }
+            let mut deg = x.rot.to_degrees();
+            if drag_row(ui, "Rotación", &mut deg, "°").changed() {
+                x.rot = deg.to_radians();
+            }
+            widgets::check(ui, &mut t.keep_aspect, "Mantener proporción");
+            match widgets::button_row(ui, &[("Voltear H", true), ("Voltear V", true)]) {
+                Some(0) => t.xform.sx = -t.xform.sx,
+                Some(_) => t.xform.sy = -t.xform.sy,
+                None => {}
+            }
+            widgets::section(ui, "Opciones");
+            widgets::select(ui, "Interpolación", "tf_interp", interp_name(t.interp), |ui| {
                 for m in [ResampleMode::Bilinear, ResampleMode::Nearest, ResampleMode::Bicubic, ResampleMode::Lanczos] {
                     ui.selectable_value(&mut t.interp, m, interp_name(m));
                 }
             });
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                apply = ui.button("Aplicar (Enter)").clicked();
-                cancel = ui.button("Cancelar (Esc)").clicked();
-            });
+            widgets::separator(ui);
+            match widgets::button_row(ui, &[("Aplicar (Enter)", true), ("Cancelar (Esc)", true)]) {
+                Some(0) => apply = true,
+                Some(_) => cancel = true,
+                None => {}
+            }
         }
         if apply {
             self.tf_commit();
@@ -763,7 +756,8 @@ impl OniriApp {
     }
 
     fn mesh_properties(&mut self, ui: &mut egui::Ui) {
-        let (mut apply, mut cancel, mut reset) = (false, false, false);
+        let (mut apply, mut cancel) = (false, false);
+        let reset;
         let mut regrid: Option<(usize, usize)> = None;
         {
             let t = &mut self.ui.transform;
@@ -773,40 +767,36 @@ impl OniriApp {
                 MeshKind::Distort => "Distorsionar (perspectiva)",
                 MeshKind::Skew => "Sesgar",
             };
-            ui.label(egui::RichText::new(title).strong());
+            ui.label(egui::RichText::new(title).size(11.5).strong());
             let help = match m.kind {
                 MeshKind::Mesh => "Arrastra los puntos de control para deformar el contenido.",
                 MeshKind::Distort => "Arrastra las esquinas libremente.",
                 MeshKind::Skew => "Arrastra el centro de un borde: se desplaza a lo largo de su dirección.",
             };
-            ui.label(egui::RichText::new(help).color(pal::TEXT_DIM()).size(11.0));
+            widgets::hint(ui, help);
             if m.kind == MeshKind::Mesh {
-                let (mut nx, mut ny) = (m.nx, m.ny);
-                egui::Grid::new("mesh_props").num_columns(2).spacing([8.0, 4.0]).show(ui, |ui| {
-                    ui.label("Puntos horizontales");
-                    ui.add(egui::DragValue::new(&mut nx).range(2..=10));
-                    ui.end_row();
-                    ui.label("Puntos verticales");
-                    ui.add(egui::DragValue::new(&mut ny).range(2..=10));
-                    ui.end_row();
-                });
+                widgets::section(ui, "Puntos de control");
+                let (mut nx, mut ny) = (m.nx as i32, m.ny as i32);
+                widgets::int_slider(ui, "Horizontales", &mut nx, 2..=10, "");
+                widgets::int_slider(ui, "Verticales", &mut ny, 2..=10, "");
+                let (nx, ny) = (nx as usize, ny as usize);
                 if (nx, ny) != (m.nx, m.ny) {
                     regrid = Some((nx, ny));
                 }
             }
-            ui.add_space(4.0);
-            ui.label("Interpolación");
-            egui::ComboBox::from_id_salt("tf_interp").selected_text(interp_name(t.interp)).width(200.0).show_ui(ui, |ui| {
+            widgets::section(ui, "Opciones");
+            widgets::select(ui, "Interpolación", "tf_interp", interp_name(t.interp), |ui| {
                 for md in [ResampleMode::Bilinear, ResampleMode::Nearest] {
                     ui.selectable_value(&mut t.interp, md, interp_name(md));
                 }
             });
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                apply = ui.button("Aplicar (Enter)").clicked();
-                cancel = ui.button("Cancelar (Esc)").clicked();
-                reset = ui.button("Restablecer").clicked();
-            });
+            widgets::separator(ui);
+            reset = widgets::wide_button(ui, "Restablecer").clicked();
+            match widgets::button_row(ui, &[("Aplicar (Enter)", true), ("Cancelar (Esc)", true)]) {
+                Some(0) => apply = true,
+                Some(_) => cancel = true,
+                None => {}
+            }
         }
         if apply {
             self.tf_commit();

@@ -1,6 +1,9 @@
 //! Herramienta Regla (ToolMode::Ruler): lineal, simetría, perspectiva, paralelas, radiales y círculo
 //! concéntrico. La geometría y el ajuste viven en `document/ruler.rs`; aquí está la UI, la
 //! superposición y los ganchos del trazo (ver "Ganchos del pincel" más abajo).
+use super::rail::{Glyph, ToolIcon};
+use super::subtool_cfg::{subtool_list, subtool_row_icon};
+use super::widgets;
 use super::prelude::*;
 use crate::brush;
 use crate::document::ruler::{Ruler, RulerKind, SymCfg};
@@ -89,6 +92,22 @@ fn set_vp_count(r: &mut Ruler, n: usize) {
         }
     }
     r.pts.truncate(n);
+}
+
+/// Fila "Líneas" de la regla de simetría.
+fn lines_slider(ui: &mut egui::Ui, lines: &mut u32) {
+    let mut n = *lines as i32;
+    if widgets::int_slider(ui, "Líneas", &mut n, 2..=16, "").changed() {
+        *lines = n.clamp(2, 16) as u32;
+    }
+}
+
+/// Fila "Puntos de fuga" (1 a 3).
+fn vp_row(ui: &mut egui::Ui, n: &mut usize) {
+    let picked = widgets::field(ui, "Puntos de fuga", |ui| widgets::segmented(ui, &["1", "2", "3"], n.wrapping_sub(1)));
+    if let Some(i) = picked {
+        *n = i + 1;
+    }
 }
 
 /// Construye una regla de `kind` arrastrada de `a` a `b` (valores por defecto si es solo un clic).
@@ -333,69 +352,64 @@ impl OniriApp {
 
     /// Panel "Subherramientas".
     pub(crate) fn ruler_subtools(&mut self, ui: &mut egui::Ui) {
-        for k in RulerKind::ALL {
-            if ui.selectable_label(self.ui.ruler.kind == k, k.label()).clicked() {
-                self.ui.ruler.kind = k;
+        subtool_list(ui, |ui| {
+            for k in RulerKind::ALL {
+                let glyph = if k == RulerKind::Circle { Glyph::Ellipse } else { Glyph::Ruler };
+                if subtool_row_icon(ui, Some(ToolIcon::Local(glyph)), k.label(), self.ui.ruler.kind == k).clicked() {
+                    self.ui.ruler.kind = k;
+                }
             }
-        }
+        });
     }
 
     /// Panel "Propiedad de herramienta".
     pub(crate) fn ruler_properties(&mut self, ui: &mut egui::Ui) {
-        ui.checkbox(&mut self.doc.rulers.visible, "Mostrar reglas");
-        ui.checkbox(&mut self.doc.rulers.snap, "Ajustar a regla");
-        ui.separator();
+        widgets::check(ui, &mut self.doc.rulers.visible, "Mostrar reglas");
+        widgets::check(ui, &mut self.doc.rulers.snap, "Ajustar a regla");
         let sel = self.doc.rulers.selected.filter(|&i| i < self.doc.rulers.rulers.len());
         if let Some(i) = sel {
             let r = &mut self.doc.rulers.rulers[i];
-            ui.label(egui::RichText::new(r.kind.label()).strong());
-            ui.checkbox(&mut r.enabled, "Activa");
+            widgets::section(ui, r.kind.label());
+            widgets::check(ui, &mut r.enabled, "Activa");
             match r.kind {
                 RulerKind::Symmetry => {
-                    ui.add(egui::Slider::new(&mut r.lines, 2..=16).text("Líneas"));
-                    ui.checkbox(&mut r.mirror, "Simetría de línea");
+                    lines_slider(ui, &mut r.lines);
+                    widgets::check(ui, &mut r.mirror, "Simetría de línea");
                 }
                 RulerKind::Perspective => {
                     let mut n = r.pts.len();
-                    ui.horizontal(|ui| {
-                        ui.label("Puntos de fuga");
-                        for k in 1..=3 {
-                            ui.selectable_value(&mut n, k, k.to_string());
-                        }
-                    });
+                    vp_row(ui, &mut n);
                     if n != r.pts.len() {
                         set_vp_count(r, n);
                     }
-                    ui.checkbox(&mut r.grid, "Rejilla de guías");
+                    widgets::check(ui, &mut r.grid, "Rejilla de guías");
                 }
                 _ => {}
             }
-            if ui.button("Borrar regla  (Supr)").clicked() {
+            if widgets::wide_button(ui, "Borrar regla  (Supr)").clicked() {
                 self.doc.rulers.remove_selected();
             }
         } else {
             let u = &mut self.ui.ruler;
-            ui.label(egui::RichText::new(u.kind.label()).strong());
+            widgets::section(ui, u.kind.label());
             match u.kind {
                 RulerKind::Symmetry => {
-                    ui.add(egui::Slider::new(&mut u.new_lines, 2..=16).text("Líneas"));
-                    ui.checkbox(&mut u.new_mirror, "Simetría de línea");
+                    lines_slider(ui, &mut u.new_lines);
+                    widgets::check(ui, &mut u.new_mirror, "Simetría de línea");
                 }
                 RulerKind::Perspective => {
-                    ui.horizontal(|ui| {
-                        ui.label("Puntos de fuga");
-                        for k in 1..=3 {
-                            ui.selectable_value(&mut u.new_vps, k, k.to_string());
-                        }
-                    });
-                    ui.checkbox(&mut u.new_grid, "Rejilla de guías");
+                    vp_row(ui, &mut u.new_vps);
+                    widgets::check(ui, &mut u.new_grid, "Rejilla de guías");
                 }
                 _ => {}
             }
-            ui.label(egui::RichText::new("Arrastra sobre el lienzo para crear (Mayús: pasos de 45°).").color(pal::TEXT_DIM()));
+            widgets::hint(ui, "Arrastra sobre el lienzo para crear (Mayús: pasos de 45°).");
         }
-        if !self.doc.rulers.rulers.is_empty() && ui.button("Borrar todas las reglas").clicked() {
-            self.doc.rulers.clear();
+        if !self.doc.rulers.rulers.is_empty() {
+            widgets::separator(ui);
+            if widgets::wide_button(ui, "Borrar todas las reglas").clicked() {
+                self.doc.rulers.clear();
+            }
         }
     }
 

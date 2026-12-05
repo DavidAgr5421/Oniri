@@ -50,9 +50,19 @@ impl Document {
 
     /// Variante genérica: `f` recibe el recorte RGBA de la región afectada.
     pub fn apply_filter_with(&mut self, f: impl FnOnce(&mut Vec<u8>, u32, u32)) -> Result<(), &'static str> {
+        self.rewrite_region(StrokeIntent::Modify, f)
+    }
+
+    /// Como `apply_filter_with`, pero para pintar contenido nuevo (relleno de figuras): en un
+    /// frame vacío crea el cel.
+    pub fn paint_region_with(&mut self, f: impl FnOnce(&mut Vec<u8>, u32, u32)) -> Result<(), &'static str> {
+        self.rewrite_region(StrokeIntent::Paint, f)
+    }
+
+    fn rewrite_region(&mut self, intent: StrokeIntent, f: impl FnOnce(&mut Vec<u8>, u32, u32)) -> Result<(), &'static str> {
         let region = self.selection.as_ref().map_or([0, 0, self.width, self.height], |s| s.bounds);
         let (rw, rh) = (region[2] - region[0], region[3] - region[1]);
-        self.begin_stroke()?;
+        self.begin_stroke_for(intent)?;
         let mut crop = vec![0u8; (rw * rh * 4) as usize];
         if let Some(mut c) = self.stroke_canvas() {
             c.for_each_chunk_mut(region, false, &mut |d, stride, ox, oy, a| {
@@ -66,7 +76,7 @@ impl Document {
         }
         f(&mut crop, rw, rh);
         if crop.len() != (rw * rh * 4) as usize {
-            self.end_stroke();
+            self.cancel_stroke();
             return Err("El filtro devolvió un tamaño inválido");
         }
         if let Some(mut c) = self.stroke_canvas() {

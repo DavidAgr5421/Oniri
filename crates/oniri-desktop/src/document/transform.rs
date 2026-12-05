@@ -108,7 +108,7 @@ impl Document {
                 None => content,
             }
         };
-        self.begin_stroke()?;
+        self.begin_stroke_for(StrokeIntent::Modify)?;
         let (rw, rh) = (region[2] - region[0], region[3] - region[1]);
         let mut rgba = vec![0u8; (rw * rh * 4) as usize];
         let sel_mask = self.selection.as_ref().map(|s| s.mask.clone());
@@ -205,16 +205,7 @@ impl Document {
         if self.floating.take().is_none() {
             return;
         }
-        let (w, h) = (self.width, self.height);
-        if let Some(s) = self.stroke.as_mut() {
-            if let Some(surf) = self.layers[s.layer_idx].cel_surface_mut(s.cel, w, h) {
-                for (t, before) in s.backups.iter() {
-                    surf.replace_tile(*t, before.clone());
-                }
-            }
-        }
-        self.end_stroke();
-        self.mark_all_dirty();
+        self.cancel_stroke();
     }
 }
 

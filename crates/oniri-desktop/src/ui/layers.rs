@@ -1,7 +1,6 @@
 //! Panel de capas (derecha). Especificación: crates/oniri-desktop/UI_SPEC.md
 #![allow(unused_imports)]
 use super::prelude::*;
-use super::PanelDim;
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
@@ -115,24 +114,17 @@ fn mini_btn(ui: &mut egui::Ui, icon: Icon, on: bool, tip: &str) -> egui::Respons
     if enabled { resp.on_hover_text(tip) } else { resp.on_disabled_hover_text(tip) }
 }
 
+/// Salta de fila si no cabe otro botón: los `add_enabled_ui` no se ajustan solos y
+/// ensancharían el panel.
+fn wrap_if_full(ui: &mut egui::Ui) {
+    if ui.available_size_before_wrap().x < 22.0 {
+        ui.end_row();
+    }
+}
+
 fn group_sep(ui: &mut egui::Ui) {
     let (r, _) = ui.allocate_exact_size(egui::vec2(7.0, 22.0), egui::Sense::hover());
     ui.painter().line_segment([r.center_top() + egui::vec2(0.0, 4.0), r.center_bottom() - egui::vec2(0.0, 4.0)], egui::Stroke::new(1.0_f32, pal::BORDER()));
-}
-
-/// Icono local de "capas apiladas" para la pestaña.
-fn paint_stack(p: &egui::Painter, c: egui::Pos2, col: egui::Color32) {
-    let st = egui::Stroke::new(1.2_f32, col);
-    for (dy, a) in [(2.5_f32, 1.0_f32), (-0.5, 0.7), (-3.5, 1.0)] {
-        let s = egui::Stroke::new(1.2_f32, col.gamma_multiply(a));
-        let pts = vec![
-            c + egui::vec2(0.0, dy - 3.0),
-            c + egui::vec2(6.0, dy),
-            c + egui::vec2(0.0, dy + 3.0),
-            c + egui::vec2(-6.0, dy),
-        ];
-        p.add(egui::Shape::closed_line(pts, if dy < -1.0 { st } else { s }));
-    }
 }
 
 fn checker(p: &egui::Painter, r: egui::Rect) {
@@ -270,43 +262,15 @@ fn cel_thumb(
 }
 
 impl OniriApp {
-    pub(crate) fn right_panel(&mut self, ctx: &egui::Context) {
-        let frame = egui::Frame::NONE.fill(pal::BG_DOCK()).inner_margin(egui::Margin::ZERO);
-        let lay = &self.appearance.layout;
-        let (id, width, swapped) = (lay.panel_id("layers_panel"), lay.right_panel_width, lay.swap_side_panels);
-        let panel = if swapped { egui::SidePanel::left(id) } else { egui::SidePanel::right(id) };
-        let out = panel
-            .resizable(true)
-            .default_width(width)
-            .width_range(160.0..=600.0)
-            .frame(frame)
-            .show(ctx, |ui| {
-                ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
-                self.layers_tab_header(ui);
-                self.layers_controls(ui);
-                let mut acts: Vec<Act> = Vec::new();
-                self.layers_actions_bar(ui, &mut acts);
-                self.layers_list(ctx, ui, &mut acts);
-                self.layers_apply(acts);
-            });
-        self.sync_panel_size(PanelDim::Layers, out.response.rect.width());
-    }
-
-    fn layers_tab_header(&mut self, ui: &mut egui::Ui) {
-        let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 26.0), egui::Sense::hover());
-        let p = ui.painter();
-        p.rect_filled(rect, 0.0, pal::BG_DEEP());
-        let tab = egui::Rect::from_min_size(rect.min, egui::vec2(78.0, rect.height()));
-        p.rect_filled(tab, 0.0, pal::BG_DOCK());
-        p.rect_filled(egui::Rect::from_min_size(tab.min, egui::vec2(tab.width(), 2.0)), 0.0, pal::ACTIVE_BORDER());
-        paint_stack(p, egui::pos2(tab.min.x + 14.0, tab.center().y + 1.0), pal::TEXT_DIM());
-        p.text(
-            egui::pos2(tab.min.x + 26.0, tab.center().y + 1.0),
-            egui::Align2::LEFT_CENTER,
-            "Capas",
-            egui::FontId::proportional(11.0),
-            pal::TEXT(),
-        );
+    /// Panel "Capas".
+    pub(super) fn layers_panel(&mut self, ui: &mut egui::Ui) {
+        ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
+        self.layers_controls(ui);
+        let mut acts: Vec<Act> = Vec::new();
+        self.layers_actions_bar(ui, &mut acts);
+        let ctx = ui.ctx().clone();
+        self.layers_list(&ctx, ui, &mut acts);
+        self.layers_apply(acts);
     }
 
     fn layers_controls(&mut self, ui: &mut egui::Ui) {
@@ -396,6 +360,7 @@ impl OniriApp {
                 let (has_mask, editing) = (self.doc.active_has_mask(), self.doc.editing_mask());
                 let mask_tip = if has_mask { "Máscara de capa (editar / volver a la capa)" } else { "Añadir máscara de capa (con selección: oculta lo de fuera)" };
                 let can_mask = self.doc.layers.get(active).is_some_and(|l| l.paper.is_none());
+                wrap_if_full(ui);
                 let r = ui.add_enabled_ui(can_mask, |ui| {
                     mini_btn_g(ui, editing, mask_tip, |p, r, c| {
                         let st = egui::Stroke::new(1.3_f32, c);
@@ -408,6 +373,7 @@ impl OniriApp {
                     acts.push(if has_mask { Act::SetEditMask(!editing) } else { Act::MaskAdd });
                 }
                 let anim_active = self.doc.layers.get(active).is_some_and(|l| l.animated);
+                wrap_if_full(ui);
                 let r = ui
                     .add_enabled_ui(anim_active, |ui| mini_btn(ui, Icon::Film, false, "Nuevo cel de animación (en el frame actual)"))
                     .inner;

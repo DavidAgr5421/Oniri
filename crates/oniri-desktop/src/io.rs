@@ -6,11 +6,13 @@
 //! cantidad de ocultación) se guarda igual en `layers/<capa>/mask.bin`; las carpetas no tienen
 //! superficies. Los campos nuevos del manifest (`folder`, `parent`, `expanded`, `mask`,
 //! `mask_enabled`) llevan `#[serde(default)]`, así que los v2 cargan sin cambios.
-//! La v4 solo se escribe cuando la línea de tiempo tiene pre-roll (`start_frame < 1`).
+//! La v4 solo se escribe cuando el rango de reproducción empieza antes del frame 1, y la v5
+//! cuando guarda algo que las apps anteriores perderían: inicio posterior a 1, fin anterior a 1
+//! o un rango de exportación propio (`export_range`).
 //! `doc_meta` (tipo, ppp, modo de color y guías) es opcional y no cambia la versión: se omite
 //! con los valores por defecto y las apps anteriores lo ignoran.
 
-use crate::document::{check_load_size, BlendMode, Cel, DocMeta, Document, FrameRange, Layer};
+use crate::document::{check_load_size, BlendMode, Cel, DocMeta, Document, FrameRange, Layer, Ranges, MAX_FRAME, MIN_START_FRAME};
 use crate::tiles::{TiledSurface, TILE_BYTES};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -24,8 +26,8 @@ const FORMAT: &str = "oniri-desktop";
 const VERSION: u32 = 3;
 /// Versión con pre-roll: las apps anteriores la rechazan en vez de perder los frames <= 0.
 const VERSION_PREROLL: u32 = 4;
-/// Tope del último frame admitido al cargar.
-const MAX_END_FRAME: i32 = 1_000_000;
+/// Versión con rangos que las apps anteriores recortarían o ignorarían.
+const VERSION_RANGES: u32 = 5;
 
 fn default_true() -> bool {
     true
@@ -83,10 +85,14 @@ struct Manifest {
     width: u32,
     height: u32,
     fps: u32,
+    /// Inicio del rango de reproducción.
     #[serde(default = "default_start_frame")]
     start_frame: i32,
-    /// Último frame de la línea de tiempo.
+    /// Fin del rango de reproducción.
     total_frames: i32,
+    /// Rango de exportación propio (inicio, fin); ausente = el de reproducción.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    export_range: Option<(i32, i32)>,
     frame: i32,
     active: usize,
     layers: Vec<LayerMeta>,
@@ -184,21 +190,39 @@ pub fn content_fingerprint(doc: &Document, fps: u32, range: FrameRange) -> Vec<u
         // La superficie estática se crea al empezar un trazo, aunque no llegue a pintar.
         l.has_static = false;
     }
-    serde_json::to_vec(&(doc.width, doc.height, fps, range.start, range.end, doc.meta(), layers)).unwrap_or_default()
+    let export = export_pair(doc);
+    serde_json::to_vec(&(doc.width, doc.height, fps, range.start, range.end, export, doc.meta(), layers)).unwrap_or_default()
 }
 
-/// Guarda el proyecto. Devuelve los milisegundos empleados.
+fn export_pair(doc: &Document) -> Option<(i32, i32)> {
+    doc.ranges().export.map(|r| (r.start, r.end))
+}
+
+/// Versión mínima del formato que conserva estos rangos.
+fn format_version(range: FrameRange, export: Option<(i32, i32)>) -> u32 {
+    if range.start > 1 || range.end < 1 || export.is_some() {
+        VERSION_RANGES
+    } else if range.start < 1 {
+        VERSION_PREROLL
+    } else {
+        VERSION
+    }
+}
+
+/// Guarda el proyecto con `range` como rango de reproducción (el de exportación se toma del
+/// documento). Devuelve los milisegundos empleados.
 pub fn save_project(path: &Path, doc: &Document, fps: u32, range: FrameRange) -> Result<f32, String> {
     let t0 = Instant::now();
     let layers = layer_metas(doc);
     let manifest = Manifest {
         format: FORMAT.into(),
-        version: if range.start < 1 { VERSION_PREROLL } else { VERSION },
+        version: format_version(range, export_pair(doc)),
         width: doc.width,
         height: doc.height,
         fps,
         start_frame: range.start,
         total_frames: range.end,
+        export_range: export_pair(doc),
         frame: doc.frame,
         active: doc.active,
         layers,
@@ -253,7 +277,8 @@ fn read_entry<R: Read + std::io::Seek>(zip: &mut ZipArchive<R>, name: &str) -> R
     Ok(v)
 }
 
-/// Carga un proyecto. Devuelve (documento, fps, rango de frames, ms).
+/// Carga un proyecto. Devuelve (documento, fps, rango de reproducción, ms); el documento sale con
+/// sus rangos ya puestos.
 pub fn load_project(path: &Path) -> Result<(Document, u32, FrameRange, f32), String> {
     let t0 = Instant::now();
     let file = std::fs::File::open(path).map_err(err("abrir"))?;
@@ -262,7 +287,7 @@ pub fn load_project(path: &Path) -> Result<(Document, u32, FrameRange, f32), Str
     if m.format != FORMAT {
         return Err("no es un proyecto de Oniri".into());
     }
-    if m.version > VERSION_PREROLL {
+    if m.version > VERSION_RANGES {
         return Err(format!("versión {} no soportada", m.version));
     }
     check_load_size(m.width, m.height).map_err(|e| format!("tamaño de documento inválido: {e}"))?;
@@ -308,8 +333,15 @@ pub fn load_project(path: &Path) -> Result<(Document, u32, FrameRange, f32), Str
         }
         layers.push(l);
     }
-    let range = FrameRange::new(m.start_frame, m.total_frames.min(MAX_END_FRAME));
-    let mut doc = Document::from_layers(m.width, m.height, layers, m.active, m.frame.clamp(range.start, range.end));
+    // Antes de la v5 el inicio no pasaba de 1 ni el fin bajaba de 1.
+    let range = if m.version < VERSION_RANGES {
+        FrameRange::new(m.start_frame.min(1), m.total_frames.max(1))
+    } else {
+        FrameRange::new(m.start_frame, m.total_frames)
+    };
+    let export = m.export_range.map(|(a, b)| FrameRange::new(a, b));
+    let mut doc = Document::from_layers(m.width, m.height, layers, m.active, m.frame.clamp(MIN_START_FRAME, MAX_FRAME));
+    doc.init_ranges(Ranges { playback: range, export });
     if let Some(v) = &m.doc_meta {
         doc.set_meta(DocMeta::from_json(v));
     }
@@ -650,8 +682,9 @@ mod tests {
         let q = dir.join("v3.oniri");
         save_project(&q, &doc, 24, FrameRange::new(1, 10)).unwrap();
         assert_eq!(manifest_json(&q)["version"], 3);
+        // El cabezal puede quedar fuera del rango de reproducción.
         let (d3, ..) = load_project(&q).unwrap();
-        assert_eq!(d3.frame, 1);
+        assert_eq!(d3.frame, -3);
         assert_eq!(d3.layers[1].exposure, doc.layers[1].exposure);
         // Archivo antiguo: v2 sin `start_frame`.
         let old = dir.join("old.oniri");
@@ -668,9 +701,61 @@ mod tests {
             v["frame"] = serde_json::json!(500);
         });
         let (d4, _, range, _) = load_project(&bad).unwrap();
-        assert_eq!((range.start, d4.frame), (crate::document::MIN_START_FRAME, 10));
-        rewrite_manifest(&p, &bad, |v| v["version"] = serde_json::json!(5));
+        assert_eq!((range.start, d4.frame), (crate::document::MIN_START_FRAME, 500));
+        rewrite_manifest(&p, &bad, |v| v["version"] = serde_json::json!(6));
         assert!(load_project(&bad).is_err());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn ranges_roundtrip_bumps_version_only_when_needed() {
+        let mut doc = sample_doc(128, 64);
+        doc.layers[1].exposure.insert(-7, Some(2));
+        let dir = std::env::temp_dir().join(format!("oniri_ranges_test_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("r.oniri");
+        let cases = [
+            (FrameRange::new(1, 24), None, 3),
+            (FrameRange::new(-5, 24), None, 4),
+            (FrameRange::new(8, 20), None, 5),
+            (FrameRange::new(-20, -4), None, 5),
+            (FrameRange::new(1, 24), Some(FrameRange::new(-7, 3)), 5),
+        ];
+        for (playback, export, version) in cases {
+            doc.init_ranges(Ranges { playback, export });
+            save_project(&p, &doc, 24, playback).unwrap();
+            let m = manifest_json(&p);
+            assert_eq!(m["version"], version, "{playback:?} {export:?}");
+            assert_eq!(m.get("export_range").is_some(), export.is_some());
+            let (d, _, range, _) = load_project(&p).unwrap();
+            assert_eq!((range, d.ranges()), (playback, Ranges { playback, export }));
+            // El contenido fuera del rango se conserva.
+            assert_eq!(d.layers[1].exposure, doc.layers[1].exposure);
+            assert!(!d.can_undo());
+        }
+        // Archivos v3 / v4: se leen con los límites de entonces (inicio <= 1, fin >= 1).
+        let old = dir.join("old.oniri");
+        for version in [3, 4] {
+            rewrite_manifest(&p, &old, |v| {
+                v["version"] = serde_json::json!(version);
+                v["start_frame"] = serde_json::json!(7);
+                v["total_frames"] = serde_json::json!(0);
+                v.as_object_mut().unwrap().remove("export_range");
+            });
+            let (d, _, range, _) = load_project(&old).unwrap();
+            assert_eq!((range, d.ranges().export), (FrameRange::new(1, 1), None));
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn export_uses_the_export_range() {
+        let mut doc = sample_doc(128, 64);
+        doc.init_ranges(Ranges { playback: FrameRange::new(1, 12), export: Some(FrameRange::new(-2, 1)) });
+        let dir = std::env::temp_dir().join(format!("oniri_exp_range_{}", std::process::id()));
+        let range = doc.export_range();
+        export_png_sequence(&dir, "e", &mut doc, range).unwrap();
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 4);
         std::fs::remove_dir_all(&dir).ok();
     }
 

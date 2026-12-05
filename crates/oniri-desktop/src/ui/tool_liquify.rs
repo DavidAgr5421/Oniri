@@ -1,9 +1,12 @@
 //! Herramienta Licuar (ToolMode::Liquify): deformación local estilo CSP (Empujar, Expandir,
 //! Contraer, Girar, Empujar izq/der, Restaurar). La lógica de píxeles vive en `document/liquify.rs`;
 //! aquí solo hay entrada, cursor y paneles.
+use super::rail::{Glyph, ToolIcon};
+use super::subtool_cfg::{subtool_list, subtool_row_icon};
+use super::widgets;
 use super::prelude::*;
 use crate::document::LiquifyMode;
-use egui::{Color32, Pos2, Sense, Stroke, Vec2};
+use egui::{Color32, Pos2, Stroke};
 
 pub(crate) struct LiquifyUi {
     mode: LiquifyMode,
@@ -58,28 +61,6 @@ impl LiquifyUi {
     fn spacing(&self) -> f32 {
         (self.radius() * (0.5 - 0.45 * self.density / 100.0)).max(1.0)
     }
-}
-
-fn subtool_row(ui: &mut egui::Ui, name: &str, active: bool) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 26.0), Sense::click());
-    let p = ui.painter();
-    let (bg, border) = if active {
-        (pal::ACTIVE_FILL(), pal::ACTIVE_BORDER())
-    } else if resp.hovered() {
-        (pal::BG_HOVER(), pal::BORDER())
-    } else {
-        (Color32::TRANSPARENT, Color32::TRANSPARENT)
-    };
-    p.rect_filled(rect, 4.0, bg);
-    p.rect_stroke(rect, 4.0, Stroke::new(1.0_f32, border), egui::StrokeKind::Inside);
-    p.text(
-        Pos2::new(rect.left() + 10.0, rect.center().y),
-        egui::Align2::LEFT_CENTER,
-        name,
-        egui::FontId::proportional(11.5),
-        if active { pal::TEXT() } else { pal::TEXT_DIM() },
-    );
-    resp
 }
 
 impl OniriApp {
@@ -195,10 +176,9 @@ impl OniriApp {
 
     /// Panel "Subherramientas".
     pub(crate) fn liquify_subtools(&mut self, ui: &mut egui::Ui) {
-        egui::Frame::NONE.inner_margin(egui::Margin::symmetric(6, 6)).show(ui, |ui| {
-            ui.spacing_mut().item_spacing = Vec2::new(0.0, 3.0);
+        subtool_list(ui, |ui| {
             for m in LiquifyMode::ALL {
-                if subtool_row(ui, m.name(), self.ui.liquify.mode == m).clicked() {
+                if subtool_row_icon(ui, Some(ToolIcon::Local(Glyph::Liquify)), m.name(), self.ui.liquify.mode == m).clicked() {
                     self.ui.liquify.mode = m;
                 }
             }
@@ -208,27 +188,16 @@ impl OniriApp {
     /// Panel "Propiedad de herramienta".
     pub(crate) fn liquify_properties(&mut self, ui: &mut egui::Ui) {
         let l = &mut self.ui.liquify;
-        egui::Grid::new("liq_props").num_columns(2).spacing([8.0, 4.0]).show(ui, |ui| {
-            ui.label("Tamaño");
-            ui.add(egui::Slider::new(&mut l.size, 5.0..=500.0).logarithmic(true));
-            ui.end_row();
-            ui.label("Intensidad");
-            ui.add(egui::Slider::new(&mut l.strength, 1.0..=100.0));
-            ui.end_row();
-            ui.label("Densidad");
-            ui.add(egui::Slider::new(&mut l.density, 0.0..=100.0));
-            ui.end_row();
-            ui.label("Estabilización");
-            ui.add(egui::Slider::new(&mut l.stab, 0..=10));
-            ui.end_row();
-        });
-        ui.checkbox(&mut l.pressure, "Presión del lápiz afecta la intensidad");
-        ui.add_space(4.0);
-        ui.label(
-            egui::RichText::new(format!("{}  ·  último paso {:.1} ms", l.mode.name(), l.last_ms))
-                .color(pal::TEXT_DIM())
-                .size(11.0),
-        );
+        widgets::num_slider_log(ui, "Tamaño", &mut l.size, 5.0..=500.0, " px", 0);
+        widgets::num_slider(ui, "Intensidad", &mut l.strength, 1.0..=100.0, " %", 0);
+        widgets::num_slider(ui, "Densidad", &mut l.density, 0.0..=100.0, " %", 0);
+        let mut stab = l.stab as i32;
+        if widgets::int_slider(ui, "Estabilización", &mut stab, 0..=10, "").changed() {
+            l.stab = stab.clamp(0, 10) as u32;
+        }
+        widgets::check(ui, &mut l.pressure, "Presión del lápiz afecta la intensidad");
+        widgets::separator(ui);
+        widgets::hint(ui, &format!("{}  ·  último paso {:.1} ms", l.mode.name(), l.last_ms));
     }
 
     /// Atajos propios (se llama cada frame si no se está escribiendo).

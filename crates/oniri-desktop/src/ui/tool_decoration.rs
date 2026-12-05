@@ -2,12 +2,15 @@
 //! `brush_engine/decoration.rs`) y el generador de líneas de efecto (Capa › Nueva capa de líneas de
 //! efecto…, lógica en `document/effect_lines.rs`) con vista previa en vivo sobre el lienzo.
 use super::prelude::*;
-use crate::brush_engine::decoration::{DecoCategory, DecoPreset};
+use super::widgets;
+use crate::brush_engine::decoration::DecoCategory;
 use crate::document::effect_lines::{EffectKind, EffectParams};
-use egui::{Color32, Pos2, Sense, Stroke, Vec2};
+use egui::{Color32, Pos2, Stroke, Vec2};
 
 /// Lado mayor (px) de la vista previa de las líneas de efecto.
 const PREVIEW_MAX: f32 = 640.0;
+/// Ancho del diálogo de líneas de efecto.
+const DIALOG_W: f32 = 320.0;
 
 #[derive(Default)]
 pub(crate) struct EffectDialog {
@@ -31,21 +34,17 @@ impl DecorationUi {
     }
 }
 
-/// Fichas de subcategoría (Efecto / Fondo / Ropa / Trama y arena / Línea decorativa).
+/// Botonera de subcategoría (Todas / Efecto / Fondo / Ropa / Trama y arena / Línea decorativa).
 pub(super) fn category_bar(ui: &mut egui::Ui, cur: &mut Option<DecoCategory>) {
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = Vec2::new(3.0, 3.0);
-        ui.add_space(4.0);
-        if ui.selectable_label(cur.is_none(), "Todas").clicked() {
-            *cur = None;
-        }
-        for c in DecoCategory::ALL {
-            if ui.selectable_label(*cur == Some(c), c.name()).clicked() {
-                *cur = Some(c);
-            }
+    let names: Vec<&str> = std::iter::once("Todas").chain(DecoCategory::ALL.iter().map(|c| c.name())).collect();
+    // El índice 0 es "Todas" (sin filtro).
+    let selected = cur.and_then(|c| DecoCategory::ALL.iter().position(|x| *x == c)).map_or(0, |i| i + 1);
+    egui::Frame::NONE.inner_margin(egui::Margin::symmetric(4, 3)).show(ui, |ui| {
+        if let Some(i) = widgets::segmented(ui, &names, selected) {
+            *cur = i.checked_sub(1).map(|i| DecoCategory::ALL[i]);
         }
     });
-    ui.add_space(2.0);
+    widgets::separator(ui);
 }
 
 fn sig_of(p: &EffectParams, w: u32, h: u32) -> u64 {
@@ -57,20 +56,6 @@ fn sig_of(p: &EffectParams, w: u32, h: u32) -> u64 {
 }
 
 impl OniriApp {
-    /// ¿El pincel activo es de la categoría Decoración?
-    pub(crate) fn is_decoration_preset(&self) -> bool {
-        matches!(self.brush_settings.preset, BrushPreset::Deco(_))
-    }
-
-    /// Botón "D" del riel: pincel de decoración y pestaña "Decor." del dock.
-    pub(crate) fn select_decoration(&mut self) {
-        if !self.is_decoration_preset() {
-            self.brush_settings = BrushSettings::from_preset(BrushPreset::Deco(DecoPreset::Sparkles));
-        }
-        self.tool_mode = ToolMode::Brush;
-        self.ui.dock.group = 8;
-    }
-
     /// Entrada del menú Capa.
     pub(crate) fn menu_effect_lines(&mut self, ui: &mut egui::Ui) {
         if ui.add(egui::Button::new("Nueva capa de líneas de efecto…")).clicked() {
@@ -161,80 +146,17 @@ impl OniriApp {
         let (w, h) = (self.doc.width, self.doc.height);
         let Some(mut p) = self.ui.decoration.fx.params.clone() else { return };
         let (mut apply, mut cancel) = (false, false);
+        let max_h = (ctx.screen_rect().height() - 200.0).max(120.0);
         egui::Window::new("Líneas de efecto").collapsible(false).resizable(false).default_pos([260.0, 90.0]).show(ctx, |ui| {
-            ui.set_min_width(250.0);
-            ui.horizontal(|ui| {
-                ui.label("Tipo");
-                let mut kind = p.kind;
-                egui::ComboBox::from_id_salt("fx_kind").selected_text(kind.name()).show_ui(ui, |ui| {
-                    for k in EffectKind::ALL {
-                        ui.selectable_value(&mut kind, k, k.name());
-                    }
-                });
-                if kind != p.kind {
-                    let keep = (p.center, p.color, p.seed, p.opacity);
-                    p = EffectParams::default_for(kind, w, h);
-                    (p.center, p.color, p.seed, p.opacity) = keep;
-                }
-            });
-            ui.add(egui::Slider::new(&mut p.count, 4..=800).text("Cantidad"));
-            ui.add(egui::Slider::new(&mut p.width, 0.5..=60.0).logarithmic(true).text(if p.kind == EffectKind::Flash { "Anchura de base ×" } else { "Grosor (px)" }));
-            if p.kind != EffectKind::Flash {
-                ui.add(egui::Slider::new(&mut p.width_jitter, 0.0..=1.0).text("Variación de grosor"));
-                ui.add(egui::Slider::new(&mut p.taper_start, 0.0..=1.0).text("Afilado inicio"));
-                ui.add(egui::Slider::new(&mut p.taper_end, 0.0..=1.0).text("Afilado final"));
+            ui.set_width(DIALOG_W);
+            ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+            egui::ScrollArea::vertical().id_salt("fx_scroll").max_height(max_h).auto_shrink([false, true]).show(ui, |ui| effect_controls(ui, &mut p, w, h));
+            widgets::separator(ui);
+            match widgets::button_row(ui, &[("Crear capa", true), ("Cancelar", true)]) {
+                Some(0) => apply = true,
+                Some(_) => cancel = true,
+                None => {}
             }
-            match p.kind {
-                EffectKind::Focus => {
-                    ui.add(egui::Slider::new(&mut p.reach, 100.0..=4000.0).text("Longitud"));
-                    ui.add(egui::Slider::new(&mut p.length_jitter, 0.0..=1.0).text("Variación de longitud"));
-                    ui.add(egui::Slider::new(&mut p.inner_rx, 0.0..=(w as f32)).text("Elipse interior X"));
-                    ui.add(egui::Slider::new(&mut p.inner_ry, 0.0..=(h as f32)).text("Elipse interior Y"));
-                    ui.add(egui::Slider::new(&mut p.angle_jitter, 0.0..=1.0).text("Irregularidad"));
-                    ui.add(egui::Slider::new(&mut p.group, 1..=12).text("Tamaño de grupo"));
-                    ui.add(egui::Slider::new(&mut p.gap, 0.0..=0.9).text("Hueco entre grupos"));
-                }
-                EffectKind::Speed => {
-                    ui.add(egui::Slider::new(&mut p.angle, -180.0..=180.0).text("Ángulo (°)"));
-                    ui.add(egui::Slider::new(&mut p.len_min, 10.0..=4000.0).logarithmic(true).text("Longitud mín."));
-                    ui.add(egui::Slider::new(&mut p.len_max, 10.0..=4000.0).logarithmic(true).text("Longitud máx."));
-                    ui.add(egui::Slider::new(&mut p.inner_rx, 0.0..=(w as f32)).text("Zona libre X"));
-                    ui.add(egui::Slider::new(&mut p.inner_ry, 0.0..=(h as f32)).text("Zona libre Y"));
-                }
-                EffectKind::Flash => {
-                    ui.add(egui::Slider::new(&mut p.reach, 50.0..=4000.0).text("Alcance"));
-                    ui.add(egui::Slider::new(&mut p.length_jitter, 0.0..=1.0).text("Variación de longitud"));
-                    ui.add(egui::Slider::new(&mut p.inner_rx, 5.0..=(w as f32)).text("Círculo interior X"));
-                    ui.add(egui::Slider::new(&mut p.inner_ry, 5.0..=(h as f32)).text("Círculo interior Y"));
-                    ui.add(egui::Slider::new(&mut p.jag, 0.0..=1.0).text("Dentado"));
-                    ui.add(egui::Slider::new(&mut p.angle_jitter, 0.0..=1.0).text("Irregularidad"));
-                    ui.checkbox(&mut p.fill_center, "Rellenar el centro");
-                }
-            }
-            ui.horizontal(|ui| {
-                ui.label("Color");
-                ui.color_edit_button_srgb(&mut p.color);
-                if ui.small_button("Negro").clicked() {
-                    p.color = [0, 0, 0];
-                }
-                if ui.small_button("Blanco").clicked() {
-                    p.color = [255, 255, 255];
-                }
-                ui.add(egui::Slider::new(&mut p.opacity, 0.05..=1.0).text("Opac."));
-            });
-            ui.horizontal(|ui| {
-                ui.label("Semilla");
-                ui.add(egui::DragValue::new(&mut p.seed));
-                if ui.button("Aleatoria").clicked() {
-                    p.seed = p.seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                }
-            });
-            ui.label(egui::RichText::new("Clic o arrastre en el lienzo: mover el centro").size(11.0).color(pal::TEXT_DIM()));
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                apply = ui.button("Crear capa").clicked();
-                cancel = ui.button("Cancelar").clicked();
-            });
         });
         if apply {
             let t0 = std::time::Instant::now();
@@ -248,6 +170,111 @@ impl OniriApp {
         } else {
             self.ui.decoration.fx.params = Some(p);
         }
-        let _ = Sense::hover();
+    }
+}
+
+fn int_u32(ui: &mut egui::Ui, label: &str, v: &mut u32, range: std::ops::RangeInclusive<i32>) {
+    let mut n = *v as i32;
+    if widgets::int_slider(ui, label, &mut n, range, "").changed() {
+        *v = n.max(0) as u32;
+    }
+}
+
+/// Controles del generador de líneas de efecto.
+fn effect_controls(ui: &mut egui::Ui, p: &mut EffectParams, w: u32, h: u32) {
+    use widgets::{num_slider, num_slider_log};
+    let mut kind = p.kind;
+    widgets::select(ui, "Tipo", "fx_kind", p.kind.name(), |ui| {
+        for k in EffectKind::ALL {
+            ui.selectable_value(&mut kind, k, k.name());
+        }
+    });
+    if kind != p.kind {
+        let keep = (p.center, p.color, p.seed, p.opacity);
+        *p = EffectParams::default_for(kind, w, h);
+        (p.center, p.color, p.seed, p.opacity) = keep;
+    }
+    widgets::section(ui, "Líneas");
+    int_u32(ui, "Cantidad", &mut p.count, 4..=800);
+    num_slider_log(ui, if p.kind == EffectKind::Flash { "Base ×" } else { "Grosor" }, &mut p.width, 0.5..=60.0, if p.kind == EffectKind::Flash { "" } else { " px" }, 1);
+    if p.kind != EffectKind::Flash {
+        num_slider(ui, "Var. de grosor", &mut p.width_jitter, 0.0..=1.0, "", 2);
+        num_slider(ui, "Afilado inicio", &mut p.taper_start, 0.0..=1.0, "", 2);
+        num_slider(ui, "Afilado final", &mut p.taper_end, 0.0..=1.0, "", 2);
+    }
+    widgets::section(ui, "Forma");
+    match p.kind {
+        EffectKind::Focus => {
+            num_slider(ui, "Longitud", &mut p.reach, 100.0..=4000.0, " px", 0);
+            num_slider(ui, "Var. de longitud", &mut p.length_jitter, 0.0..=1.0, "", 2);
+            num_slider(ui, "Elipse interior X", &mut p.inner_rx, 0.0..=(w as f32), " px", 0);
+            num_slider(ui, "Elipse interior Y", &mut p.inner_ry, 0.0..=(h as f32), " px", 0);
+            num_slider(ui, "Irregularidad", &mut p.angle_jitter, 0.0..=1.0, "", 2);
+            int_u32(ui, "Tam. de grupo", &mut p.group, 1..=12);
+            num_slider(ui, "Hueco de grupos", &mut p.gap, 0.0..=0.9, "", 2);
+        }
+        EffectKind::Speed => {
+            num_slider(ui, "Ángulo", &mut p.angle, -180.0..=180.0, "°", 0);
+            num_slider_log(ui, "Longitud mín.", &mut p.len_min, 10.0..=4000.0, " px", 0);
+            num_slider_log(ui, "Longitud máx.", &mut p.len_max, 10.0..=4000.0, " px", 0);
+            num_slider(ui, "Zona libre X", &mut p.inner_rx, 0.0..=(w as f32), " px", 0);
+            num_slider(ui, "Zona libre Y", &mut p.inner_ry, 0.0..=(h as f32), " px", 0);
+        }
+        EffectKind::Flash => {
+            num_slider(ui, "Alcance", &mut p.reach, 50.0..=4000.0, " px", 0);
+            num_slider(ui, "Var. de longitud", &mut p.length_jitter, 0.0..=1.0, "", 2);
+            num_slider(ui, "Círculo int. X", &mut p.inner_rx, 5.0..=(w as f32), " px", 0);
+            num_slider(ui, "Círculo int. Y", &mut p.inner_ry, 5.0..=(h as f32), " px", 0);
+            num_slider(ui, "Dentado", &mut p.jag, 0.0..=1.0, "", 2);
+            num_slider(ui, "Irregularidad", &mut p.angle_jitter, 0.0..=1.0, "", 2);
+            widgets::check(ui, &mut p.fill_center, "Rellenar el centro");
+        }
+    }
+    widgets::section(ui, "Color");
+    widgets::field(ui, "Color", |ui| {
+        ui.color_edit_button_srgb(&mut p.color);
+        match widgets::button_row(ui, &[("Negro", true), ("Blanco", true)]) {
+            Some(0) => p.color = [0, 0, 0],
+            Some(_) => p.color = [255, 255, 255],
+            None => {}
+        }
+    });
+    num_slider(ui, "Opacidad", &mut p.opacity, 0.05..=1.0, "", 2);
+    widgets::field(ui, "Semilla", |ui| {
+        ui.add(egui::DragValue::new(&mut p.seed));
+        if widgets::wide_button(ui, "Aleatoria").clicked() {
+            p.seed = p.seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        }
+    });
+    widgets::hint(ui, "Clic o arrastre en el lienzo: mover el centro");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn effect_dialog_draws_every_kind_without_changing_params() {
+        let ctx = egui::Context::default();
+        for kind in EffectKind::ALL {
+            let mut p = EffectParams::default_for(kind, 800, 600);
+            let before = format!("{p:?}");
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| effect_controls(ui, &mut p, 800, 600));
+            });
+            assert_eq!(before, format!("{p:?}"), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn category_bar_keeps_selection_without_input() {
+        let ctx = egui::Context::default();
+        for start in std::iter::once(None).chain(DecoCategory::ALL.map(Some)) {
+            let mut cur = start;
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| category_bar(ui, &mut cur));
+            });
+            assert!(cur == start);
+        }
     }
 }

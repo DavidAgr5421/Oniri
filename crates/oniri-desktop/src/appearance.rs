@@ -287,57 +287,23 @@ pub struct Layout {
     pub window_radius: u8,
     pub border_width: f32,
     pub shadows: bool,
-    pub left_dock_width: f32,
-    pub right_panel_width: f32,
-    pub timeline_height: f32,
-    /// Intercambia el panel de herramientas/color con el de capas.
-    pub swap_side_panels: bool,
-    /// Riel de herramientas a la derecha.
-    pub rail_on_right: bool,
-    pub show_command_bar: bool,
-    pub show_status_bar: bool,
-    pub show_left_dock: bool,
-    pub show_layers: bool,
-    pub show_timeline: bool,
     pub show_watermark: bool,
     /// Barra de título integrada: sin barra del sistema, la barra de menús ocupa su lugar
     /// (arrastre, doble clic para maximizar y botones de ventana), como Clip Studio.
     pub custom_title_bar: bool,
-    /// Se incrementa cuando el usuario fija tamaños desde el editor, para que
-    /// los paneles redimensionables vuelvan a tomar el tamaño indicado.
-    #[serde(skip)]
-    pub generation: u32,
 }
 
 impl Default for Layout {
     fn default() -> Self {
         Layout {
             density: 1.0,
-            corner_radius: 7,
-            window_radius: 12,
+            corner_radius: 3,
+            window_radius: 6,
             border_width: 1.0,
             shadows: true,
-            left_dock_width: 250.0,
-            right_panel_width: 250.0,
-            timeline_height: 190.0,
-            swap_side_panels: false,
-            rail_on_right: false,
-            show_command_bar: true,
-            show_status_bar: true,
-            show_left_dock: true,
-            show_layers: true,
-            show_timeline: true,
             show_watermark: true,
             custom_title_bar: true,
-            generation: 0,
         }
-    }
-}
-
-impl Layout {
-    /// Id de panel que cambia con `generation` (reinicia el ancho guardado por egui).
-    pub fn panel_id(&self, base: &str) -> egui::Id {
-        egui::Id::new((base, self.generation))
     }
 }
 
@@ -354,11 +320,17 @@ pub struct Appearance {
     pub colors: Colors,
     pub fonts: Fonts,
     pub layout: Layout,
+    /// Revisión de las formas por defecto; los archivos sin el campo se migran al cargar.
+    #[serde(default)]
+    pub style_rev: u8,
 }
+
+/// 1: controles rectos (radio 3 / 6) en lugar de redondeados (7 / 12).
+const STYLE_REV: u8 = 1;
 
 impl Default for Appearance {
     fn default() -> Self {
-        Appearance { name: "Índigo".into(), seeds: Seeds::default(), colors: INDIGO, fonts: Fonts::default(), layout: Layout::default() }
+        Appearance { name: "Índigo".into(), seeds: Seeds::default(), colors: INDIGO, fonts: Fonts::default(), layout: Layout::default(), style_rev: STYLE_REV }
     }
 }
 
@@ -411,6 +383,7 @@ impl Appearance {
         let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
         let mut a: Appearance = serde_json::from_str(&text).map_err(|e| e.to_string())?;
         a.sanitize();
+        a.migrate();
         Ok(a)
     }
 
@@ -426,6 +399,17 @@ impl Appearance {
         std::fs::write(path, json).map_err(|e| e.to_string())
     }
 
+    /// Quien conserve las formas redondeadas de fábrica anteriores pasa a las nuevas.
+    fn migrate(&mut self) {
+        if self.style_rev < STYLE_REV {
+            if self.layout.corner_radius == 7 && self.layout.window_radius == 12 {
+                self.layout.corner_radius = 3;
+                self.layout.window_radius = 6;
+            }
+            self.style_rev = STYLE_REV;
+        }
+    }
+
     /// Acota valores fuera de rango (archivos editados a mano).
     pub fn sanitize(&mut self) {
         let f = &mut self.fonts;
@@ -439,8 +423,5 @@ impl Appearance {
         l.corner_radius = l.corner_radius.min(20);
         l.window_radius = l.window_radius.min(28);
         l.border_width = l.border_width.clamp(0.0, 3.0);
-        l.left_dock_width = l.left_dock_width.clamp(160.0, 600.0);
-        l.right_panel_width = l.right_panel_width.clamp(160.0, 600.0);
-        l.timeline_height = l.timeline_height.clamp(90.0, 600.0);
     }
 }

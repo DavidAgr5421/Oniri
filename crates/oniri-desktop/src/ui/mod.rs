@@ -7,6 +7,7 @@ mod appearance_ui;
 mod canvas_ui;
 mod color;
 mod dock;
+mod dock_area;
 mod edit_menu;
 mod filters;
 mod guides;
@@ -28,8 +29,12 @@ mod new_doc;
 mod pen_settings;
 mod rail;
 mod session;
+mod subtool_cfg;
+mod tool_memory;
 mod timeline;
 mod titlebar;
+mod widgets;
+mod workspace_ui;
 
 /// Estado de interfaz agrupado por panel (cada panel es dueño de su struct).
 #[derive(Default)]
@@ -59,9 +64,22 @@ pub(crate) struct UiState {
     pub keys: keys_ui::KeysUi,
     pub session: session::SessionUi,
     pub new_doc: new_doc::NewDocUi,
+    pub tools: tool_memory::ToolMemory,
+    pub subtool: subtool_cfg::SubtoolUi,
+    pub panels: dock_area::PanelsUi,
+    pub workspace: workspace_ui::WorkspaceUi,
+    /// Dónde se guardan las preferencias de animación (`None` en tests y benchmark).
+    pub anim_prefs: Option<std::path::PathBuf>,
 }
 
-pub(crate) use appearance_ui::PanelDim;
+impl UiState {
+    /// ¿La subherramienta de Difuminar activa solo altera lo ya dibujado (no aporta tinta)?
+    pub(crate) fn blend_only_alters(&self) -> bool {
+        self.blend.only_alters()
+    }
+}
+
+pub(crate) use tool_memory::ToolMemory;
 
 pub(crate) mod prelude {
     #![allow(unused_imports)]

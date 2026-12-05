@@ -1,5 +1,9 @@
 //! Figura (U): línea, rectángulo, elipse, polilínea, polígono; y Rotar vista (R).
 #![allow(unused_imports, unused_variables)]
+use super::rail::{Glyph, ToolIcon};
+use super::subtool_cfg::{gear_button, row_background, subtool_list, subtool_row_icon, ROW_H};
+use super::tool_transform::drag_row;
+use super::widgets;
 use super::prelude::*;
 use crate::document::SelectMode;
 use egui::{Color32, Pos2, Sense, Stroke, Vec2};
@@ -289,6 +293,43 @@ fn is_closed(sub: ShapeSub) -> bool {
     matches!(sub, ShapeSub::Rect | ShapeSub::Ellipse | ShapeSub::Polygon)
 }
 
+/// Como `subtool_row_icon`, con un icono de líneas propio (coordenadas -1..1) para las formas sin
+/// glifo en el riel.
+pub(super) fn line_icon_row(ui: &mut egui::Ui, name: &str, active: bool, paths: &[&[(f32, f32)]]) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), ROW_H), Sense::click());
+    let enabled = ui.is_enabled();
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, enabled, active, name));
+    let p = ui.painter();
+    row_background(p, rect, active, resp.hovered());
+    let fg = if active { pal::TEXT() } else { pal::TEXT_DIM() };
+    let c = Pos2::new(rect.left() + 16.0, rect.center().y);
+    for path in paths {
+        p.add(egui::Shape::line(path.iter().map(|&(x, y)| c + Vec2::new(x, y) * 6.3).collect(), Stroke::new(1.4_f32, fg)));
+    }
+    p.text(Pos2::new(rect.left() + 30.0, c.y), egui::Align2::LEFT_CENTER, name, egui::FontId::proportional(11.5), pal::TEXT());
+    if active {
+        gear_button(ui, rect, resp.id);
+    }
+    resp
+}
+
+/// Icono de lista de las figuras sin glifo en el riel.
+fn shape_icon(sub: ShapeSub) -> &'static [&'static [(f32, f32)]] {
+    match sub {
+        ShapeSub::Line => &[&[(-0.85, 0.85), (0.85, -0.85)]],
+        ShapeSub::Rect => &[&[(-0.9, -0.7), (0.9, -0.7), (0.9, 0.7), (-0.9, 0.7), (-0.9, -0.7)]],
+        ShapeSub::Polygon => &[&[(0.0, -0.95), (0.85, -0.48), (0.85, 0.48), (0.0, 0.95), (-0.85, 0.48), (-0.85, -0.48), (0.0, -0.95)]],
+        ShapeSub::Curve => &[&[(-0.9, 0.65), (-0.65, -0.05), (-0.35, -0.45), (0.0, -0.6), (0.35, -0.45), (0.65, -0.05), (0.9, 0.65)]],
+        ShapeSub::SplineCurve => &[&[(-0.95, 0.3), (-0.7, -0.4), (-0.4, -0.6), (-0.15, -0.35), (0.15, 0.35), (0.4, 0.6), (0.7, 0.4), (0.95, -0.3)]],
+        ShapeSub::Bezier => &[
+            &[(-0.9, 0.8), (-0.55, 0.0), (0.0, -0.3), (0.55, 0.0), (0.9, 0.8)],
+            &[(-0.8, -0.65), (0.8, -0.65)],
+            &[(0.0, -0.65), (0.0, -0.3)],
+        ],
+        ShapeSub::Polyline | ShapeSub::Ellipse => &[],
+    }
+}
+
 impl OniriApp {
     /// Dibuja `pts` (doc) con el motor de pincel real, sin estabilización.
     fn shape_stroke_points(&mut self, pts: &[Pos2]) {
@@ -318,11 +359,14 @@ impl OniriApp {
         let poly: Vec<[f32; 2]> = pts.iter().map(|p| [p.x, p.y]).collect();
         let color = self.color_u8();
         self.doc.select_polygon(&poly, SelectMode::New);
-        let _ = self.doc.apply_filter_with(|rgba, _, _| {
+        let r = self.doc.paint_region_with(|rgba, _, _| {
             for p in rgba.chunks_exact_mut(4) {
                 p.copy_from_slice(&color);
             }
         });
+        if let Err(e) = r {
+            self.status_msg = e.into();
+        }
         self.doc.deselect();
     }
 
@@ -594,10 +638,9 @@ impl OniriApp {
     }
 
     pub(crate) fn shape_subtools(&mut self, ui: &mut egui::Ui) {
-        egui::Frame::NONE.inner_margin(egui::Margin::symmetric(6, 6)).show(ui, |ui| {
-            ui.spacing_mut().item_spacing = Vec2::new(0.0, 3.0);
+        subtool_list(ui, |ui| {
             if self.tool_mode == ToolMode::Rotate {
-                shape_row(ui, "Rotar vista", true);
+                subtool_row_icon(ui, Some(ToolIcon::Local(Glyph::Rotate)), "Rotar vista", true);
                 return;
             }
             let items = [
@@ -611,7 +654,13 @@ impl OniriApp {
                 ("Bézier", ShapeSub::Bezier),
             ];
             for (name, s) in items {
-                if shape_row(ui, name, self.ui.shape.sub == s) {
+                let active = self.ui.shape.sub == s;
+                let resp = match s {
+                    ShapeSub::Polyline => subtool_row_icon(ui, Some(ToolIcon::Local(Glyph::Polyline)), name, active),
+                    ShapeSub::Ellipse => subtool_row_icon(ui, Some(ToolIcon::Local(Glyph::Ellipse)), name, active),
+                    _ => line_icon_row(ui, name, active, shape_icon(s)),
+                };
+                if resp.clicked() {
                     self.ui.shape.sub = s;
                     self.shape_cancel();
                 }
@@ -620,72 +669,55 @@ impl OniriApp {
     }
 
     pub(crate) fn shape_properties(&mut self, ui: &mut egui::Ui) {
-        let hint = |ui: &mut egui::Ui, t: &str| {
-            ui.label(egui::RichText::new(t).size(10.5).color(pal::TEXT_DIM()));
-        };
         if self.tool_mode == ToolMode::Rotate {
-            ui.label(egui::RichText::new("Ángulo").size(11.0).color(pal::TEXT_DIM()));
             let mut deg = self.viewport.rotation_rad.to_degrees();
-            if ui.add(egui::DragValue::new(&mut deg).speed(0.5).suffix("°")).changed() {
+            if drag_row(ui, "Ángulo", &mut deg, "°").changed() {
                 self.viewport.rotation_rad = deg.to_radians();
             }
-            ui.horizontal(|ui| {
-                if ui.button("⟲ 15°").clicked() {
-                    self.viewport.rotation_rad -= 15f32.to_radians();
-                }
-                if ui.button("⟳ 15°").clicked() {
-                    self.viewport.rotation_rad += 15f32.to_radians();
-                }
-                if ui.button("Restablecer").clicked() {
-                    self.viewport.rotation_rad = 0.0;
-                }
-            });
-            hint(ui, "Arrastra para rotar · Shift: pasos de 45° · doble clic: restablecer");
+            match widgets::button_row(ui, &[("⟲ 15°", true), ("⟳ 15°", true), ("Restablecer", true)]) {
+                Some(0) => self.viewport.rotation_rad -= 15f32.to_radians(),
+                Some(1) => self.viewport.rotation_rad += 15f32.to_radians(),
+                Some(_) => self.viewport.rotation_rad = 0.0,
+                None => {}
+            }
+            widgets::separator(ui);
+            widgets::hint(ui, "Arrastra para rotar · Shift: pasos de 45° · doble clic: restablecer");
             return;
         }
-        ui.label(egui::RichText::new("Estilo").size(11.0).color(pal::TEXT_DIM()));
-        ui.horizontal(|ui| {
-            for (name, st) in [
-                ("Línea", ShapeStyle::Line),
-                ("Relleno", ShapeStyle::Fill),
-                ("Línea y relleno", ShapeStyle::LineAndFill),
-            ] {
-                if ui.selectable_label(self.ui.shape.style == st, name).clicked() {
-                    self.ui.shape.style = st;
+        const STYLES: [ShapeStyle; 3] = [ShapeStyle::Line, ShapeStyle::Fill, ShapeStyle::LineAndFill];
+        ui.label(egui::RichText::new("Línea y relleno").size(11.5).strong().color(pal::TEXT()));
+        let cur = STYLES.iter().position(|s| *s == self.ui.shape.style).unwrap_or(0);
+        if let Some(i) = widgets::segmented(ui, &["Línea", "Relleno", "Ambos"], cur) {
+            self.ui.shape.style = STYLES[i];
+        }
+        widgets::num_slider(ui, "Grosor de línea", &mut self.brush_settings.size, 1.0..=200.0, " px", 0);
+        let sub = self.ui.shape.sub;
+        let closed = is_closed(sub);
+        if closed {
+            widgets::section(ui, "Opciones");
+            if sub == ShapeSub::Polygon {
+                let mut n = self.ui.shape.corners as i32;
+                if widgets::int_slider(ui, "Esquinas", &mut n, 3..=12, "").changed() {
+                    self.ui.shape.corners = n as u32;
                 }
             }
-        });
-        ui.add_space(4.0);
-        ui.label(egui::RichText::new("Grosor de línea").size(11.0).color(pal::TEXT_DIM()));
-        ui.add(egui::Slider::new(&mut self.brush_settings.size, 1.0..=200.0).suffix(" px"));
-        if self.ui.shape.sub == ShapeSub::Polygon {
-            ui.add_space(4.0);
-            ui.label(egui::RichText::new("Esquinas").size(11.0).color(pal::TEXT_DIM()));
-            ui.add(egui::DragValue::new(&mut self.ui.shape.corners).range(3..=12));
+            if sub == ShapeSub::Rect {
+                widgets::num_slider(ui, "Radio esquinas", &mut self.ui.shape.round, 0.0..=200.0, " px", 0);
+            }
+            widgets::check(ui, &mut self.ui.shape.rotate_after, "Rotar después de crear");
         }
-        if self.ui.shape.sub == ShapeSub::Rect {
-            ui.add_space(4.0);
-            ui.label(egui::RichText::new("Radio de esquinas").size(11.0).color(pal::TEXT_DIM()));
-            ui.add(egui::Slider::new(&mut self.ui.shape.round, 0.0..=200.0).suffix(" px"));
-        }
-        if matches!(self.ui.shape.sub, ShapeSub::Rect | ShapeSub::Ellipse | ShapeSub::Polygon) {
-            ui.add_space(4.0);
-            ui.checkbox(&mut self.ui.shape.rotate_after, egui::RichText::new("Rotar después de crear").size(11.0));
-        }
-        ui.add_space(6.0);
-        hint(ui, "Shift: ángulo de 45° / proporción fija");
-        hint(ui, "Alt: desde el centro");
-        if self.ui.shape.sub == ShapeSub::Polyline {
-            hint(ui, "Clic: añade punto · doble clic/Enter: termina · Esc: cancela");
-        }
-        match self.ui.shape.sub {
-            ShapeSub::Curve => hint(ui, "Arrastra la línea, mueve el ratón para curvarla y haz clic para confirmar"),
-            ShapeSub::SplineCurve => hint(ui, "Clic: añade punto de paso · doble clic/Enter: termina · Esc: cancela"),
-            ShapeSub::Bezier => hint(ui, "Clic y arrastre: ancla con tirador · doble clic/Enter: termina · Esc: cancela"),
+        widgets::separator(ui);
+        widgets::hint(ui, "Shift: ángulo de 45° / proporción fija");
+        widgets::hint(ui, "Alt: desde el centro");
+        match sub {
+            ShapeSub::Polyline => widgets::hint(ui, "Clic: añade punto · doble clic/Enter: termina · Esc: cancela"),
+            ShapeSub::Curve => widgets::hint(ui, "Arrastra la línea, mueve el ratón para curvarla y haz clic para confirmar"),
+            ShapeSub::SplineCurve => widgets::hint(ui, "Clic: añade punto de paso · doble clic/Enter: termina · Esc: cancela"),
+            ShapeSub::Bezier => widgets::hint(ui, "Clic y arrastre: ancla con tirador · doble clic/Enter: termina · Esc: cancela"),
             _ => {}
         }
-        if self.ui.shape.rotate_after && matches!(self.ui.shape.sub, ShapeSub::Rect | ShapeSub::Ellipse | ShapeSub::Polygon) {
-            hint(ui, "Tras dibujar, mueve el ratón para rotar (Shift: pasos de 15°) y haz clic");
+        if self.ui.shape.rotate_after && closed {
+            widgets::hint(ui, "Tras dibujar, mueve el ratón para rotar (Shift: pasos de 15°) y haz clic");
         }
     }
 
@@ -731,29 +763,6 @@ impl OniriApp {
         }
         // TODO: "Voltear horizontal" requiere un campo `flip` en ViewportState.
     }
-}
-
-/// Fila de subherramienta (mismo aspecto que `fill_subtools` en dock.rs). Devuelve true si se pulsa.
-fn shape_row(ui: &mut egui::Ui, name: &str, active: bool) -> bool {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 26.0), Sense::click());
-    let p = ui.painter();
-    let (bg, border) = if active {
-        (pal::ACTIVE_FILL(), pal::ACTIVE_BORDER())
-    } else if resp.hovered() {
-        (pal::BG_HOVER(), pal::BORDER())
-    } else {
-        (Color32::TRANSPARENT, Color32::TRANSPARENT)
-    };
-    p.rect_filled(rect, 4.0, bg);
-    p.rect_stroke(rect, 4.0, Stroke::new(1.0_f32, border), egui::StrokeKind::Inside);
-    p.text(
-        Pos2::new(rect.left() + 10.0, rect.center().y),
-        egui::Align2::LEFT_CENTER,
-        name,
-        egui::FontId::proportional(11.5),
-        if active { pal::TEXT() } else { pal::TEXT_DIM() },
-    );
-    resp.clicked()
 }
 
 #[cfg(test)]

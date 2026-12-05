@@ -3,7 +3,7 @@
 
 use super::io_ui::ClipDone;
 use super::prelude::*;
-use crate::document::FrameRange;
+use crate::document::{FrameRange, Ranges};
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -74,7 +74,7 @@ impl OniriApp {
 
     /// ¿Hay un diálogo que bloquea lienzo, navegación, atajos y trazos?
     pub(crate) fn modal_open(&self) -> bool {
-        self.pen_dialog_open() || self.keys_dialog_open() || self.new_doc_open() || self.ui.session.confirm.is_some()
+        self.pen_dialog_open() || self.keys_dialog_open() || self.new_doc_open() || self.subtool_dialog_open() || self.workspace_dialog_open() || self.panel_dragging() || self.ui.session.confirm.is_some()
     }
 
     /// Cierra lo que depende de que siga llegando entrada (al abrir un diálogo). El contenido
@@ -84,6 +84,7 @@ impl OniriApp {
         self.brush_resize = None;
         self.liquify_finish();
         self.text_commit();
+        self.doc.end_range_edit();
         self.is_playing = false;
     }
 
@@ -175,9 +176,13 @@ impl OniriApp {
     /// Diálogos modales de la sesión; se llama al final del frame.
     pub(crate) fn session_windows(&mut self, ctx: &egui::Context) {
         if self.ui.session.confirm.is_some() {
+            self.close_subtool_dialog();
+            self.close_workspace_dialog();
             self.unsaved_prompt(ctx);
         } else {
             self.new_doc_window(ctx);
+            self.subtool_window(ctx);
+            self.workspace_window(ctx);
         }
         if self.ui.session.quit && !self.ui.session.quit_sent {
             self.ui.session.quit_sent = true;
@@ -233,10 +238,12 @@ impl OniriApp {
         self.pen_stroke = Default::default();
         self.brush_resize = None;
 
+        let auto_cel = self.doc.auto_cel;
         self.doc = doc;
+        self.doc.auto_cel = auto_cel;
         self.fps = fps;
-        self.start_frame = range.start;
-        self.total_frames = range.end;
+        let export = self.doc.ranges().export;
+        self.doc.init_ranges(Ranges { playback: range, export });
         self.is_playing = false;
         self.last_playback_tick = Instant::now();
         self.canvas_texture.reset();
@@ -297,6 +304,11 @@ mod tests {
         assert!(a.has_unsaved_changes());
     }
 
+    fn set_range(a: &mut OniriApp, start: i32, end: i32) {
+        let export = a.doc.ranges().export;
+        a.doc.set_ranges(Ranges { playback: FrameRange::new(start, end), export });
+    }
+
     #[test]
     fn dirty_tracks_settings_and_ignores_view_state() {
         let mut a = app();
@@ -315,8 +327,8 @@ mod tests {
 
         let edits: [fn(&mut OniriApp); 10] = [
             |a| a.fps = 30,
-            |a| a.total_frames = 48,
-            |a| a.set_start_frame(-2),
+            |a| set_range(a, 1, 48),
+            |a| set_range(a, -2, 48),
             |a| a.doc.layers[1].name = "Otro".into(),
             |a| a.doc.layers[1].opacity = 0.5,
             |a| a.doc.layers[1].visible = false,
@@ -338,6 +350,12 @@ mod tests {
         a.fps += 1;
         a.fps -= 1;
         assert!(!a.has_unsaved_changes());
+        set_range(&mut a, 5, 9);
+        assert!(a.has_unsaved_changes() && a.doc.undo());
+        assert!(!a.has_unsaved_changes());
+        let playback = a.frame_range();
+        a.doc.set_ranges(Ranges { playback, export: Some(FrameRange::new(2, 3)) });
+        assert!(a.has_unsaved_changes());
     }
 
     #[test]
@@ -429,14 +447,15 @@ mod tests {
         a.stroke_begin(egui::pos2(5.0, 5.0), 1.0);
 
         a.replace_document(Document::new(64, 48), 24, FrameRange::new(1, 1), None, Some("Nuevo".into()));
-        assert_eq!((a.doc.width, a.doc.height, a.fps, a.start_frame, a.total_frames), (64, 48, 24, 1, 1));
+        assert_eq!((a.doc.width, a.doc.height, a.fps, a.frame_range()), (64, 48, 24, FrameRange::new(1, 1)));
         assert!(!a.is_playing && !a.viewport_initialized && a.canvas_texture.size().is_none());
         assert!(a.ui.io.current_path.is_none() && a.ui.io.clip_job.is_none() && a.brush_resize.is_none());
         assert!(!a.doc.is_stroking() && !a.has_unsaved_changes());
         assert_eq!(a.ui.session.doc_name.as_deref(), Some("Nuevo"));
         assert_eq!(a.brush_settings.size, 33.0); // las preferencias se conservan
-        // Línea de tiempo de un solo frame.
+        // Con un rango de un solo frame se puede seguir navegando fuera de él.
         a.set_frame(99);
-        assert_eq!(a.doc.frame, 1);
+        assert_eq!(a.doc.frame, 99);
+        assert_eq!(a.frame_range(), FrameRange::new(1, 1));
     }
 }
