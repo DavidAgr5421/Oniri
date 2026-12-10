@@ -13,3 +13,6 @@ crates/*/target/
 .codegraph-wsl/
 .DS_Store
 *.local
+
+# Instalador generado
+installer/Output/
