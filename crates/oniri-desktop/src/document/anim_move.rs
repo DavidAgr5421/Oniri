@@ -10,7 +10,7 @@
 //! * En la misma pista se reutiliza el cel (cel vinculado); en otra pista se copian sus píxeles.
 //! * Cada operación es un solo paso de historial; si no cambia nada, no deja rastro.
 
-use super::{Cel, Document, HistoryEntry, Layer, MAX_FRAME, MIN_START_FRAME};
+use super::{motion, Cel, Document, HistoryEntry, Layer, MotionMap, MAX_FRAME, MIN_START_FRAME};
 use crate::tiles::TiledSurface;
 use std::collections::{BTreeMap, HashMap};
 
@@ -168,13 +168,39 @@ struct Place<'a> {
 struct TrackPlan {
     idx: usize,
     sheet: Sheet,
+    /// Claves de movimiento de la pista: insertar y quitar frames las desplaza con la hoja.
+    motion: MotionMap,
     cels: Vec<(u32, Cel)>,
     next_cel: u32,
 }
 
 impl TrackPlan {
     fn new(idx: usize, l: &Layer) -> Self {
-        Self { idx, sheet: l.exposure.clone(), cels: Vec::new(), next_cel: l.next_cel }
+        Self { idx, sheet: l.exposure.clone(), motion: l.motion.clone(), cels: Vec::new(), next_cel: l.next_cel }
+    }
+
+    /// Abre `d` frames desde `from` en la hoja y en las claves de movimiento.
+    fn shift(&mut self, from: i32, d: i32) -> Result<(), &'static str> {
+        room_for(&self.sheet, from, d)?;
+        self.shift_motion(from, d)?;
+        shift_keys(&mut self.sheet, from, d);
+        Ok(())
+    }
+
+    fn shift_motion(&mut self, from: i32, d: i32) -> Result<(), &'static str> {
+        if motion::shift_from(&mut self.motion, from, d) {
+            Ok(())
+        } else {
+            Err("No caben más frames al final de la línea de tiempo")
+        }
+    }
+
+    /// Quita los frames `a..b` de la hoja y de las claves de movimiento (un tramo abierto solo vacía la hoja).
+    fn remove(&mut self, a: i32, b: i32) {
+        remove_range(&mut self.sheet, a, b);
+        if b != OPEN {
+            motion::remove_range(&mut self.motion, a, b);
+        }
     }
 
     /// Reserva un cel nuevo (un dibujo distinto, que entra comprimido). Conserva `prefer` como nombre si está libre; si no, el número siguiente.
@@ -385,6 +411,10 @@ impl Document {
             let mut added = Vec::new();
             l.exposure = p.sheet;
             l.normalize_exposure();
+            if l.motion != p.motion {
+                let before = std::mem::replace(&mut l.motion, p.motion.clone());
+                entries.push(HistoryEntry::Motion { layer_id: l.id, before, after: p.motion });
+            }
             if l.exposure == before && p.cels.is_empty() {
                 continue;
             }
@@ -425,9 +455,10 @@ impl Document {
             let has = resume.is_some() || p.sheet.range(at..).any(|(_, v)| v.is_some());
             pushed.insert(pl.dest, has);
             if has {
-                room_for(&p.sheet, at, len)?;
-                shift_keys(&mut p.sheet, at, len);
+                p.shift(at, len)?;
                 p.sheet.entry(at + len).or_insert(resume);
+            } else if p.motion.range(at..).next().is_some() {
+                p.shift_motion(at, len)?;
             }
         }
         let mut ids: HashMap<(usize, u32, u32), u32> = HashMap::new();
@@ -512,10 +543,9 @@ impl Document {
         if ripple && span.end != OPEN {
             let d = ne - span.end;
             if d > 0 {
-                room_for(&p.sheet, span.end, d)?;
-                shift_keys(&mut p.sheet, span.end, d);
+                p.shift(span.end, d)?;
             } else {
-                remove_range(&mut p.sheet, ne, span.end);
+                p.remove(ne, span.end);
             }
         } else if edge == Edge::Right {
             if ne < span.end {
@@ -565,16 +595,14 @@ impl Document {
         let last = self.playback_range().end;
         self.edit_tracks(targets, |_, p, a, b| {
             let e = if b == OPEN { shown_end(last, a) } else { b };
-            room_for(&p.sheet, e, e - a)?;
-            shift_keys(&mut p.sheet, e, e - a);
-            Ok(())
+            p.shift(e, e - a)
         })
     }
 
     /// Quita los frames de los intervalos: lo posterior retrocede.
     pub fn anim_remove_frames(&mut self, targets: &FrameSel) -> Result<bool, &'static str> {
         self.edit_tracks(targets, |_, p, a, b| {
-            remove_range(&mut p.sheet, a, b);
+            p.remove(a, b);
             Ok(())
         })
     }

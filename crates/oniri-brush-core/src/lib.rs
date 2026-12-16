@@ -1719,6 +1719,69 @@ mod tests {
     }
 
     #[test]
+    fn test_stabilizer_delay_deadzone_holds_inside_circle() {
+        let mut stab = StrokeStabilizerCore::new();
+        stab.begin_stroke(100.0, 100.0, 0.5);
+        // Dentro del círculo de radio 30 px: la punta espera sin emitir puntos.
+        assert_eq!(stab.add_raw_point_with_delay(115.0, 105.0, 0.6, 5.0, 30.0, true, true), 0);
+        assert!(stab.is_delay_active());
+        assert!(stab.is_delay_holding());
+        assert_eq!(stab.delayed_tip(), (100.0, 100.0));
+        assert_eq!(stab.delay_anchor(), (100.0, 100.0));
+        // Justo en el borde (distancia == 30.0): sigue reteniendo.
+        assert_eq!(stab.add_raw_point_with_delay(130.0, 100.0, 0.7, 5.0, 30.0, true, true), 0);
+        assert!(stab.is_delay_holding());
+    }
+
+    #[test]
+    fn test_stabilizer_delay_pulls_when_exiting_circle() {
+        let mut stab = StrokeStabilizerCore::new();
+        stab.begin_stroke(0.0, 0.0, 0.5);
+        // El puntero sale a x = 50 con radio 30 => el ancla avanza a x = 20.
+        let n = stab.add_raw_point_with_delay(50.0, 0.0, 0.8, 0.0, 30.0, true, true);
+        assert_eq!(n, 1);
+        assert!(!stab.is_delay_holding());
+        let (ax, ay) = stab.delay_anchor();
+        assert!((ax - 20.0).abs() < 1e-4 && ay.abs() < 1e-4, "{ax}, {ay}");
+        assert_eq!(stab_points(&stab), vec![[20.0, 0.0, 0.8]]);
+    }
+
+    #[test]
+    fn test_stabilizer_delay_finish_line_toggle() {
+        // finish_line = false: al soltar, no salta hasta el puntero.
+        let mut no_finish = StrokeStabilizerCore::new();
+        no_finish.begin_stroke(0.0, 0.0, 0.5);
+        no_finish.add_raw_point_with_delay(50.0, 0.0, 0.6, 4.0, 30.0, false, true);
+        let tip_before = no_finish.delayed_tip();
+        assert_eq!(no_finish.flush_tail(), 0);
+        assert_eq!(no_finish.delayed_tip(), tip_before);
+
+        // finish_line = true: al soltar, completa el tramo hasta la posición final del puntero (50, 0).
+        let mut with_finish = StrokeStabilizerCore::new();
+        with_finish.begin_stroke(0.0, 0.0, 0.5);
+        with_finish.add_raw_point_with_delay(50.0, 0.0, 0.6, 4.0, 30.0, true, true);
+        assert!(with_finish.flush_tail() > 0);
+        let last = *stab_points(&with_finish).last().unwrap();
+        assert!((last[0] - 50.0).abs() < 1e-3 && last[1].abs() < 1e-3, "{last:?}");
+    }
+
+    #[test]
+    fn test_stabilizer_delay_zero_matches_standard() {
+        let mut a = StrokeStabilizerCore::new();
+        let mut b = StrokeStabilizerCore::new();
+        a.begin_stroke(10.0, 20.0, 0.5);
+        b.begin_stroke(10.0, 20.0, 0.5);
+        for (x, y, p) in [(25.0, 30.0, 0.7), (50.0, 45.0, 0.8), (80.0, 60.0, 0.4)] {
+            let na = a.add_raw_point(x, y, p, 8.0, true);
+            let nb = b.add_raw_point_with_delay(x, y, p, 8.0, 0.0, true, true);
+            assert_eq!(na, nb);
+            assert_eq!(stab_points(&a), stab_points(&b));
+        }
+        assert_eq!(a.flush_tail(), b.flush_tail());
+        assert_eq!(stab_points(&a), stab_points(&b));
+    }
+
+    #[test]
     fn test_bone_ik_core() {
         // Arm pointing right (root at 0,0, L1=50, L2=50), target at (100, 0)
         let res = BoneIKCore::solve_two_bone_ik(

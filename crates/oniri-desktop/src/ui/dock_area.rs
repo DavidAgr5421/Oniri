@@ -126,6 +126,7 @@ fn panel_icon(p: PanelKind) -> Icon {
         PanelKind::Color => Icon::Eyedropper,
         PanelKind::Layers => Icon::Duplicate,
         PanelKind::Timeline => Icon::Film,
+        PanelKind::LightTable => Icon::Reference,
     }
 }
 
@@ -658,6 +659,7 @@ impl OniriApp {
             PanelKind::Color => self.color_panel(&mut child),
             PanelKind::Layers => self.layers_panel(&mut child),
             PanelKind::Timeline => self.timeline_panel(&mut child),
+            PanelKind::LightTable => self.light_table_panel(&mut child),
         }
     }
 

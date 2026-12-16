@@ -16,6 +16,7 @@ use crate::tiles::{Canvas, Tile, TiledSurface, TILE, TILE_BYTES};
 
 mod anim;
 mod anim_move;
+mod camera;
 mod canvas_ops;
 mod cel;
 mod edit_ops;
@@ -24,15 +25,28 @@ mod fill_extra;
 mod filter_ops;
 mod liquify;
 mod gradient;
+mod light_table;
 mod mask;
 mod meta;
+mod motion;
+mod onion;
+pub mod playback_cache;
 pub mod ruler;
 mod selection;
 mod text;
 mod transform;
 mod tree;
 #[allow(unused_imports)] // `CelSpan` es parte de la API pública de `Layer::spans`
-pub use anim::{AutoCel, CelLength, CelSpan, FrameRange, HeldFrame, Ranges, StrokeIntent, MAX_FRAME, MIN_START_FRAME};
+pub use light_table::{LightTable, LtEntry, LtSource, LT_CACHE_BUDGET, LT_DEFAULT_TINT, MAX_LT_ENTRIES, MAX_LT_PLAN, MIN_LT_SCALE};
+use light_table::LtCache;
+#[allow(unused_imports)] // parte de la API de claves (la usan la línea de tiempo y las pruebas)
+pub use camera::Camera2D;
+#[allow(unused_imports)] // parte de la API de claves (la usan la línea de tiempo y las pruebas)
+pub use motion::{eval as motion_eval, sanitize as sanitize_motion, CanvasMap, Ease, EaseOver, Mat2D, MotionKey, MotionMap, MotionSel, MotionState, MAX_MOTION_KEYS};
+pub use playback_cache::{CacheKey, PlaybackCache, DEFAULT_PLAYBACK_CACHE_MB};
+pub use onion::{bracket_count, OnionCel, OnionColor, OnionSkin, MAX_ONION};
+use onion::OnionEntry;
+pub use anim::{AnimPrefs, AutoCel, CelLength, CelSpan, FrameRange, HeldFrame, Ranges, StrokeIntent, MAX_FRAME, MIN_START_FRAME};
 pub use anim_move::{resize_target, DropMode, Edge, FrameSel, OPEN};
 pub use cel::{Cel, DEFAULT_CEL_BUDGET};
 #[allow(unused_imports)] // API para el diálogo "Nuevo"
@@ -474,6 +488,15 @@ pub struct Layer {
     /// Carpeta (grupo): sin superficie de píxeles; sus hijos son las capas contiguas justo
     /// DEBAJO de ella en `Document::layers` (ver `tree.rs`).
     pub folder: bool,
+    /// Papel cebolla de esta pista (solo UI, no entra en el historial): si hay alguna marcada,
+    /// solo se muestran las marcadas; si no, la pista activa.
+    pub onion: bool,
+    /// Mesa de luz de esta pista de animación (ver `light_table.rs`).
+    pub lt: LightTable,
+    /// Claves de movimiento de la pista (ver `motion.rs`): vacío = sin claves, identidad.
+    pub motion: MotionMap,
+    /// Capa padre para herencia de movimiento (`None` = hereda de la carpeta `parent` si hay).
+    pub motion_parent: Option<u32>,
     /// Id de la carpeta que contiene esta capa (`None` = raíz).
     pub parent: Option<u32>,
     /// Estado de la UI: carpeta desplegada (los hijos se muestran en el panel).
@@ -509,6 +532,10 @@ impl Layer {
             paper: None,
             animated,
             folder: false,
+            onion: false,
+            lt: LightTable::default(),
+            motion: MotionMap::new(),
+            motion_parent: None,
             parent: None,
             expanded: true,
             mask: None,
@@ -527,6 +554,12 @@ impl Layer {
         l.folder = true;
         l.blend = BlendMode::PassThrough;
         l
+    }
+
+    /// Opacidad evaluada de las claves de movimiento en `frame` (`1.0` sin claves; no cuesta nada).
+    #[inline]
+    pub fn motion_opacity(&self, frame: i32) -> f32 {
+        motion::opacity_at(&self.motion, frame)
     }
 
     /// La capa tiene máscara (aunque esté desactivada).
@@ -678,6 +711,14 @@ enum HistoryEntry {
     },
     /// Rangos de reproducción / exportación: intercambia con los actuales. Simétrico.
     Range(Ranges),
+    /// Cambio de la mesa de luz de una pista (instantáneas: las entradas son diminutas).
+    LightTable { layer_id: u32, before: Box<LightTable>, after: Box<LightTable>, frame: i32 },
+    /// Cambio de las claves de movimiento de una pista (instantáneas del mapa de claves).
+    Motion { layer_id: u32, before: MotionMap, after: MotionMap },
+    /// Cambio del padre de movimiento de una capa.
+    MotionParent { layer_id: u32, before: Option<u32>, after: Option<u32> },
+    /// Cambio en la pista de cámara 2D.
+    Camera { before: Box<Camera2D>, after: Box<Camera2D> },
 }
 
 impl HistoryEntry {
@@ -692,6 +733,10 @@ impl HistoryEntry {
             }
             HistoryEntry::MaskSwap { other, .. } => other.as_ref().map_or(0, |s| s.bytes()),
             HistoryEntry::MaskEnabled { .. } | HistoryEntry::Range(_) => 0,
+            HistoryEntry::LightTable { before, after, .. } => Document::lt_history_bytes(before, after),
+            HistoryEntry::Motion { before, after, .. } => motion::bytes(before) + motion::bytes(after),
+            HistoryEntry::MotionParent { .. } => 0,
+            HistoryEntry::Camera { before, after } => Document::camera_bytes(before) + Document::camera_bytes(after),
             HistoryEntry::TextSwap { surf, .. } => surf.as_ref().and_then(|s| s.as_ref()).map_or(0, |s| s.bytes()),
             HistoryEntry::Batch(v) => v.iter().map(|e| e.bytes()).sum(),
             HistoryEntry::LayerAdded { layer, .. } | HistoryEntry::LayerRemoved { layer, .. } => {
@@ -733,13 +778,6 @@ pub(crate) fn thumb_blit(out: &mut [u8], doc_w: u32, doc_h: u32, tw: u32, th: u3
             }
         }
     }
-}
-
-pub struct OnionSkin {
-    pub enabled: bool,
-    pub opacity: f32,
-    pub prev_tint: [u8; 3],
-    pub next_tint: [u8; 3],
 }
 
 /// Trazo en curso: copia-en-escritura por tesela (la primera vez que se toca se guarda su estado).
@@ -814,6 +852,19 @@ pub struct Document {
     /// Rangos previos al arrastre en curso (aún fuera del historial).
     range_gesture: Option<Ranges>,
     pub onion: OnionSkin,
+    /// Mesa de luz encendida (ajuste de la sesión: no se guarda en el proyecto).
+    pub light_table_enabled: bool,
+    /// Caché de la mesa de luz (resultados remuestreados e imágenes; nunca se guarda).
+    lt_cache: LtCache,
+    /// Gesto de edición de la mesa de luz en curso: pista y estado anterior.
+    lt_gesture: Option<(u32, LightTable, i32)>,
+    /// Edición en vivo de una clave de movimiento: pista y claves anteriores (ver `motion.rs`).
+    motion_gesture: motion::MotionGesture,
+    /// Pista de cámara 2D del documento (ver `camera.rs`).
+    pub camera: Camera2D,
+    camera_gesture: Option<Camera2D>,
+    /// Firma de las entradas transformadas del último dibujo (ver `lt_prepare`).
+    lt_sig: u64,
     /// Preferencias del cel automático (de la aplicación, no se guardan en el proyecto).
     pub auto_cel: AutoCel,
     /// Aviso pendiente de "cel nuevo" para la interfaz.
@@ -874,12 +925,14 @@ impl Document {
             range_gesture: None,
             auto_cel: AutoCel::default(),
             new_cel_notice: None,
-            onion: OnionSkin {
-                enabled: true,
-                opacity: 0.35,
-                prev_tint: [236, 132, 170],
-                next_tint: [129, 170, 240],
-            },
+            onion: OnionSkin::default(),
+            light_table_enabled: true,
+            lt_cache: LtCache::default(),
+            lt_gesture: None,
+            motion_gesture: None,
+            camera: Camera2D::default(),
+            camera_gesture: None,
+            lt_sig: 0,
             composite: vec![0u8; width as usize * height as usize * 4],
             dirty: None,
             next_id: 1,
@@ -961,6 +1014,121 @@ impl Document {
         }
     }
 
+    pub fn dirty_is_full(&self) -> bool {
+        self.dirty == Some([0, 0, self.width, self.height])
+    }
+
+    pub fn clear_dirty(&mut self) {
+        self.dirty = None;
+    }
+
+    /// Huella del estado de cebolla/mesa de luz para la clave de caché de reproducción.
+    pub fn onion_signature(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.onion.enabled.hash(&mut h);
+        self.onion.prev_count.hash(&mut h);
+        self.onion.next_count.hash(&mut h);
+        (self.onion.color_mode as u8).hash(&mut h);
+        self.onion.start_opacity.to_bits().hash(&mut h);
+        self.onion.step.to_bits().hash(&mut h);
+        self.onion.hide_locked.hash(&mut h);
+        self.onion.prev_tint.hash(&mut h);
+        self.onion.next_tint.hash(&mut h);
+        for l in &self.layers {
+            l.onion.hash(&mut h);
+        }
+        self.light_table_enabled.hash(&mut h);
+        self.lt_sig.hash(&mut h);
+        h.finish()
+    }
+
+    /// Emparenta el movimiento de `layer_id` a `parent_id` (`None` para quitar). Rechaza ciclos y papel.
+    pub fn set_motion_parent(&mut self, layer_id: u32, parent_id: Option<u32>) -> Result<(), &'static str> {
+        self.motion_close();
+        let idx = self.layers.iter().position(|l| l.id == layer_id).ok_or("La capa no existe")?;
+        if self.layers[idx].paper.is_some() {
+            return Err("El papel no admite emparentado");
+        }
+        if self.is_locked(idx) {
+            return Err("La capa está bloqueada");
+        }
+        if let Some(pid) = parent_id {
+            if pid == layer_id {
+                return Err("Una capa no puede emparentarse consigo misma");
+            }
+            let p_idx = self.layers.iter().position(|l| l.id == pid).ok_or("La capa padre no existe")?;
+            if self.layers[p_idx].paper.is_some() {
+                return Err("No se puede emparentar con el papel");
+            }
+            let mut cur = Some(pid);
+            for _ in 0..64 {
+                let Some(cid) = cur else { break };
+                if cid == layer_id {
+                    return Err("El emparentado formaría un ciclo");
+                }
+                cur = self.layers.iter().find(|l| l.id == cid).and_then(|l| l.motion_parent.or(l.parent));
+            }
+        }
+        let before = self.layers[idx].motion_parent;
+        if before == parent_id {
+            return Ok(());
+        }
+        self.layers[idx].motion_parent = parent_id;
+        self.push_history(HistoryEntry::MotionParent { layer_id, before, after: parent_id });
+        self.mark_all_dirty();
+        Ok(())
+    }
+
+    /// Matriz mundial de la capa `idx` en `frame`, combinando ancestros (`motion_parent` o carpeta `parent`).
+    pub fn layer_world_matrix(&self, idx: usize, frame: i32) -> Mat2D {
+        let Some(l) = self.layers.get(idx) else { return Mat2D::IDENTITY };
+        if l.paper.is_some() {
+            return Mat2D::IDENTITY;
+        }
+        let mut chain: [usize; 64] = [0; 64];
+        let mut len = 0usize;
+        let mut cur = Some(idx);
+        while let Some(ci) = cur {
+            if len >= 64 || chain[..len].contains(&ci) {
+                break;
+            }
+            chain[len] = ci;
+            len += 1;
+            let cl = &self.layers[ci];
+            let next_id = cl.motion_parent.or(cl.parent);
+            cur = next_id.and_then(|pid| self.layers.iter().position(|x| x.id == pid));
+        }
+        let mut m = Mat2D::IDENTITY;
+        for &ci in chain[..len].iter().rev() {
+            let local = Mat2D::from_motion(motion::eval(&self.layers[ci].motion, frame));
+            if !local.is_identity() {
+                m = Mat2D::mul(m, local);
+            }
+        }
+        m
+    }
+
+    /// Matriz de visualización de la capa `idx` en `frame` (incluye cámara 2D si `apply_camera`).
+    pub fn layer_display_matrix(&self, idx: usize, frame: i32, apply_camera: bool) -> Mat2D {
+        let world = self.layer_world_matrix(idx, frame);
+        if apply_camera && self.camera.enabled && self.layers.get(idx).is_some_and(|l| l.paper.is_none()) {
+            Mat2D::mul(self.camera.view_matrix(self.width, self.height, frame), world)
+        } else {
+            world
+        }
+    }
+
+    /// Convierte una coordenada del documento visible al espacio local del cel/capa activa.
+    pub fn screen_doc_to_active_layer(&self, p: [f32; 2]) -> [f32; 2] {
+        let apply_cam = self.camera.enabled && self.camera.preview;
+        let m = self.layer_display_matrix(self.active, self.frame, apply_cam);
+        if m.is_identity() {
+            return p;
+        }
+        m.inverse().map_or(p, |inv| inv.apply(p))
+    }
+
     /// Miniatura RGBA (`tw`x`th`, vecino más cercano) de la capa `idx` en `frame`.
     /// El papel devuelve su color sólido. No reserva el cel.
     pub fn layer_thumbnail(&self, idx: usize, frame: i32, tw: u32, th: u32) -> Vec<u8> {
@@ -1021,38 +1189,43 @@ impl Document {
     /// recorte (`clip_below`) actúa entre hermanos del mismo nivel.
     pub fn composite_dirty(&mut self) -> Option<Rect> {
         let rect = self.dirty.take()?;
-        let rect = rect_clamp(rect, self.width, self.height)?;
+        let mut rect = rect_clamp(rect, self.width, self.height)?;
         self.ensure_resident();
         let frame = self.frame;
+        let apply_cam = self.camera.enabled && self.camera.preview;
+        let cam_view = apply_cam.then(|| self.camera.view_matrix(self.width, self.height, frame));
+        let xforms = build_xforms(self, frame, apply_cam);
+        let plan_onion = self.onion_plan();
+        let plan_lt = self.lt_prepare(&mut rect);
         let layers = &self.layers;
+        let ox = &self.onion;
 
-        // Cels de papel cebolla de la capa activa (si es animada).
-        let onion: Vec<(&TiledSurface, [f32; 3])> = match layers.get(self.active) {
-            Some(l) if self.onion.enabled && l.animated && l.visible => {
-                let mut v = Vec::with_capacity(2);
-                let (prev, next) = l.neighbor_cels(frame);
-                if let Some(c) = prev.and_then(|c| l.cel(c)) {
-                    v.push((c.surf(), rgb_f(self.onion.prev_tint)));
-                }
-                if let Some(c) = next.and_then(|c| l.cel(c)) {
-                    v.push((c.surf(), rgb_f(self.onion.next_tint)));
-                }
-                v
-            }
-            _ => Vec::new(),
-        };
+        // Mesa de luz (debajo de todo) y cels de papel cebolla (pistas marcadas o la activa), del
+        // más lejano al más cercano.
+        let mut onion: Vec<OnionEntry> = light_table::entries(layers, &self.lt_cache, &plan_lt, self.width, self.height);
+        onion.extend(plan_onion.iter().filter_map(|(i, oc)| {
+            let c = layers[*i].cel(oc.cel)?;
+            let tint = rgb_f(if oc.next { ox.next_tint } else { ox.prev_tint });
+            let world = self.layer_world_matrix(*i, oc.start);
+            let m = match cam_view {
+                Some(cv) => Mat2D::mul(cv, world),
+                None => world,
+            };
+            let inv = (!m.is_identity()).then(|| m.inverse()).flatten();
+            Some(OnionEntry { surf: c.surf(), tint, opacity: ox.opacity_at(oc.dist), mode: ox.color_mode, inv })
+        }));
         let plan = build_plan(layers, None);
         let masks = mask_refs(layers);
         let env = RowEnv {
             layers,
             masks: &masks,
+            xforms: &xforms,
             frame,
             onion: &onion,
-            onion_opacity: self.onion.opacity,
             width: self.width,
             color_mode: self.meta.color_mode,
         };
-        render_rows(&env, &plan, rect, &mut self.composite);
+        render_rows(&env, &plan, rect, 0, &mut self.composite);
         Some(rect)
     }
 
@@ -1060,18 +1233,50 @@ impl Document {
     /// Siempre en color: su resultado se convierte en píxeles de capa (combinar / acoplar).
     pub(crate) fn render_plan(&self, plan: &[Node]) -> Vec<u8> {
         let masks = mask_refs(&self.layers);
+        let xforms = build_xforms(self, self.frame, false);
         let env = RowEnv {
             layers: &self.layers,
             masks: &masks,
+            xforms: &xforms,
             frame: self.frame,
             onion: &[],
-            onion_opacity: 0.0,
             width: self.width,
             color_mode: ColorMode::Color,
         };
         let mut buf = vec![0u8; (self.width * self.height * 4) as usize];
-        render_rows(&env, plan, [0, 0, self.width, self.height], &mut buf);
+        render_rows(&env, plan, [0, 0, self.width, self.height], 0, &mut buf);
         buf
+    }
+
+    /// Filas `rect[1]..rect[3]` (ancho completo) de la composición **sin** papel cebolla ni mesa de
+    /// luz, con el modo de color del documento. Es lo que ven la exportación, la vista previa del
+    /// archivo y el cuentagotas.
+    pub(crate) fn render_clean_rect(&self, rect: Rect) -> Vec<u8> {
+        let Some(rect) = rect_clamp(rect, self.width, self.height) else { return Vec::new() };
+        let plan = build_plan(&self.layers, None);
+        let masks = mask_refs(&self.layers);
+        let apply_cam = self.camera.enabled && self.camera.apply_on_export;
+        let xforms = build_xforms(self, self.frame, apply_cam);
+        let env = RowEnv { layers: &self.layers, masks: &masks, xforms: &xforms, frame: self.frame, onion: &[], width: self.width, color_mode: self.meta.color_mode };
+        let mut buf = vec![0u8; (rect[3] - rect[1]) as usize * self.width as usize * 4];
+        render_rows(&env, &plan, rect, rect[1], &mut buf);
+        buf
+    }
+
+    /// Composición completa sin superposiciones de trabajo (ver `render_clean_rect`).
+    pub(crate) fn render_clean(&self) -> Vec<u8> {
+        self.render_clean_rect([0, 0, self.width, self.height])
+    }
+
+    /// Como `sample_composite`, pero sin papel cebolla ni mesa de luz: el color del dibujo.
+    pub fn sample_clean(&self, x: f32, y: f32) -> Option<[f32; 3]> {
+        let (px, py) = (x.floor() as i64, y.floor() as i64);
+        if px < 0 || py < 0 || px >= self.width as i64 || py >= self.height as i64 {
+            return None;
+        }
+        let row = self.render_clean_rect([px as u32, py as u32, px as u32 + 1, py as u32 + 1]);
+        let c = row.get(px as usize * 4..px as usize * 4 + 3)?;
+        Some([c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0])
     }
 
     /// Copia el rectángulo de la composición a un búfer compacto RGBA (para subida parcial a GPU).
@@ -1245,7 +1450,16 @@ impl Document {
                 }
             }
         }
-        self.mark_dirty(r);
+        let layer_idx = s.layer_idx;
+        let apply_cam = self.camera.enabled && self.camera.preview;
+        let disp = self.layer_display_matrix(layer_idx, self.frame, apply_cam);
+        if disp.is_identity() {
+            self.mark_dirty(r);
+        } else if let Some(tr) = disp.transform_rect_clamped(r, self.width, self.height) {
+            self.mark_dirty(tr);
+        } else {
+            self.revision += 1;
+        }
     }
 
     /// Cierra el trazo: libera teselas que quedaron vacías y guarda en el historial solo las
@@ -1348,6 +1562,9 @@ impl Document {
             return false;
         }
         self.end_range_edit();
+        self.lt_commit();
+        self.motion_close();
+        self.camera_close();
         let Some(e) = self.undo.pop() else { return false };
         self.note_edit(&e);
         let old = e.bytes();
@@ -1363,6 +1580,9 @@ impl Document {
             return false;
         }
         self.end_range_edit();
+        self.lt_commit();
+        self.motion_close();
+        self.camera_close();
         let Some(e) = self.redo.pop() else { return false };
         self.note_edit(&e);
         let old = e.bytes();
@@ -1520,6 +1740,9 @@ impl Document {
                 std::mem::swap(&mut self.width, &mut w);
                 std::mem::swap(&mut self.height, &mut h);
                 std::mem::swap(&mut self.selection, &mut selection);
+                let preview = self.camera.preview;
+                std::mem::swap(&mut self.camera, &mut geom.camera);
+                self.camera.preview = preview;
                 self.active = self.active.min(self.layers.len().saturating_sub(1));
                 self.after_canvas_change();
                 HistoryEntry::Canvas { w, h, layers, selection, geom }
@@ -1527,6 +1750,25 @@ impl Document {
             HistoryEntry::Range(mut other) => {
                 std::mem::swap(&mut self.ranges, &mut other);
                 HistoryEntry::Range(other)
+            }
+            HistoryEntry::LightTable { layer_id, before, after, frame } => {
+                self.lt_restore(layer_id, if undoing { &before } else { &after }, frame);
+                HistoryEntry::LightTable { layer_id, before, after, frame }
+            }
+            HistoryEntry::Motion { layer_id, before, after } => {
+                self.motion_restore(layer_id, if undoing { &before } else { &after });
+                HistoryEntry::Motion { layer_id, before, after }
+            }
+            HistoryEntry::MotionParent { layer_id, before, after } => {
+                if let Some(i) = self.layers.iter().position(|l| l.id == layer_id) {
+                    self.layers[i].motion_parent = if undoing { before } else { after };
+                    self.mark_all_dirty();
+                }
+                HistoryEntry::MotionParent { layer_id, before, after }
+            }
+            HistoryEntry::Camera { before, after } => {
+                self.camera_restore(if undoing { &before } else { &after });
+                HistoryEntry::Camera { before, after }
             }
         }
     }
@@ -1603,9 +1845,14 @@ impl Document {
         if lo.locked {
             return Err("La capa inferior está bloqueada");
         }
+        if !lo.motion.is_empty() || !hi.motion.is_empty() {
+            return Err(motion::MERGE_REFUSED);
+        }
         let (w, h) = (self.width, self.height);
         let upper = self.layers.remove(i);
         let lower_old = self.layers[i - 1].clone();
+        // La pista resultante conserva la marca de papel cebolla de cualquiera de las dos.
+        self.layers[i - 1].onion |= upper.onion;
         // Hornea la máscara de la inferior en sus píxeles.
         {
             let lo = &mut self.layers[i - 1];
@@ -1733,7 +1980,7 @@ impl Document {
                 continue;
             }
             let Some(s) = l.surface(frame) else { continue };
-            let opacity = l.opacity * self.ancestors_opacity(i);
+            let opacity = l.opacity * l.motion_opacity(frame) * self.ancestors_opacity(i);
             let mask = l.mask.as_ref().filter(|_| l.mask_enabled);
             for t in s.allocated_indices() {
                 let tile = s.tile(t).unwrap();
@@ -1900,12 +2147,96 @@ fn fill_mask_row(mask: &TiledSurface, y: u32, x0: u32, x1: u32, out: &mut [f32])
     });
 }
 
+#[derive(Clone, Copy)]
+struct LayerXform {
+    inv: Mat2D,
+    bbox: Rect,
+    zero_scale: bool,
+}
+
+#[inline]
+pub(super) fn sample_bilinear_premul(surf: &TiledSurface, x: f32, y: f32) -> [f32; 4] {
+    let x0 = x.floor() as i32;
+    let y0 = y.floor() as i32;
+    let fx = x - x0 as f32;
+    let fy = y - y0 as f32;
+    let px = |ix: i32, iy: i32| -> [f32; 4] {
+        if ix < 0 || iy < 0 || ix >= surf.w as i32 || iy >= surf.h as i32 {
+            return [0.0; 4];
+        }
+        let p = surf.pixel(ix as u32, iy as u32);
+        let a = p[3] as f32 * (1.0 / 255.0);
+        let k = a * (1.0 / 255.0);
+        [p[0] as f32 * k, p[1] as f32 * k, p[2] as f32 * k, a]
+    };
+    let c00 = px(x0, y0);
+    let c10 = px(x0 + 1, y0);
+    let c01 = px(x0, y0 + 1);
+    let c11 = px(x0 + 1, y0 + 1);
+    let w00 = (1.0 - fx) * (1.0 - fy);
+    let w10 = fx * (1.0 - fy);
+    let w01 = (1.0 - fx) * fy;
+    let w11 = fx * fy;
+    [
+        c00[0] * w00 + c10[0] * w10 + c01[0] * w01 + c11[0] * w11,
+        c00[1] * w00 + c10[1] * w10 + c01[1] * w01 + c11[1] * w11,
+        c00[2] * w00 + c10[2] * w10 + c01[2] * w01 + c11[2] * w11,
+        c00[3] * w00 + c10[3] * w10 + c01[3] * w01 + c11[3] * w11,
+    ]
+}
+
+#[inline]
+fn sample_mask_bilinear(mask: &TiledSurface, x: f32, y: f32) -> f32 {
+    let x0 = x.floor() as i32;
+    let y0 = y.floor() as i32;
+    let fx = x - x0 as f32;
+    let fy = y - y0 as f32;
+    let px = |ix: i32, iy: i32| -> f32 {
+        if ix < 0 || iy < 0 || ix >= mask.w as i32 || iy >= mask.h as i32 {
+            return 1.0;
+        }
+        1.0 - mask.pixel(ix as u32, iy as u32)[3] as f32 * (1.0 / 255.0)
+    };
+    let w00 = (1.0 - fx) * (1.0 - fy);
+    let w10 = fx * (1.0 - fy);
+    let w01 = (1.0 - fx) * fy;
+    let w11 = fx * fy;
+    px(x0, y0) * w00 + px(x0 + 1, y0) * w10 + px(x0, y0 + 1) * w01 + px(x0 + 1, y0 + 1) * w11
+}
+
+fn build_xforms(doc: &Document, frame: i32, apply_camera: bool) -> Vec<Option<LayerXform>> {
+    doc.layers
+        .iter()
+        .enumerate()
+        .map(|(i, l)| {
+            if l.folder || l.paper.is_some() {
+                return None;
+            }
+            let m = doc.layer_display_matrix(i, frame, apply_camera);
+            if m.is_identity() {
+                return None;
+            }
+            let Some(inv) = m.inverse() else {
+                return Some(LayerXform { inv: Mat2D::IDENTITY, bbox: [0; 4], zero_scale: true });
+            };
+            let Some(src_bounds) = l.surface(frame).and_then(|s| s.tile_bounds()) else {
+                return Some(LayerXform { inv, bbox: [0; 4], zero_scale: true });
+            };
+            match m.transform_rect_clamped(src_bounds, doc.width, doc.height) {
+                Some(bbox) => Some(LayerXform { inv, bbox, zero_scale: false }),
+                None => Some(LayerXform { inv, bbox: [0; 4], zero_scale: true }),
+            }
+        })
+        .collect()
+}
+
 struct RowEnv<'a> {
     layers: &'a [Layer],
     masks: &'a [Option<&'a TiledSurface>],
+    xforms: &'a [Option<LayerXform>],
     frame: i32,
-    onion: &'a [(&'a TiledSurface, [f32; 3])],
-    onion_opacity: f32,
+    /// Papel cebolla, del más lejano al más cercano (cada entrada con su opacidad).
+    onion: &'a [OnionEntry<'a>],
     width: u32,
     /// Conversión de la salida (solo la composición visible / exportada).
     color_mode: ColorMode,
@@ -1974,7 +2305,7 @@ impl RowEnv<'_> {
                         // El papel cebolla se dibuja justo encima del papel.
                         if !st.onion_done && lvl == 0 {
                             st.onion_done = true;
-                            draw_onion(&mut st.accs[0], self.onion, self.onion_opacity, y, x0, x1);
+                            draw_onion(&mut st.accs[0], self.onion, y, x0, x1);
                         }
                         continue;
                     }
@@ -1992,9 +2323,55 @@ impl RowEnv<'_> {
                         }
                         None => false,
                     };
-                    let op = layer.opacity * if clip { 1.0 } else { scale };
+                    let op = layer.opacity * layer.motion_opacity(self.frame) * if clip { 1.0 } else { scale };
                     let mode = layer.blend.raster_mode();
                     let (acc, base, union, cmask, lm) = (&mut st.accs[acc_lvl], &mut st.bases[lvl], &mut st.unions[lvl], &st.masks[lvl], &st.lm);
+                    if let Some(xf) = self.xforms[*i] {
+                        if xf.zero_scale || y < xf.bbox[1] || y >= xf.bbox[3] {
+                            if !clip {
+                                base.fill(0.0);
+                            }
+                            continue;
+                        }
+                        let sx0 = x0.max(xf.bbox[0]);
+                        let sx1 = x1.min(xf.bbox[2]);
+                        if !clip {
+                            if sx0 > x0 {
+                                base[..(sx0 - x0) as usize].fill(0.0);
+                            }
+                            if sx1 < x1 {
+                                base[(sx1 - x0) as usize..(x1 - x0) as usize].fill(0.0);
+                            }
+                        }
+                        let fy = y as f32 + 0.5;
+                        for x in sx0..sx1 {
+                            let o = (x - x0) as usize;
+                            let [ux, uy] = xf.inv.apply([x as f32 + 0.5, fy]);
+                            let [pr, pg, pb, pa] = sample_bilinear_premul(surf, ux - 0.5, uy - 0.5);
+                            let mut a = pa * op;
+                            if let Some(m) = self.masks[*i] {
+                                a *= sample_mask_bilinear(m, ux - 0.5, uy - 0.5);
+                            }
+                            if clip {
+                                a *= base[o];
+                            } else {
+                                if cm {
+                                    a *= cmask[o];
+                                }
+                                base[o] = a;
+                            }
+                            if a <= 0.0005 || pa <= 1e-5 {
+                                continue;
+                            }
+                            if track_union {
+                                let u = &mut union[o];
+                                *u += a - *u * a;
+                            }
+                            let inv_pa = 1.0 / pa;
+                            composite_px(&mut acc[o], mode, [pr * inv_pa, pg * inv_pa, pb * inv_pa], a);
+                        }
+                        continue;
+                    }
                     surf.row_spans(y, x0, x1, |xs, px, n| {
                         let o = (xs - x0) as usize;
                         let n = n as usize;
@@ -2053,7 +2430,7 @@ impl RowEnv<'_> {
                                 }
                             }
                         }
-                        self.run(kids, st, y, x0, x1, lvl + 1, acc_lvl, scale * f.opacity, new_cm, true);
+                        self.run(kids, st, y, x0, x1, lvl + 1, acc_lvl, scale * f.opacity * f.motion_opacity(self.frame), new_cm, true);
                         // La carpeta actúa de base de recorte con la cobertura de su contenido.
                         st.bases[lvl].copy_from_slice(&st.unions[lvl + 1]);
                         if track_union {
@@ -2068,7 +2445,7 @@ impl RowEnv<'_> {
                         if let Some(m) = fm {
                             fill_mask_row(m, y, x0, x1, &mut st.lm);
                         }
-                        let (clip, op, mode) = (f.clip_below, f.opacity, f.blend.raster_mode());
+                        let (clip, op, mode) = (f.clip_below, f.opacity * f.motion_opacity(self.frame), f.blend.raster_mode());
                         let span = st.span;
                         let (lo, hi) = st.accs.split_at_mut(lvl + 1);
                         let (child, parent) = (&hi[0], &mut lo[acc_lvl]);
@@ -2112,18 +2489,19 @@ impl RowEnv<'_> {
 }
 
 /// Compone `rect` del plan en `buf` (RGBA no premultiplicado del tamaño del documento).
-fn render_rows(env: &RowEnv, plan: &[Node], rect: Rect, buf: &mut [u8]) {
+/// `base`: fila del documento con la que empieza `buf` (0 = el búfer entero del documento).
+fn render_rows(env: &RowEnv, plan: &[Node], rect: Rect, base: u32, buf: &mut [u8]) {
     let w = env.width as usize;
     let [x0, y0, x1, y1] = rect;
     let span = (x1 - x0) as usize;
     buf.par_chunks_mut(w * 4)
         .enumerate()
-        .skip(y0 as usize)
+        .skip((y0 - base) as usize)
         .take((y1 - y0) as usize)
         .for_each_init(
             || RowState::new(span),
             |st, (y, row)| {
-                let y = y as u32;
+                let y = y as u32 + base;
                 st.accs[0].fill([0.0; 4]);
                 st.bases[0].fill(0.0);
                 // En gris / monocromo la conversión es solo del dibujo: el papel cebolla va
@@ -2132,7 +2510,7 @@ fn render_rows(env: &RowEnv, plan: &[Node], rect: Rect, buf: &mut [u8]) {
                 st.onion_done = onion_after;
                 env.run(plan, st, y, x0, x1, 0, 0, 1.0, false, false);
                 if !st.onion_done {
-                    draw_onion(&mut st.accs[0], env.onion, env.onion_opacity, y, x0, x1);
+                    draw_onion(&mut st.accs[0], env.onion, y, x0, x1);
                 }
 
                 let out = &mut row[x0 as usize * 4..x1 as usize * 4];
@@ -2151,47 +2529,30 @@ fn render_rows(env: &RowEnv, plan: &[Node], rect: Rect, buf: &mut [u8]) {
                 // En modo Color solo cuesta esta comparación por fila.
                 if onion_after {
                     env.color_mode.apply(out);
-                    overlay_onion(out, env.onion, env.onion_opacity, y, x0, x1);
+                    overlay_onion(out, env.onion, y, x0, x1);
                 }
             },
         );
 }
 
 #[inline(always)]
-fn draw_onion(acc: &mut [[f32; 4]], onion: &[(&TiledSurface, [f32; 3])], opacity: f32, y: u32, x0: u32, x1: u32) {
-    for (surf, tint) in onion {
-        surf.row_spans(y, x0, x1, |xs, px, n| {
-            let Some(src) = px else { return };
-            let o = (xs - x0) as usize;
-            for i in 0..n as usize {
-                let a = src[i * 4 + 3] as f32 * (1.0 / 255.0) * opacity;
-                if a > 0.0 {
-                    composite_px(&mut acc[o + i], BlendMode::Normal, *tint, a);
-                }
-            }
-        });
+fn draw_onion(acc: &mut [[f32; 4]], onion: &[OnionEntry], y: u32, x0: u32, x1: u32) {
+    for e in onion {
+        e.for_each_px(y, x0, x1, |k, tint, a| composite_px(&mut acc[k], BlendMode::Normal, tint, a));
     }
 }
 
 /// Papel cebolla sobre una fila RGBA8 no premultiplicada ya convertida.
-fn overlay_onion(row: &mut [u8], onion: &[(&TiledSurface, [f32; 3])], opacity: f32, y: u32, x0: u32, x1: u32) {
-    for (surf, tint) in onion {
-        surf.row_spans(y, x0, x1, |xs, px, n| {
-            let Some(src) = px else { return };
-            let o = (xs - x0) as usize;
-            for i in 0..n as usize {
-                let sa = src[i * 4 + 3] as f32 * (1.0 / 255.0) * opacity;
-                if sa <= 0.0 {
-                    continue;
-                }
-                let d = &mut row[(o + i) * 4..(o + i) * 4 + 4];
-                let under = d[3] as f32 / 255.0 * (1.0 - sa);
-                let oa = sa + under;
-                for k in 0..3 {
-                    d[k] = to_u8((tint[k] * sa + d[k] as f32 / 255.0 * under) / oa);
-                }
-                d[3] = to_u8(oa);
+fn overlay_onion(row: &mut [u8], onion: &[OnionEntry], y: u32, x0: u32, x1: u32) {
+    for e in onion {
+        e.for_each_px(y, x0, x1, |k, tint, sa| {
+            let d = &mut row[k * 4..k * 4 + 4];
+            let under = d[3] as f32 / 255.0 * (1.0 - sa);
+            let oa = sa + under;
+            for c in 0..3 {
+                d[c] = to_u8((tint[c] * sa + d[c] as f32 / 255.0 * under) / oa);
             }
+            d[3] = to_u8(oa);
         });
     }
 }

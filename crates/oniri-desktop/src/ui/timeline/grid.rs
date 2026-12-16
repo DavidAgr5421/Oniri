@@ -1,10 +1,10 @@
 //! Cuerpo de la línea de tiempo: columna de pistas, regla, rejilla de cels y cabezal.
-use super::select::{hit_test, Geom, Gesture, ROW_H};
+use super::select::{hit_test, Geom, Gesture, CEL_H, ROW_H};
 use super::{
     block_end, boundary_at, clamp_scroll, drag_range, extent_end, frame_to_x, scroll_to_frame, visible_frames, x_to_frame, zoom_scroll,
-    Handle, RangeDrag, TimelineUi,
+    Handle, OnionDrag, RangeDrag, TimelineUi,
 };
-use crate::document::{Ranges, MAX_FRAME, MIN_START_FRAME};
+use crate::document::{bracket_count, Ranges, MAX_FRAME, MAX_ONION, MIN_START_FRAME};
 use crate::ui::prelude::*;
 use egui::{pos2, vec2, Align2, Color32, FontId, Painter, Rect, Sense, Stroke, StrokeKind, Vec2};
 
@@ -12,6 +12,25 @@ pub(super) const RULER_H: f32 = 28.0;
 /// Tiradores del rango: franja inferior de la regla, por fuera del rango (nunca se solapan).
 pub(super) const HANDLE_W: f32 = 8.0;
 const HANDLE_H: f32 = 13.0;
+
+/// Corchetes del papel cebolla: franja superior de la regla (los del rango usan la inferior).
+const BRACKET_H: f32 = 13.0;
+
+fn bracket_rect(ruler: Rect, next: bool, edge: f32) -> Rect {
+    let x = if next { edge } else { edge - HANDLE_W };
+    Rect::from_min_size(pos2(x, ruler.min.y), vec2(HANDLE_W, BRACKET_H))
+}
+
+/// Corchete `[` (anterior) o `]` (siguiente) pegado al borde de los frames con papel cebolla.
+fn paint_bracket(p: &Painter, r: Rect, next: bool, col: Color32) {
+    let (bar, dir) = if next { (r.min.x + 1.0, 1.0) } else { (r.max.x - 1.0, -1.0) };
+    let st = Stroke::new(2.0_f32, col);
+    p.vline(bar, r.y_range(), st);
+    // Remates hacia fuera, como un corchete que abraza los frames.
+    for y in [r.min.y + 1.0, r.max.y - 1.0] {
+        p.hline(bar.min(bar + dir * 5.0)..=bar.max(bar + dir * 5.0), y, st);
+    }
+}
 
 fn handle_rect(ruler: Rect, handle: Handle, edge: f32) -> Rect {
     let x = match handle {
@@ -89,7 +108,7 @@ impl OniriApp {
 
         let n_rows = tracks.len();
         // Arrastrando se puede seguir avanzando más allá de la extensión actual.
-        if tl.gesture.dragging() {
+        if tl.gesture.dragging() || tl.kgesture.dragging() {
             ext_end = ext_end.max(x_to_frame(tl.scroll_x + grid.width(), cw).saturating_add(super::EXTENT_PAD)).min(MAX_FRAME);
         }
         let content_w = frame_to_x(ext_end.saturating_add(1), cw) + 40.0;
@@ -128,8 +147,8 @@ impl OniriApp {
         }
         tl.last_frame = Some(cur);
         // Al arrastrar contra un borde (rango, frames o duración), la vista avanza sola.
-        let dragging = tl.gesture.dragging();
-        if (tl.range_drag.is_some() || dragging) && ui.input(|i| i.pointer.primary_down()) {
+        let dragging = tl.gesture.dragging() || tl.kgesture.dragging();
+        if (tl.range_drag.is_some() || tl.onion_drag.is_some() || dragging) && ui.input(|i| i.pointer.primary_down()) {
             if let Some(p) = ui.input(|i| i.pointer.latest_pos()) {
                 let margin = if dragging { 14.0 } else { 6.0 };
                 let step = |v: f32, lo: f32, hi: f32| if v < lo + margin { -1.0 } else if v > hi - margin { 1.0 } else { 0.0 };
@@ -167,7 +186,9 @@ impl OniriApp {
 
         let mut select: Option<usize> = None;
         let mut toggle_vis: Option<usize> = None;
+        let mut toggle_onion: Option<(usize, bool, bool)> = None;
         let mut goto: Option<i32> = None;
+        let mut add_key: Option<u32> = None;
 
         // --- Interacción -------------------------------------------------------------------
         let rz = ui.interact(
@@ -213,6 +234,48 @@ impl OniriApp {
             }
         }
         if hot_handle.is_some() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+        }
+
+        // Corchetes del papel cebolla: siguen al cabezal y se ajustan a los inicios de dibujo de
+        // la pista de referencia. Van arriba del todo (no tocan los tiradores del rango).
+        let (prev_starts, next_starts) = self.doc.onion_bracket_starts();
+        let (cnt_prev, cnt_next) = (self.doc.onion.prev_count, self.doc.onion.next_count);
+        let prev_edge = match cnt_prev.min(prev_starts.len() as u8) {
+            0 => x_of(cur),
+            n => x_of(prev_starts[n as usize - 1]),
+        };
+        let next_edge = match cnt_next.min(next_starts.len() as u8) {
+            0 => x_of(cur.saturating_add(1)),
+            n => x_of(next_starts[n as usize - 1].saturating_add(1)),
+        };
+        let mut hot_bracket: Option<bool> = tl.onion_drag.map(|d| d.next);
+        if self.doc.onion.enabled {
+            for (next, edge) in [(false, prev_edge), (true, next_edge)] {
+                let r = bracket_rect(ruler, next, edge).intersect(ruler);
+                if r.width() <= 0.0 {
+                    continue;
+                }
+                let id = if next { "onion_next" } else { "onion_prev" };
+                let h = ui.interact(r, base.with(id), Sense::drag());
+                if h.hovered() {
+                    hot_bracket = Some(next);
+                }
+                if h.drag_started() {
+                    if let Some(p) = ui.input(|i| i.pointer.press_origin()) {
+                        let boundary = boundary_at(edge - grid.min.x + sx, cw);
+                        let (starts, frame) = if next { (&next_starts, boundary.saturating_sub(1)) } else { (&prev_starts, boundary) };
+                        let n0 = bracket_count(starts, frame, next).min(MAX_ONION);
+                        tl.onion_drag = Some(OnionDrag { next, offset: p.x - edge, n0, moved: false });
+                    }
+                }
+                if tl.onion_drag.is_none() {
+                    let (n, what) = if next { (cnt_next, "siguientes") } else { (cnt_prev, "anteriores") };
+                    h.on_hover_text(format!("Papel cebolla: {n} {what} (arrastra; Ctrl = ambos lados)"));
+                }
+            }
+        }
+        if hot_bracket.is_some() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
         }
 
@@ -262,7 +325,12 @@ impl OniriApp {
                 if ui.interact(row.intersect(track_rows), base.with(("row", layer.id)), Sense::click()).clicked() {
                     select = Some(idx);
                 }
-                let eye = Rect::from_center_size(pos2(row.min.x + 22.0, row.center().y), Vec2::splat(22.0));
+                if self.key_head(ui, &tp, track_rows, row, layer, base.with(("addkey", layer.id))) {
+                    add_key = Some(layer.id);
+                }
+                // Los controles de la pista van centrados en la franja de cels (debajo, la de claves).
+                let cy = row.min.y + CEL_H * 0.5;
+                let eye = Rect::from_center_size(pos2(row.min.x + 22.0, cy), Vec2::splat(22.0));
                 let er = ui.interact(eye.intersect(track_rows), base.with(("eye", layer.id)), Sense::click());
                 if er.hovered() {
                     tp.rect_filled(eye, 5.0, pal::BG_HOVER());
@@ -277,14 +345,29 @@ impl OniriApp {
                 let n = tl.counts.get(r).map_or(0, |c| c.1);
                 let bg = tp.layout_no_wrap(format!("{}c", n), FontId::monospace(10.0), pal::TEXT_DIM());
                 let bw = bg.size().x + 10.0;
-                let badge = Rect::from_center_size(pos2(row.max.x - 8.0 - bw * 0.5, row.center().y), vec2(bw, 16.0));
+                let badge = Rect::from_center_size(pos2(row.max.x - 8.0 - bw * 0.5, cy), vec2(bw, 16.0));
                 tp.rect_filled(badge, 8.0, pal::BG_INPUT());
                 tp.galley(badge.center() - bg.size() * 0.5, bg, pal::TEXT_DIM());
 
-                let name_rect = Rect::from_min_max(pos2(row.min.x + 38.0, row.min.y), pos2(badge.min.x - 6.0, row.max.y));
+                // Papel cebolla de la pista (Alt+clic = solo esta).
+                let onion_btn = Rect::from_center_size(pos2(badge.min.x - 16.0, cy), Vec2::splat(20.0));
+                if onion_btn.min.x > row.min.x + 60.0 {
+                    let orr = ui.interact(onion_btn.intersect(track_rows), base.with(("onion", layer.id)), Sense::click());
+                    if orr.hovered() {
+                        tp.rect_filled(onion_btn, 5.0, pal::BG_HOVER());
+                    }
+                    if orr.clicked() {
+                        toggle_onion = Some((idx, !layer.onion, ui.input(|i| i.modifiers.alt)));
+                    }
+                    orr.on_hover_text("Papel cebolla de esta pista (Alt+clic: solo esta)");
+                    let col = if layer.onion { pal::HIGHLIGHT() } else { pal::TEXT_DIM().gamma_multiply(0.6) };
+                    theme::paint_icon(&tp, Rect::from_center_size(onion_btn.center(), Vec2::splat(14.0)), Icon::Onion, col);
+                }
+
+                let name_rect = Rect::from_min_max(pos2(row.min.x + 38.0, row.min.y), pos2(if onion_btn.min.x > row.min.x + 60.0 { onion_btn.min.x } else { badge.min.x } - 6.0, row.min.y + CEL_H));
                 if name_rect.width() > 4.0 {
                     tp.with_clip_rect(name_rect.intersect(track_rows)).text(
-                        pos2(name_rect.min.x, row.center().y),
+                        pos2(name_rect.min.x, cy),
                         Align2::LEFT_CENTER,
                         &layer.name,
                         FontId::proportional(11.0),
@@ -328,7 +411,7 @@ impl OniriApp {
                 let active_row = idx == self.doc.active;
                 for span in layer.spans_in(first, last) {
                     let end = block_end(span, range.end);
-                    let b = Rect::from_min_max(pos2(x_of(span.start), y), pos2(x_of(end), y + ROW_H)).shrink2(vec2(1.0, 4.0));
+                    let b = Rect::from_min_max(pos2(x_of(span.start), y), pos2(x_of(end), y + CEL_H)).shrink2(vec2(1.0, 4.0));
                     let act = active_row && cur >= span.start && cur < span.end;
                     if span.end == i32::MAX {
                         // Tramo abierto: el cel se sigue viendo más allá del bloque.
@@ -369,12 +452,14 @@ impl OniriApp {
                         }
                     }
                 }
+                self.paint_key_lane(&gp, tl, &geom, r, layer, first, last);
             }
             dim_outside(&gp, rows_rect, range_x0, range_x1);
             let bound = Stroke::new(1.0_f32, pal::ACCENT_LAVENDER().gamma_multiply(0.6));
             gp.vline(range_x0, rows_rect.y_range(), bound);
             gp.vline(range_x1, rows_rect.y_range(), bound);
             self.paint_gestures(ui, &gp, tl, &geom, hover);
+            self.paint_key_readout(ui, tl);
             // Indicadores de desplazamiento.
             let ind = pal::TEXT_DIM().gamma_multiply(0.4);
             if max_x > 0.0 {
@@ -428,6 +513,12 @@ impl OniriApp {
                 let col = if hot_handle == Some(handle) { pal::HIGHLIGHT() } else { pal::ACCENT_LAVENDER() };
                 paint_handle(&rp, handle_rect(ruler, handle, edge), handle, col);
             }
+            if self.doc.onion.enabled {
+                for (next, edge) in [(false, prev_edge), (true, next_edge)] {
+                    let col = if hot_bracket == Some(next) { pal::HIGHLIGHT() } else if next { Color32::from_rgb(129, 170, 240) } else { Color32::from_rgb(236, 132, 170) };
+                    paint_bracket(&rp, bracket_rect(ruler, next, edge), next, col);
+                }
+            }
         }
 
         // --- Cabezal ---------------------------------------------------------------------------
@@ -459,8 +550,49 @@ impl OniriApp {
                 self.doc.mark_all_dirty();
             }
         }
+        if let Some((i, on, solo)) = toggle_onion {
+            self.doc.set_layer_onion(i, on, solo);
+        }
         if let Some(f) = goto {
             self.set_frame(f);
+        }
+        if let Some(id) = add_key {
+            self.add_motion_key_in(tl, id);
+        }
+        if !self.doc.onion.enabled {
+            tl.onion_drag = None; // se apagó a mitad del arrastre
+        }
+        if let Some(mut d) = tl.onion_drag {
+            if let Some(p) = ui.input(|i| i.pointer.latest_pos()) {
+                let boundary = boundary_at(p.x - d.offset - grid.min.x + sx, cw);
+                let (starts, frame) = if d.next { (&next_starts, boundary.saturating_sub(1)) } else { (&prev_starts, boundary) };
+                let n = bracket_count(starts, frame, d.next).min(MAX_ONION);
+                // Pulsar no cambia nada: la cuenta configurada puede superar los dibujos que hay.
+                d.moved |= n != d.n0;
+                tl.onion_drag = Some(d);
+                if d.moved {
+                    let both = ui.input(|i| i.modifiers.command);
+                    let mut o = self.doc.onion;
+                    if both {
+                        (o.prev_count, o.next_count) = (n, n);
+                    } else if d.next {
+                        o.next_count = n;
+                    } else {
+                        o.prev_count = n;
+                    }
+                    if o != self.doc.onion {
+                        self.doc.onion = o;
+                        self.doc.mark_all_dirty();
+                    }
+                }
+                ui.ctx().request_repaint();
+            }
+            if !ui.input(|i| i.pointer.primary_down()) {
+                tl.onion_drag = None;
+                if d.moved {
+                    self.save_anim_prefs();
+                }
+            }
         }
         if let Some(d) = tl.range_drag {
             if let Some(p) = ui.input(|i| i.pointer.latest_pos()) {
@@ -479,7 +611,9 @@ impl OniriApp {
         } else {
             tl.revalidate(&self.doc);
         }
-        if let Some((idx, frame)) = tl.ctx {
+        if let Some((layer, frame)) = tl.key_ctx {
+            gr.context_menu(|ui| self.key_menu(ui, tl, layer, frame));
+        } else if let Some((idx, frame)) = tl.ctx {
             gr.context_menu(|ui| self.timeline_menu(ui, tl, idx, frame));
         }
     }

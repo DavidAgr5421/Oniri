@@ -10,12 +10,14 @@ mod dock;
 mod dock_area;
 mod edit_menu;
 mod filters;
+mod graph_editor;
 mod guides;
 mod io_ui;
 mod keys_ui;
 mod tool_gradient;
 mod tool_ruler;
 mod tool_liquify;
+mod tool_motion;
 mod brush_props;
 mod tool_blend;
 mod tool_decoration;
@@ -24,6 +26,7 @@ mod tool_select;
 mod tool_shape;
 mod tool_transform;
 mod layers;
+mod light_table_ui;
 mod menubar;
 mod new_doc;
 mod pen_settings;
@@ -33,6 +36,7 @@ mod subtool_cfg;
 mod tool_memory;
 mod timeline;
 mod titlebar;
+mod welcome;
 mod widgets;
 mod workspace_ui;
 
@@ -43,16 +47,19 @@ pub(crate) struct UiState {
     pub color: color::ColorUi,
     pub layers: layers::LayersUi,
     pub timeline: timeline::TimelineUi,
+    pub light: light_table_ui::LightUi,
     pub menubar: menubar::MenubarUi,
     pub rail: rail::RailUi,
     pub select: tool_select::SelectUi,
     pub transform: tool_transform::TransformUi,
     pub filters: filters::FiltersUi,
+    pub graph: graph_editor::GraphEditorUi,
     pub shape: tool_shape::ShapeUi,
     pub io: io_ui::IoUi,
     pub gradient: tool_gradient::GradientUi,
     pub ruler: tool_ruler::RulerUi,
     pub liquify: tool_liquify::LiquifyUi,
+    pub motion: tool_motion::MotionUi,
     pub blend: tool_blend::BlendUi,
     pub decoration: tool_decoration::DecorationUi,
     pub text: tool_text::TextUi,
@@ -64,12 +71,15 @@ pub(crate) struct UiState {
     pub keys: keys_ui::KeysUi,
     pub session: session::SessionUi,
     pub new_doc: new_doc::NewDocUi,
+    pub welcome: welcome::WelcomeUi,
     pub tools: tool_memory::ToolMemory,
     pub subtool: subtool_cfg::SubtoolUi,
     pub panels: dock_area::PanelsUi,
     pub workspace: workspace_ui::WorkspaceUi,
     /// Dónde se guardan las preferencias de animación (`None` en tests y benchmark).
     pub anim_prefs: Option<std::path::PathBuf>,
+    /// Hay ajustes del papel cebolla cambiados sin guardar (se guardan al soltar el control).
+    pub onion_unsaved: bool,
 }
 
 impl UiState {

@@ -164,7 +164,7 @@ impl Document {
     pub(super) fn ancestors_opacity(&self, idx: usize) -> f32 {
         let mut o = 1.0;
         self.all_ancestors(idx, |a| {
-            o *= a.opacity;
+            o *= a.opacity * a.motion_opacity(self.frame);
             true
         });
         o
@@ -490,6 +490,7 @@ impl Document {
         }
         for c in copies.iter_mut() {
             c.id = map[&c.id];
+            c.onion = false; // la marca de papel cebolla no se hereda en las copias
             if let Some(np) = c.parent.and_then(|p| map.get(&p)) {
                 c.parent = Some(*np);
             }
@@ -517,6 +518,12 @@ impl Document {
         }
         let before = self.metas();
         let block: Vec<Layer> = self.layers.drain(s..=idx).collect();
+        let deleted_ids: Vec<u32> = block.iter().map(|l| l.id).collect();
+        for l in &mut self.layers {
+            if l.motion_parent.is_some_and(|p| deleted_ids.contains(&p)) {
+                l.motion_parent = None;
+            }
+        }
         let new_len = self.layers.len();
         let cand = s.saturating_sub(1);
         self.active = if cand == 0 && new_len > 1 { 1 } else { cand.min(new_len.saturating_sub(1)) };
@@ -553,6 +560,9 @@ impl Document {
             return Err("La carpeta está bloqueada");
         }
         let s = subtree_start(&self.layers, idx);
+        if self.layers[s..=idx].iter().any(|l| !l.motion.is_empty()) {
+            return Err(motion::MERGE_REFUSED);
+        }
         let plan = build_scope(&self.layers, Some(f.id), s, idx, None);
         let (w, h) = (self.width, self.height);
         let buf = self.render_plan(&plan);
@@ -587,6 +597,11 @@ impl Document {
         let flags = self.merge_flags(include_paper);
         if !self.layers.iter().enumerate().any(|(i, l)| flags[i] && l.paper.is_none() && !l.folder) {
             return Err("No hay capas visibles que combinar");
+        }
+        // Si las originales se eliminan, sus claves se perderían; conservándolas, la capa nueva
+        // hornea solo lo que se ve en el frame actual.
+        if !keep_original && self.layers.iter().enumerate().any(|(i, l)| flags[i] && l.paper.is_none() && !l.motion.is_empty()) {
+            return Err(motion::MERGE_REFUSED);
         }
         let (w, h) = (self.width, self.height);
         let plan = build_plan(&self.layers, Some(&flags));

@@ -28,7 +28,7 @@ pub enum CelLength {
     OneFrame,
 }
 
-/// Preferencias del cel automático (`%APPDATA%\Oniri\animation.json`).
+/// Preferencias del cel automático.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AutoCel {
@@ -36,10 +36,20 @@ pub struct AutoCel {
     pub length: CelLength,
 }
 
+/// Preferencias de animación (`%APPDATA%\Oniri\animation.json`): cel automático (campos al
+/// nivel raíz, como siempre) y ajustes del papel cebolla (`onion`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AnimPrefs {
+    #[serde(flatten)]
+    pub auto_cel: AutoCel,
+    pub onion: super::OnionSkin,
+}
+
 /// `animation.json` ocupa menos de 1 KB; un archivo mucho mayor se considera corrupto.
 const MAX_PREFS_BYTES: u64 = 64 * 1024;
 
-impl AutoCel {
+impl AnimPrefs {
     pub fn default_path() -> PathBuf {
         crate::appearance::Appearance::config_path().with_file_name("animation.json")
     }
@@ -52,7 +62,9 @@ impl AutoCel {
             std::fs::File::open(path)?.take(MAX_PREFS_BYTES).read_to_string(&mut text)?;
             Ok(text)
         };
-        read().ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+        let mut p: Self = read().ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+        p.onion = p.onion.sanitized();
+        p
     }
 
     pub fn save_to(&self, path: &Path) -> Result<(), String> {
@@ -360,15 +372,6 @@ impl Layer {
         Some(CelSpan { start, end, cel })
     }
 
-    /// Cels vecinos para el papel cebolla: el del tramo anterior y el del siguiente.
-    pub fn neighbor_cels(&self, frame: i32) -> (Option<u32>, Option<u32>) {
-        let cur = self.cel_at(frame);
-        let cur_start = self.exposure.range(..=frame).next_back().map_or(i32::MIN, |(k, _)| *k);
-        let prev = self.exposure.range(..cur_start).rev().find_map(|(_, v)| v.filter(|c| Some(*c) != cur));
-        let next = self.exposure.range(frame + 1..).find_map(|(_, v)| v.filter(|c| Some(*c) != cur));
-        (prev, next)
-    }
-
     /// Número de tramos de cel visibles en `min_frame..=max_frame`.
     pub fn cel_count(&self, min_frame: i32, max_frame: i32) -> usize {
         self.spans(min_frame, max_frame).len()
@@ -489,13 +492,27 @@ impl Document {
             return Err("La capa está bloqueada");
         }
         let before = l.exposure.clone();
+        let lt_before = l.lt.clone();
         let (mut added, mut removed) = (Vec::new(), Vec::new());
         f(l, w, h, &mut added, &mut removed)?;
         l.normalize_exposure();
         let after = l.exposure.clone();
         let layer_id = l.id;
+        // Un cel eliminado se lleva su tabla de mesa de luz (los ids se pueden reutilizar al
+        // deshacer): va en el mismo paso, así deshacer la devuelve.
+        for (id, _) in &removed {
+            l.lt.per_cel.remove(id);
+        }
+        let lt_after = l.lt.clone();
         if before != after || !added.is_empty() || !removed.is_empty() {
-            self.push_history(HistoryEntry::Anim { layer_id, before, after, added, removed });
+            let anim = HistoryEntry::Anim { layer_id, before, after, added, removed };
+            let frame = self.frame;
+            if lt_before != lt_after {
+                let lt = HistoryEntry::LightTable { layer_id, before: Box::new(lt_before), after: Box::new(lt_after), frame };
+                self.push_history(HistoryEntry::Batch(vec![anim, lt]));
+            } else {
+                self.push_history(anim);
+            }
             self.mark_all_dirty();
         }
         self.ensure_resident();
@@ -904,11 +921,22 @@ mod tests {
     #[test]
     fn auto_cel_prefs_round_trip() {
         let path = std::env::temp_dir().join(format!("oniri-anim-prefs-{}.json", std::process::id()));
-        let p = AutoCel { held: HeldFrame::NewCopy, length: CelLength::OneFrame };
+        let mut p = AnimPrefs { auto_cel: AutoCel { held: HeldFrame::NewCopy, length: CelLength::OneFrame }, ..Default::default() };
+        p.onion.prev_count = 3;
+        p.onion.color_mode = crate::document::OnionColor::HalfColor;
+        p.onion.hide_locked = false;
         p.save_to(&path).unwrap();
-        assert_eq!(AutoCel::load_from(&path), p);
+        assert_eq!(AnimPrefs::load_from(&path), p);
+        // Un archivo anterior (solo cel automático) carga con el papel cebolla por defecto.
+        std::fs::write(&path, r#"{"held":"NewBlank","length":"OneFrame"}"#).unwrap();
+        let old = AnimPrefs::load_from(&path);
+        assert_eq!((old.auto_cel.held, old.onion), (HeldFrame::NewBlank, crate::document::OnionSkin::default()));
+        // Valores fuera de rango se acotan.
+        std::fs::write(&path, r#"{"onion":{"prev_count":99,"start_opacity":7.0,"step":-1.0}}"#).unwrap();
+        let wild = AnimPrefs::load_from(&path).onion;
+        assert_eq!((wild.prev_count, wild.start_opacity, wild.step), (5, 1.0, 0.0));
         std::fs::write(&path, "basura").unwrap();
-        assert_eq!(AutoCel::load_from(&path), AutoCel { held: HeldFrame::EditCel, length: CelLength::UntilNext });
+        assert_eq!(AnimPrefs::load_from(&path), AnimPrefs::default());
         std::fs::remove_file(&path).unwrap();
     }
 
@@ -1199,9 +1227,10 @@ mod tests {
         paint(&mut d, 3, 3, [0, 0, 0, 255]); // cel C en 7
         let l = &d.layers[d.active];
         let (a, b, c) = (l.cel_at(1).unwrap(), l.cel_at(4).unwrap(), l.cel_at(7).unwrap());
+        let cels = |f| l.onion_cels(f, 1, 1).iter().map(|o| (o.cel, o.next)).collect::<Vec<_>>();
         // En el frame 4 (cel B): anterior = A, siguiente = C (aunque el frame 5 esté vacío).
-        assert_eq!(l.neighbor_cels(4), (Some(a), Some(c)));
+        assert_eq!(cels(4), vec![(a, false), (c, true)]);
         // En el frame 2 (A retenido): no hay anterior, siguiente = B.
-        assert_eq!(l.neighbor_cels(2), (None, Some(b)));
+        assert_eq!(cels(2), vec![(b, true)]);
     }
 }

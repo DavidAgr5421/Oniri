@@ -67,7 +67,7 @@ impl Rig {
 
     /// Centro de la celda (fila, frame).
     fn at(&self, row: usize, f: i32) -> Pos2 {
-        pos2(self.x(f) + self.a.ui.timeline.cell_w * 0.5, 70.0 + 38.0 * row as f32 + 19.0)
+        pos2(self.x(f) + self.a.ui.timeline.cell_w * 0.5, 70.0 + select::ROW_H * row as f32 + select::CEL_H * 0.5)
     }
 
     fn button(&mut self, p: Pos2, pressed: bool, mods: Modifiers) {
@@ -413,4 +413,235 @@ fn ctrl_v_over_the_timeline_yields_to_a_newer_system_clipboard() {
     r.a.ui.timeline.probe = || Some(ClipMark::Seq(1));
     r.a.doc.add_layer(false);
     assert!(!paste(&mut r), "la capa activa no es de animación");
+}
+
+#[test]
+fn onion_brackets_follow_the_playhead_snap_to_drawings_and_persist() {
+    use crate::document::AnimPrefs;
+    let mut r = Rig::new(1);
+    r.cels(0, &[(1, 2), (4, 2), (7, 2), (10, 2), (13, 2), (16, 2)]);
+    let path = std::env::temp_dir().join(format!("oniri-onion-brackets-{}.json", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    r.a.load_anim_prefs(path.clone());
+    r.a.set_frame(7);
+    r.frame(NONE, vec![]);
+    let counts = |r: &Rig| (r.a.doc.onion.prev_count, r.a.doc.onion.next_count);
+    assert_eq!(counts(&r), (1, 1));
+    let depth = r.undo_depth();
+    let y = 48.0; // franja superior de la regla; los tiradores del rango usan la inferior
+
+    // Siguiente: el corchete está junto al inicio del primer dibujo posterior (10); arrastrarlo
+    // hasta el frame 14 abarca los dibujos que empiezan en 10 y 13.
+    r.drag(pos2(r.x(11) + 4.0, y), pos2(r.x(14) + 4.0, y), NONE);
+    assert_eq!(counts(&r), (1, 2));
+    // Anterior: de 4 a 1.
+    r.drag(pos2(r.x(4) - 4.0, y), pos2(r.x(1) - 4.0, y), NONE);
+    assert_eq!(counts(&r), (2, 2));
+    // Ctrl mueve los dos lados con el mismo valor.
+    r.drag(pos2(r.x(14) + 4.0, y), pos2(r.x(17) + 4.0, y), CTRL);
+    assert_eq!(counts(&r), (3, 3));
+    // Hasta el cabezal: cero dibujos de ese lado; más allá del cabezal no pasa.
+    r.drag(pos2(r.x(1) - 4.0, y), pos2(r.x(12) - 4.0, y), NONE);
+    assert_eq!(counts(&r), (0, 3));
+    // Nunca pasa de 5 ni de los dibujos que hay.
+    r.drag(pos2(r.x(17) + 4.0, y), pos2(r.x(200) + 4.0, y), NONE);
+    assert_eq!(counts(&r).1, 3);
+    // Se guardó al soltar.
+    assert_eq!(AnimPrefs::load_from(&path).onion.next_count, 3);
+    assert_eq!(AnimPrefs::load_from(&path).onion.prev_count, 0);
+
+    // No toca el rango de reproducción ni el historial; el resto de la regla sigue moviendo el cabezal.
+    assert_eq!((r.a.frame_range(), r.undo_depth()), (FrameRange::new(1, 24), depth));
+    r.drag(pos2(r.x(20) + 4.0, y), pos2(r.x(2) + 4.0, y), NONE);
+    assert_eq!((r.a.doc.frame, counts(&r)), (2, (0, 3)));
+    // Con el papel cebolla apagado no hay corchetes que arrastrar: la regla mueve el cabezal.
+    r.a.doc.onion.enabled = false;
+    let (from, to) = (pos2(r.x(3) + 4.0, y), pos2(r.x(6) + 4.0, y));
+    r.drag(from, to, NONE);
+    assert_eq!(r.a.doc.frame, 6);
+    std::fs::remove_file(&path).ok();
+}
+
+#[test]
+fn pressing_a_bracket_keeps_a_count_above_the_available_drawings() {
+    let mut r = Rig::new(1);
+    r.cels(0, &[(1, 2), (4, 2), (7, 2), (10, 2), (13, 2), (16, 2)]);
+    let path = std::env::temp_dir().join(format!("oniri-onion-press-{}.json", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    r.a.load_anim_prefs(path.clone());
+    r.a.set_frame(7);
+    r.a.doc.onion.next_count = 5; // solo hay 3 dibujos posteriores (10, 13 y 16)
+    r.frame(NONE, vec![]);
+    let y = 48.0;
+    let edge = pos2(r.x(17) + 4.0, y);
+    // Pulsar y soltar sin mover no toca la cuenta ni guarda nada.
+    r.click(edge, NONE);
+    assert_eq!(r.a.doc.onion.next_count, 5);
+    assert!(!path.exists());
+    // Un arrastre que no cambia de dibujo tampoco.
+    r.drag(edge, edge + vec2(3.0, 0.0), NONE);
+    assert_eq!(r.a.doc.onion.next_count, 5);
+    // Moverlo a otro inicio sí cambia la cuenta.
+    r.drag(edge, pos2(r.x(14) + 4.0, y), NONE);
+    assert_eq!(r.a.doc.onion.next_count, 2);
+    // Apagar el papel cebolla a mitad del arrastre lo cancela.
+    r.hold_drag(pos2(r.x(14) + 4.0, y), pos2(r.x(11) + 4.0, y), NONE);
+    r.a.doc.onion.enabled = false;
+    r.frame(NONE, vec![]);
+    assert!(r.a.ui.timeline.onion_drag.is_none());
+    std::fs::remove_file(&path).ok();
+}
+
+/// Centro de la celda (fila, frame) en la fila de claves, bajo los cels.
+fn lane(r: &Rig, row: usize, f: i32) -> Pos2 {
+    pos2(r.x(f) + r.a.ui.timeline.cell_w * 0.5, 70.0 + select::ROW_H * row as f32 + select::CEL_H + select::KEY_H * 0.5)
+}
+
+fn keys_of(r: &Rig, row: usize) -> Vec<i32> {
+    r.a.doc.layers[r.a.doc.anim_tracks()[row]].motion.keys().copied().collect()
+}
+
+fn put_keys(r: &mut Rig, row: usize, frames: &[i32]) {
+    let i = r.a.doc.anim_tracks()[row];
+    for &f in frames {
+        let id = r.a.doc.layers[i].id;
+        r.a.doc.motion_add_key(id, f).unwrap();
+    }
+    r.frame(NONE, vec![]);
+}
+
+fn selected_keys(r: &Rig) -> Vec<i32> {
+    r.a.ui.timeline.ksel.iter().map(|(_, f)| f).collect()
+}
+
+#[test]
+fn clicking_the_key_lane_selects_keys_and_moves_the_playhead() {
+    let mut r = Rig::new(2);
+    r.cels(0, &[(1, 3)]);
+    put_keys(&mut r, 0, &[3, 6, 9]);
+    let base = r.undo_depth();
+    r.click(lane(&r, 0, 6), NONE);
+    assert_eq!((selected_keys(&r), r.a.doc.frame), (vec![6], 6));
+    assert!(r.a.ui.timeline.sel.is_empty(), "no selecciona frames de cel");
+    // Mayús extiende por la pista; Ctrl añade y quita.
+    r.click(lane(&r, 0, 9), Modifiers::SHIFT);
+    assert_eq!(selected_keys(&r), vec![6, 9]);
+    r.click(lane(&r, 0, 3), CTRL);
+    assert_eq!(selected_keys(&r), vec![3, 6, 9]);
+    r.click(lane(&r, 0, 6), CTRL);
+    assert_eq!(selected_keys(&r), vec![3, 9]);
+    // Un clic simple sobre una de varias la deja sola; un hueco las suelta y mueve el cabezal.
+    r.click(lane(&r, 0, 9), NONE);
+    assert_eq!(selected_keys(&r), vec![9]);
+    r.click(lane(&r, 0, 12), NONE);
+    assert_eq!((selected_keys(&r), r.a.doc.frame), (vec![], 12));
+    // Pulsar la franja de cels suelta las claves y sí selecciona el cel.
+    r.click(lane(&r, 0, 6), NONE);
+    r.click(r.at(0, 2), NONE);
+    assert!(selected_keys(&r).is_empty());
+    assert_eq!(r.selection(0), vec![(1, 4)]);
+    // Esc deselecciona.
+    r.click(lane(&r, 0, 6), NONE);
+    r.key(Key::Escape, NONE);
+    assert!(selected_keys(&r).is_empty());
+    assert_eq!(r.undo_depth(), base, "seleccionar no deja historial");
+}
+
+#[test]
+fn dragging_keys_retimes_copies_with_alt_cancels_with_escape_in_one_step() {
+    let mut r = Rig::new(1);
+    r.cels(0, &[(1, 3)]);
+    put_keys(&mut r, 0, &[3, 6]);
+    let base = r.undo_depth();
+    // Arrastrar una clave sin seleccionarla antes también la mueve.
+    r.drag(lane(&r, 0, 3), lane(&r, 0, 8), NONE);
+    assert_eq!(keys_of(&r, 0), vec![6, 8]);
+    assert_eq!((selected_keys(&r), r.undo_depth()), (vec![8], base + 1));
+    assert!(r.a.doc.undo());
+    assert_eq!(keys_of(&r, 0), vec![3, 6]);
+    // Con varias seleccionadas viajan juntas; Alt al soltar copia.
+    r.click(lane(&r, 0, 3), NONE);
+    r.click(lane(&r, 0, 6), CTRL);
+    r.drag(lane(&r, 0, 6), lane(&r, 0, 16), Modifiers::ALT);
+    assert_eq!(keys_of(&r, 0), vec![3, 6, 13, 16]);
+    assert_eq!(selected_keys(&r), vec![13, 16]);
+    assert!(r.a.doc.undo());
+    assert_eq!(keys_of(&r, 0), vec![3, 6]);
+    // Esc cancela sin historial.
+    let depth = r.undo_depth();
+    r.hold_drag(lane(&r, 0, 6), lane(&r, 0, 11), NONE);
+    assert!(r.a.ui.timeline.kgesture.dragging());
+    r.key(Key::Escape, NONE);
+    assert!(!r.a.ui.timeline.kgesture.dragging());
+    r.frame(NONE, vec![Event::PointerMoved(lane(&r, 0, 12))]);
+    r.button(lane(&r, 0, 12), false, NONE);
+    r.frame(NONE, vec![]);
+    assert_eq!((keys_of(&r, 0), r.undo_depth()), (vec![3, 6], depth));
+    // Soltar donde estaba no deja rastro; el arrastre no pasa de los límites de la línea de tiempo.
+    r.drag(lane(&r, 0, 3), lane(&r, 0, 3) + vec2(2.0, 0.0), NONE);
+    assert_eq!(r.undo_depth(), depth);
+    r.a.ui.timeline.select_key_only(r.a.doc.layers[r.a.doc.anim_tracks()[0]].id, 3);
+    assert_eq!(r.a.doc.motion_clamp_delta(&r.a.ui.timeline.ksel, i32::MIN), MIN_START_FRAME - 3);
+}
+
+#[test]
+fn dragging_from_an_empty_lane_scrubs_and_delete_and_f8_edit_keys() {
+    let mut r = Rig::new(1);
+    r.cels(0, &[(1, 3)]);
+    let base = r.undo_depth();
+    r.drag(lane(&r, 0, 2), lane(&r, 0, 7), NONE);
+    assert_eq!((r.a.doc.frame, r.undo_depth()), (7, base));
+    // F8: clave en el cabezal de la pista activa, con lo que ya se ve.
+    r.key(Key::F8, NONE);
+    assert_eq!(keys_of(&r, 0), vec![7]);
+    assert_eq!(selected_keys(&r), vec![7]);
+    assert_eq!(r.undo_depth(), base + 1);
+    r.key(Key::F8, NONE);
+    assert_eq!((keys_of(&r, 0), r.undo_depth()), (vec![7], base + 1), "ya había una");
+    // Supr con el puntero sobre la línea de tiempo borra las seleccionadas.
+    r.frame(NONE, vec![Event::PointerMoved(lane(&r, 0, 7))]);
+    r.key(Key::Delete, NONE);
+    assert!(keys_of(&r, 0).is_empty());
+    assert!(r.a.ui.timeline.ksel.is_empty());
+    assert!(r.a.doc.undo());
+    assert_eq!(keys_of(&r, 0), vec![7]);
+}
+
+#[test]
+fn right_clicking_a_key_opens_its_menu_state_and_double_click_opens_the_inspector() {
+    let mut r = Rig::new(1);
+    r.cels(0, &[(1, 3)]);
+    put_keys(&mut r, 0, &[4]);
+    let base = r.undo_depth();
+    let p = lane(&r, 0, 4);
+    r.frame(NONE, vec![Event::PointerMoved(p)]);
+    r.frame(NONE, vec![Event::PointerButton { pos: p, button: PointerButton::Secondary, pressed: true, modifiers: NONE }]);
+    r.frame(NONE, vec![Event::PointerButton { pos: p, button: PointerButton::Secondary, pressed: false, modifiers: NONE }]);
+    let id = r.a.doc.layers[r.a.doc.anim_tracks()[0]].id;
+    assert_eq!(r.a.ui.timeline.key_ctx, Some((id, 4)));
+    assert_eq!(selected_keys(&r), vec![4]);
+    // Cambiar la curva de las seleccionadas es un paso de historial.
+    let sel = r.a.ui.timeline.ksel.clone();
+    r.a.doc.motion_set_ease(&sel, crate::document::Ease::Hold).unwrap();
+    assert_eq!(r.undo_depth(), base + 1);
+    // Un clic derecho en los cels deja el menú de cels.
+    let q = r.at(0, 2);
+    r.frame(NONE, vec![Event::PointerMoved(q)]);
+    r.frame(NONE, vec![Event::PointerButton { pos: q, button: PointerButton::Secondary, pressed: true, modifiers: NONE }]);
+    r.frame(NONE, vec![Event::PointerButton { pos: q, button: PointerButton::Secondary, pressed: false, modifiers: NONE }]);
+    assert!(r.a.ui.timeline.key_ctx.is_none());
+    // Doble clic sobre una clave abre el inspector (el primer clic fuera cierra el menú abierto).
+    r.click(r.at(0, 30), NONE);
+    assert!(!r.a.ui.timeline.kinspect);
+    r.click(p, NONE);
+    r.click(p, NONE);
+    assert!(r.a.ui.timeline.kinspect);
+    r.frame(NONE, vec![]);
+    // Las ediciones del inspector son un paso de historial al soltar.
+    r.a.doc.motion_edit_key(id, 4, |k| k.opacity = 0.3);
+    r.a.doc.motion_edit_key(id, 4, |k| k.opacity = 0.2);
+    r.frame(NONE, vec![]);
+    assert!(!r.a.doc.motion_gesture_active());
+    assert_eq!(r.a.doc.layers[r.a.doc.anim_tracks()[0]].motion[&4].opacity, 0.2);
+    assert_eq!(r.undo_depth(), base + 2);
 }

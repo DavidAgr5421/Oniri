@@ -82,6 +82,7 @@ enum Act {
     CelCopy(usize, i32),
     CelDelete(usize, u32),
     CelRename(usize, u32, String),
+    SetMotionParent(u32, Option<u32>),
 }
 
 const TAGS: [(&str, [u8; 3]); 6] = [
@@ -765,6 +766,25 @@ impl OniriApp {
                         acts.push(Act::MoveOut(i));
                         ui.close_menu();
                     }
+                    if !paper {
+                        ui.menu_button("Emparentar movimiento con", |ui| {
+                            if ui.selectable_label(l.motion_parent.is_none(), "Ninguna").clicked() {
+                                acts.push(Act::SetMotionParent(l.id, None));
+                                ui.close_menu();
+                            }
+                            ui.separator();
+                            for cand in doc.layers.iter().rev() {
+                                if cand.id == l.id || cand.paper.is_some() {
+                                    continue;
+                                }
+                                let sel = l.motion_parent == Some(cand.id);
+                                if ui.selectable_label(sel, &cand.name).clicked() {
+                                    acts.push(Act::SetMotionParent(l.id, Some(cand.id)));
+                                    ui.close_menu();
+                                }
+                            }
+                        });
+                    }
                     ui.separator();
                     ui.menu_button("Máscara", |ui| {
                         let sel = doc.has_selection();
@@ -1147,6 +1167,12 @@ impl OniriApp {
                     if let Some(l) = self.doc.layers.get_mut(i) {
                         l.color_tag = c;
                     }
+                }
+                Act::SetMotionParent(id, pid) => {
+                    if let Err(e) = self.doc.set_motion_parent(id, pid) {
+                        self.status_msg = e.into();
+                    }
+                    dirty = true;
                 }
                 Act::NewCel => {
                     if let Err(e) = self.doc.anim_new_cel(self.doc.frame) {

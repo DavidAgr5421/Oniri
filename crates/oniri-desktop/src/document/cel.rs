@@ -52,6 +52,9 @@ pub struct Cel {
     /// Identidad del dibujo: los clones (historial, portapapeles) la conservan. Los ids de cel
     /// se pueden repetir tras deshacer; esto no. No se guarda en el proyecto.
     serial: u64,
+    /// Versión del contenido: número único nuevo cada vez que se pide la superficie para
+    /// escribir. Clave de las cachés derivadas (mesa de luz). No se guarda.
+    ver: u64,
     hot: Option<TiledSurface>,
     packed: Option<PackedSurface>,
     /// Último "tick" de residencia en que fue necesario (LRU).
@@ -62,16 +65,21 @@ pub struct Cel {
 impl Cel {
     /// Cel caliente nuevo.
     pub fn new(name: String, surf: TiledSurface) -> Self {
-        Self { name, serial: next_serial(), hot: Some(surf), packed: None, stamp: 0, thumb: ThumbCache::default() }
+        Self { name, serial: next_serial(), ver: next_serial(), hot: Some(surf), packed: None, stamp: 0, thumb: ThumbCache::default() }
     }
 
     /// Cel frío (ya comprimido).
     pub fn from_packed(name: String, packed: PackedSurface) -> Self {
-        Self { name, serial: next_serial(), hot: None, packed: Some(packed), stamp: 0, thumb: ThumbCache::default() }
+        Self { name, serial: next_serial(), ver: next_serial(), hot: None, packed: Some(packed), stamp: 0, thumb: ThumbCache::default() }
     }
 
     pub(super) fn serial(&self) -> u64 {
         self.serial
+    }
+
+    /// Versión del contenido (ver el campo `ver`).
+    pub(super) fn ver(&self) -> u64 {
+        self.ver
     }
 
     /// Este cel pasa a ser un dibujo distinto de aquel del que se clonó.
@@ -99,6 +107,7 @@ impl Cel {
     pub fn surf_mut(&mut self) -> &mut TiledSurface {
         self.make_hot();
         self.packed = None;
+        self.ver = next_serial();
         *self.thumb.0.get_mut().unwrap() = None;
         self.hot.as_mut().unwrap()
     }
@@ -107,6 +116,7 @@ impl Cel {
     pub fn set_surf(&mut self, s: TiledSurface) {
         self.hot = Some(s);
         self.packed = None;
+        self.ver = next_serial();
         *self.thumb.0.get_mut().unwrap() = None;
     }
 
@@ -253,7 +263,7 @@ impl Document {
     }
 
     /// Cels que deben estar descomprimidos ahora: expuestos en el frame actual en cualquier capa
-    /// animada, vecinos del papel cebolla de la capa activa y el cel que se está pintando.
+    /// animada, vecinos del papel cebolla de las pistas que lo muestran y el cel que se está pintando.
     fn required_cels(&self) -> Vec<(usize, u32)> {
         let frame = self.frame;
         let mut req = Vec::new();
@@ -265,12 +275,10 @@ impl Document {
                 req.push((i, c));
             }
         }
-        if self.onion.enabled {
-            if let Some(l) = self.layers.get(self.active).filter(|l| l.animated && l.visible) {
-                let (p, n) = l.neighbor_cels(frame);
-                req.extend(p.into_iter().chain(n).map(|c| (self.active, c)));
-            }
-        }
+        // Papel cebolla: todos los dibujos vecinos visibles de las pistas que lo muestran.
+        req.extend(self.onion_plan().into_iter().map(|(i, oc)| (i, oc.cel)));
+        // Mesa de luz: los cels de referencia visibles ahora.
+        req.extend(self.lt_required());
         if let Some((idx, Some(c))) = self.stroke_cel() {
             req.push((idx, c));
         }

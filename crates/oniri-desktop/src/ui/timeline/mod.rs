@@ -11,7 +11,7 @@
 #![allow(unused_imports)]
 use super::prelude::*;
 use crate::clipboard::ClipMark;
-use crate::document::{CelSpan, FrameRange, FrameSel, MAX_FRAME, MIN_START_FRAME};
+use crate::document::{CelSpan, FrameRange, FrameSel, MotionSel, MAX_FRAME, MIN_START_FRAME};
 use egui::vec2;
 
 mod commands;
@@ -19,6 +19,7 @@ mod commands;
 mod gesture_tests;
 mod grid;
 mod header;
+mod keys;
 mod menu;
 mod select;
 
@@ -58,14 +59,38 @@ pub(crate) struct TimelineUi {
     hover_pass: Option<u64>,
     /// Arrastre de un extremo del rango de reproducción.
     range_drag: Option<RangeDrag>,
+    /// Arrastre de un corchete del papel cebolla.
+    onion_drag: Option<OnionDrag>,
     /// Capa y frame bajo el último clic derecho (para el menú contextual).
     ctx: Option<(usize, i32)>,
+    /// Claves de movimiento seleccionadas, la última pulsada y el gesto en curso sobre su fila.
+    ksel: MotionSel,
+    kprimary: Option<(u32, i32)>,
+    kgesture: keys::KeyGesture,
+    /// Capa y frame bajo el último clic derecho en la fila de claves.
+    key_ctx: Option<(u32, i32)>,
+    /// Inspector de la clave abierto.
+    kinspect: bool,
+    /// Último clic sobre una clave (capa, frame, instante), para detectar el doble clic.
+    last_key_click: Option<(u32, i32, f64)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Handle {
     Start,
     End,
+}
+
+/// Corchete del papel cebolla arrastrado (`next` = el de los dibujos siguientes).
+#[derive(Clone, Copy)]
+struct OnionDrag {
+    next: bool,
+    /// Distancia del puntero al borde del corchete al empezar.
+    offset: f32,
+    /// Dibujos que abarcaba el corchete al pulsar (con la posición ajustada a los dibujos que hay).
+    n0: u8,
+    /// El puntero ya movió el borde a otro inicio de dibujo: antes no se cambia ninguna cuenta.
+    moved: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -85,6 +110,8 @@ impl TimelineUi {
         (self.range_drag, self.ctx) = (None, None);
         self.gesture = Default::default();
         self.clear_selection();
+        self.clear_keys();
+        (self.key_ctx, self.kinspect) = (None, false);
     }
 }
 
@@ -110,7 +137,14 @@ impl Default for TimelineUi {
             seen_pass: None,
             hover_pass: None,
             range_drag: None,
+            onion_drag: None,
             ctx: None,
+            ksel: MotionSel::default(),
+            kprimary: None,
+            kgesture: Default::default(),
+            key_ctx: None,
+            kinspect: false,
+            last_key_click: None,
         }
     }
 }
@@ -189,10 +223,13 @@ impl OniriApp {
         ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
         self.timeline_header(ui, &mut tl);
         self.timeline_body(ui, &mut tl);
+        self.key_inspector(ui.ctx(), &mut tl);
         self.ui.timeline = tl;
         // Un cambio de rango (arrastre o campo numérico) entra en el historial al soltar.
         if !ui.input(|i| i.pointer.any_down()) {
             self.doc.end_range_edit();
+            // Igual con la edición de una clave en el inspector.
+            self.doc.motion_close();
         }
     }
 

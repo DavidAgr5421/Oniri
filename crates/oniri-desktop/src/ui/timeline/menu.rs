@@ -1,5 +1,5 @@
 //! Menú contextual de la rejilla (acciones sobre cels) y preferencias del cel automático.
-use crate::document::{AutoCel, CelLength, HeldFrame};
+use crate::document::{AnimPrefs, AutoCel, CelLength, HeldFrame, OnionColor, OnionSkin, MAX_ONION};
 use super::{FrameCmd, TimelineUi};
 use crate::shortcuts::Action;
 use crate::ui::prelude::*;
@@ -15,13 +15,27 @@ enum Act {
     Dur(i32),
     DurDelta(i32),
     Delete(u32),
+    /// Mesa de luz: añadir un cel / registrar el papel cebolla (no cambian la pista activa).
+    AddLight(u32),
+    RegisterOnion,
 }
 
 impl OniriApp {
-    /// Restaura las preferencias del cel automático; los cambios se guardarán en `path`.
+    /// Restaura las preferencias de animación (cel automático y papel cebolla); los cambios se
+    /// guardarán en `path`. El interruptor del papel cebolla (`enabled`) no se persiste.
     pub(crate) fn load_anim_prefs(&mut self, path: PathBuf) {
-        self.doc.auto_cel = AutoCel::load_from(&path);
+        let p = AnimPrefs::load_from(&path);
+        self.doc.auto_cel = p.auto_cel;
+        let enabled = self.doc.onion.enabled;
+        self.doc.onion = OnionSkin { enabled, ..p.onion };
         self.ui.anim_prefs = Some(path);
+    }
+
+    pub(super) fn save_anim_prefs(&mut self) {
+        let prefs = AnimPrefs { auto_cel: self.doc.auto_cel, onion: self.doc.onion };
+        if let Some(Err(e)) = self.ui.anim_prefs.as_ref().map(|p| prefs.save_to(p)) {
+            self.status_msg = format!("No se pudieron guardar los ajustes de animación: {e}");
+        }
     }
 
     pub(crate) fn set_auto_cel(&mut self, prefs: AutoCel) {
@@ -29,8 +43,60 @@ impl OniriApp {
             return;
         }
         self.doc.auto_cel = prefs;
-        if let Some(Err(e)) = self.ui.anim_prefs.as_ref().map(|p| prefs.save_to(p)) {
-            self.status_msg = format!("No se pudieron guardar los ajustes de animación: {e}");
+        self.save_anim_prefs();
+    }
+
+    /// Cambia los ajustes del papel cebolla (acotados) y repinta; se guardan al soltar el ratón.
+    pub(crate) fn set_onion(&mut self, onion: OnionSkin) {
+        let onion = onion.sanitized();
+        if onion == self.doc.onion {
+            return;
+        }
+        self.doc.onion = onion;
+        self.doc.mark_all_dirty();
+        self.ui.onion_unsaved = true;
+    }
+
+    /// Ventana de ajustes del papel cebolla (botón de la cabecera y clic derecho).
+    pub(super) fn onion_options(&mut self, ui: &mut egui::Ui) {
+        let mut o = self.doc.onion;
+        ui.set_min_width(250.0);
+        ui.label(egui::RichText::new("Dibujos mostrados").color(pal::TEXT_DIM()));
+        ui.horizontal(|ui| {
+            ui.label("Anteriores");
+            ui.add(egui::DragValue::new(&mut o.prev_count).range(0..=MAX_ONION));
+            ui.add_space(8.0);
+            ui.label("Siguientes");
+            ui.add(egui::DragValue::new(&mut o.next_count).range(0..=MAX_ONION));
+        });
+        ui.separator();
+        ui.label(egui::RichText::new("Color").color(pal::TEXT_DIM()));
+        ui.radio_value(&mut o.color_mode, OnionColor::Color, "Color (silueta del tinte)");
+        ui.radio_value(&mut o.color_mode, OnionColor::HalfColor, "Medio color (tinte y original)");
+        ui.radio_value(&mut o.color_mode, OnionColor::Mono, "Monocromo (tinte con luminancia)");
+        ui.horizontal(|ui| {
+            ui.label("Anterior");
+            ui.color_edit_button_srgb(&mut o.prev_tint);
+            ui.add_space(8.0);
+            ui.label("Siguiente");
+            ui.color_edit_button_srgb(&mut o.next_tint);
+        });
+        ui.separator();
+        ui.label(egui::RichText::new("Opacidad").color(pal::TEXT_DIM()));
+        ui.add(egui::Slider::new(&mut o.start_opacity, 0.0..=1.0).text("Inicial").custom_formatter(|v, _| format!("{:.0} %", v * 100.0)));
+        ui.add(egui::Slider::new(&mut o.step, 0.0..=1.0).text("Caída por dibujo").custom_formatter(|v, _| format!("x{v:.2}")))
+            .on_hover_text("Cada dibujo más lejano se ve con esta fracción de la opacidad del anterior");
+        ui.separator();
+        ui.checkbox(&mut o.hide_locked, "Ocultar en pistas bloqueadas");
+        ui.label(egui::RichText::new("Pistas: botón de cebolla en su cabecera (Alt+clic = solo esa)").size(10.0).color(pal::TEXT_DIM()));
+        if ui.button("Restablecer").clicked() {
+            o = OnionSkin { enabled: o.enabled, ..OnionSkin::default() };
+        }
+        self.set_onion(o);
+        // Mientras se arrastra un deslizador solo se aplica; a disco va al soltar.
+        if self.ui.onion_unsaved && !ui.input(|i| i.pointer.any_down()) {
+            self.ui.onion_unsaved = false;
+            self.save_anim_prefs();
         }
     }
 
@@ -139,6 +205,13 @@ impl OniriApp {
             });
         });
         ui.separator();
+        if ui.add_enabled(span.is_some(), egui::Button::new("Añadir a la mesa de luz")).clicked() {
+            act = span.map(|s| Act::AddLight(s.cel));
+        }
+        if ui.button("Registrar papel cebolla en la mesa de luz").clicked() {
+            act = Some(Act::RegisterOnion);
+        }
+        ui.separator();
         ui.add_enabled_ui(span.is_some(), |ui| {
             ui.menu_button("Duración", |ui| {
                 if ui.button("+1 frame").clicked() {
@@ -167,6 +240,11 @@ impl OniriApp {
 
         let Some(act) = act else { return };
         ui.close_menu();
+        match act {
+            Act::AddLight(c) => return self.add_cel_to_light_table(idx, c),
+            Act::RegisterOnion => return self.register_onion_in_light_table(idx),
+            _ => {}
+        }
         self.doc.active = idx;
         let res = match act {
             Act::New => self.doc.anim_new_cel(frame),
@@ -183,6 +261,7 @@ impl OniriApp {
                 self.doc.anim_set_duration(s.start, e.saturating_sub(s.start).saturating_add(d).max(1))
             }),
             Act::Delete(c) => self.doc.anim_delete_cel(c),
+            Act::AddLight(_) | Act::RegisterOnion => Ok(()),
         };
         if let Err(m) = res {
             self.status_msg = m.to_string();

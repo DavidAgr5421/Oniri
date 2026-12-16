@@ -86,7 +86,7 @@ impl OniriApp {
                 self.title_bar_tail(ui);
             });
         });
-        if self.arrangement().command_bar {
+        if self.arrangement().command_bar && !self.welcome_open() {
             self.command_bar(ctx);
         }
         self.about_window(ctx);
@@ -129,6 +129,10 @@ impl OniriApp {
     fn menus(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         ui.menu_button("Archivo", |ui| {
             ui.set_min_width(240.0);
+            if menu_item(ui, "Pantalla de inicio…", "", true).clicked() {
+                ui.close_menu();
+                self.open_welcome();
+            }
             if menu_item(ui, "Nuevo", &self.sc(Action::New), true).clicked() {
                 ui.close_menu();
                 self.request_new_document();
@@ -216,10 +220,31 @@ impl OniriApp {
             if ui.checkbox(&mut self.doc.onion.enabled, "Papel cebolla").changed() {
                 self.doc.mark_all_dirty();
             }
+            let mut light = self.doc.light_table_enabled;
+            if ui.checkbox(&mut light, "Mesa de luz").changed() {
+                self.doc.lt_toggle();
+            }
             ui.separator();
             if let Some(cmd) = self.frame_menu_items(ui) {
                 self.frame_command(cmd);
                 ui.close_menu();
+            }
+            ui.separator();
+            if menu_item(ui, "Clave de movimiento en el cabezal", &self.sc(Action::AddMotionKey), true).clicked() {
+                self.add_motion_key_active();
+                ui.close_menu();
+            }
+            ui.checkbox(&mut self.ui.motion.active, "Gizmo de movimiento en lienzo (Objeto)");
+            ui.checkbox(&mut self.ui.motion.auto_key, "Auto-clave de movimiento");
+            ui.checkbox(&mut self.ui.graph.open, "Editor de gráficas (Curvas)…");
+            ui.separator();
+            let mut cam_en = self.doc.camera.enabled;
+            if ui.checkbox(&mut cam_en, "Cámara 2D").changed() {
+                self.doc.camera_set_enabled(cam_en);
+            }
+            let mut cam_prev = self.doc.camera.preview;
+            if ui.checkbox(&mut cam_prev, "Ver a través de la cámara 2D").changed() {
+                self.doc.camera_set_preview(cam_prev);
             }
             ui.separator();
             disabled_items(ui, &[("Propiedades de animación…", "")]);

@@ -157,10 +157,12 @@ impl OniriApp {
             A::KeyCel => { self.frame_command(FrameCmd::Key); }
             A::BlankCel => { self.frame_command(FrameCmd::Blank); }
             A::UniqueCel => { self.frame_command(FrameCmd::Unique); }
+            A::AddMotionKey => { self.add_motion_key_active(); }
             A::ToggleOnion => {
                 self.doc.onion.enabled = !self.doc.onion.enabled;
                 self.doc.mark_all_dirty();
             }
+            A::ToggleLightTable => self.doc.lt_toggle(),
         }
     }
 }

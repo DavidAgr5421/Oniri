@@ -10,7 +10,9 @@ use std::time::Instant;
 /// Acción que descartaría el documento actual y espera la respuesta del aviso.
 pub(crate) enum PendingAction {
     New,
+    QuickNew(Box<(super::new_doc::DocSpec, String)>),
     Open,
+    OpenPath(PathBuf),
     ImportClip,
     /// Una importación terminada cuando había cambios sin guardar.
     ApplyClip(Box<ClipDone>),
@@ -72,9 +74,14 @@ impl OniriApp {
         self.has_unsaved_changes() && (self.edit_in_progress() || approved != Some(&self.doc_stamp()))
     }
 
+    /// ¿Hay un aviso de cambios sin guardar abierto?
+    pub(crate) fn confirm_open(&self) -> bool {
+        self.ui.session.confirm.is_some()
+    }
+
     /// ¿Hay un diálogo que bloquea lienzo, navegación, atajos y trazos?
     pub(crate) fn modal_open(&self) -> bool {
-        self.pen_dialog_open() || self.keys_dialog_open() || self.new_doc_open() || self.subtool_dialog_open() || self.workspace_dialog_open() || self.panel_dragging() || self.ui.session.confirm.is_some()
+        self.welcome_open() || self.pen_dialog_open() || self.keys_dialog_open() || self.new_doc_open() || self.subtool_dialog_open() || self.workspace_dialog_open() || self.panel_dragging() || self.ui.session.confirm.is_some()
     }
 
     /// Cierra lo que depende de que siga llegando entrada (al abrir un diálogo). El contenido
@@ -85,6 +92,8 @@ impl OniriApp {
         self.liquify_finish();
         self.text_commit();
         self.doc.end_range_edit();
+        self.doc.motion_close();
+        self.doc.camera_close();
         self.is_playing = false;
     }
 
@@ -96,6 +105,8 @@ impl OniriApp {
         if self.doc.is_transforming() {
             self.tf_commit();
         }
+        // Un arrastre de la mesa de luz a medias se confirma antes de guardar o cambiar de documento.
+        self.doc.lt_commit();
     }
 
     /// Ejecuta `action`, avisando antes si hay cambios sin guardar.
@@ -118,7 +129,14 @@ impl OniriApp {
     fn run_action(&mut self, action: PendingAction) {
         match action {
             PendingAction::New => self.open_new_doc_dialog(),
+            PendingAction::QuickNew(spec_name) => {
+                let (spec, name) = *spec_name;
+                if let Err(e) = self.create_quick_doc(spec, &name) {
+                    self.ui.welcome.error = Some(e);
+                }
+            }
             PendingAction::Open => self.io_open_pick(),
+            PendingAction::OpenPath(path) => self.io_open_path(path),
             PendingAction::ImportClip => self.io_open_clip(None),
             PendingAction::ApplyClip(done) => self.apply_clip(*done),
             PendingAction::Quit => self.ui.session.quit = true,
@@ -194,8 +212,8 @@ impl OniriApp {
     fn unsaved_prompt(&mut self, ctx: &egui::Context) {
         let Some(action) = &self.ui.session.confirm else { return };
         let what = match action {
-            PendingAction::New => "crear un documento nuevo",
-            PendingAction::Open => "abrir otro documento",
+            PendingAction::New | PendingAction::QuickNew(_) => "crear un documento nuevo",
+            PendingAction::Open | PendingAction::OpenPath(_) => "abrir otro documento",
             PendingAction::ImportClip => "importar un archivo",
             PendingAction::ApplyClip(_) => "mostrar el archivo importado",
             PendingAction::Quit => "salir",
@@ -239,14 +257,19 @@ impl OniriApp {
         self.brush_resize = None;
 
         let auto_cel = self.doc.auto_cel;
+        let onion = self.doc.onion;
+        let light = self.doc.light_table_enabled;
         self.doc = doc;
         self.doc.auto_cel = auto_cel;
+        self.doc.onion = onion;
+        self.doc.light_table_enabled = light;
         self.fps = fps;
         let export = self.doc.ranges().export;
         self.doc.init_ranges(Ranges { playback: range, export });
         self.is_playing = false;
         self.last_playback_tick = Instant::now();
         self.canvas_texture.reset();
+        self.playback_cache.clear();
         self.viewport_initialized = false;
 
         self.ui.io.current_path = path;
@@ -255,6 +278,8 @@ impl OniriApp {
         self.ui.session.doc_name = name;
         self.ui.session.confirm = None;
         self.ui.session.held_import = None;
+        self.ui.welcome.open = false;
+        self.ui.welcome.error = None;
 
         self.ui.layers = Default::default();
         self.ui.filters = Default::default();
@@ -270,6 +295,8 @@ impl OniriApp {
         self.ui.blend.reset_document();
         self.ui.decoration.reset_document();
         self.ui.text.reset_document();
+        self.ui.motion.reset_document();
+        self.ui.graph.reset_document();
 
         self.mark_saved();
     }
@@ -356,6 +383,20 @@ mod tests {
         let playback = a.frame_range();
         a.doc.set_ranges(Ranges { playback, export: Some(FrameRange::new(2, 3)) });
         assert!(a.has_unsaved_changes());
+    }
+
+    #[test]
+    fn light_table_edits_are_unsaved_changes_but_the_toggle_is_not() {
+        let mut a = app();
+        a.mark_saved();
+        a.doc.lt_toggle();
+        a.doc.lt_toggle();
+        assert!(!a.has_unsaved_changes());
+        let active = a.doc.active;
+        a.doc.lt_add(active, true, crate::document::LtSource::Image { path: "ref.png".into() }).unwrap();
+        assert!(a.has_unsaved_changes());
+        // Como las ediciones de píxeles, deshacer cuenta como cambio (el número de edición no retrocede).
+        assert!(a.doc.undo() && a.has_unsaved_changes());
     }
 
     #[test]

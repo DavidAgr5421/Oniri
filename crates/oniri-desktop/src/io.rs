@@ -9,10 +9,14 @@
 //! La v4 solo se escribe cuando el rango de reproducción empieza antes del frame 1, y la v5
 //! cuando guarda algo que las apps anteriores perderían: inicio posterior a 1, fin anterior a 1
 //! o un rango de exportación propio (`export_range`).
+//! La v6 solo se escribe si alguna capa tiene claves de movimiento (`motion`): las apps anteriores
+//! la rechazan en vez de abrir el proyecto sin ellas.
+//! `light_table` (mesa de luz) es un campo opcional de cada capa de animación: solo ids de cel y
+//! rutas de imagen, sin versión nueva.
 //! `doc_meta` (tipo, ppp, modo de color y guías) es opcional y no cambia la versión: se omite
 //! con los valores por defecto y las apps anteriores lo ignoran.
 
-use crate::document::{check_load_size, BlendMode, Cel, DocMeta, Document, FrameRange, Layer, Ranges, MAX_FRAME, MIN_START_FRAME};
+use crate::document::{check_load_size, sanitize_motion, BlendMode, Camera2D, Cel, DocMeta, Document, FrameRange, Layer, LightTable, MotionMap, Ranges, MAX_FRAME, MIN_START_FRAME};
 use crate::tiles::{TiledSurface, TILE_BYTES};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -28,6 +32,8 @@ const VERSION: u32 = 3;
 const VERSION_PREROLL: u32 = 4;
 /// Versión con rangos que las apps anteriores recortarían o ignorarían.
 const VERSION_RANGES: u32 = 5;
+/// Versión con claves de movimiento, que las apps anteriores perderían en silencio.
+const VERSION_MOTION: u32 = 6;
 
 fn default_true() -> bool {
     true
@@ -76,6 +82,19 @@ struct LayerMeta {
     /// Datos de una capa de texto editable (los píxeles van en `static`).
     #[serde(default)]
     text: Option<crate::document::TextData>,
+    /// Papel cebolla de la pista (solo UI). Opcional: se omite si es falso y no cambia la versión.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    onion: bool,
+    /// Mesa de luz de la pista (solo rutas y ids, nunca píxeles). Opcional: se omite si está
+    /// vacía y no cambia la versión; las apps anteriores la ignoran.
+    #[serde(default, skip_serializing_if = "LightTable::is_empty")]
+    light_table: LightTable,
+    /// Claves de movimiento de la capa (frame → clave). Opcional: se omite sin claves; con ellas el
+    /// proyecto se guarda como v6.
+    #[serde(default, skip_serializing_if = "MotionMap::is_empty")]
+    motion: MotionMap,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    motion_parent: Option<u32>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -99,6 +118,9 @@ struct Manifest {
     /// Se lee como JSON libre: un `doc_meta` mal formado no impide abrir el proyecto.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     doc_meta: Option<serde_json::Value>,
+    /// Cámara 2D del documento (opcional; con ella el proyecto se guarda como v6).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    camera: Option<Camera2D>,
 }
 
 fn err<E: std::fmt::Display>(ctx: &'static str) -> impl Fn(E) -> String {
@@ -139,7 +161,8 @@ fn blend_table(folder: bool) -> &'static [BlendMode] {
 }
 
 fn preview_png(doc: &Document) -> Option<Vec<u8>> {
-    let img = image::RgbaImage::from_raw(doc.width, doc.height, doc.composite.clone())?;
+    // Sin papel cebolla ni mesa de luz: la vista previa muestra el dibujo, no las ayudas.
+    let img = image::RgbaImage::from_raw(doc.width, doc.height, doc.render_clean())?;
     let pw = doc.width.clamp(1, 512);
     let ph = ((doc.height as u64 * pw as u64) / doc.width.max(1) as u64).max(1) as u32;
     let small = image::imageops::thumbnail(&img, pw, ph);
@@ -176,6 +199,10 @@ fn layer_metas(doc: &Document) -> Vec<LayerMeta> {
             mask: l.mask.is_some(),
             mask_enabled: l.mask_enabled,
             text: l.text.clone(),
+            onion: l.onion,
+            light_table: l.lt.clone(),
+            motion: l.motion.clone(),
+            motion_parent: l.motion_parent,
         })
         .collect()
 }
@@ -187,11 +214,18 @@ pub fn content_fingerprint(doc: &Document, fps: u32, range: FrameRange) -> Vec<u
     let mut layers = layer_metas(doc);
     for l in &mut layers {
         l.expanded = true;
+        // Marca solo de interfaz: no cuenta como cambio sin guardar.
+        l.onion = false;
         // La superficie estática se crea al empezar un trazo, aunque no llegue a pintar.
         l.has_static = false;
     }
     let export = export_pair(doc);
-    serde_json::to_vec(&(doc.width, doc.height, fps, range.start, range.end, export, doc.meta(), layers)).unwrap_or_default()
+    let cam = (!doc.camera.is_empty()).then(|| {
+        let mut c = doc.camera.clone();
+        c.preview = false;
+        c
+    });
+    serde_json::to_vec(&(doc.width, doc.height, fps, range.start, range.end, export, doc.meta(), layers, cam)).unwrap_or_default()
 }
 
 fn export_pair(doc: &Document) -> Option<(i32, i32)> {
@@ -199,8 +233,10 @@ fn export_pair(doc: &Document) -> Option<(i32, i32)> {
 }
 
 /// Versión mínima del formato que conserva estos rangos.
-fn format_version(range: FrameRange, export: Option<(i32, i32)>) -> u32 {
-    if range.start > 1 || range.end < 1 || export.is_some() {
+fn format_version(range: FrameRange, export: Option<(i32, i32)>, motion: bool) -> u32 {
+    if motion {
+        VERSION_MOTION
+    } else if range.start > 1 || range.end < 1 || export.is_some() {
         VERSION_RANGES
     } else if range.start < 1 {
         VERSION_PREROLL
@@ -213,10 +249,15 @@ fn format_version(range: FrameRange, export: Option<(i32, i32)>) -> u32 {
 /// documento). Devuelve los milisegundos empleados.
 pub fn save_project(path: &Path, doc: &Document, fps: u32, range: FrameRange) -> Result<f32, String> {
     let t0 = Instant::now();
-    let layers = layer_metas(doc);
+    let mut layers = layer_metas(doc);
+    // Las imágenes de la mesa de luz dentro de la carpeta del proyecto se guardan relativas a ella.
+    for l in &mut layers {
+        relativize_image_paths(&mut l.light_table, path.parent());
+    }
+    let has_motion = doc.layers.iter().any(|l| !l.motion.is_empty() || l.motion_parent.is_some()) || !doc.camera.is_empty();
     let manifest = Manifest {
         format: FORMAT.into(),
-        version: format_version(range, export_pair(doc)),
+        version: format_version(range, export_pair(doc), has_motion),
         width: doc.width,
         height: doc.height,
         fps,
@@ -230,6 +271,11 @@ pub fn save_project(path: &Path, doc: &Document, fps: u32, range: FrameRange) ->
             m if m == DocMeta::default() => None,
             m => Some(serde_json::to_value(m).map_err(err("manifest"))?),
         },
+        camera: (!doc.camera.is_empty()).then(|| {
+            let mut c = doc.camera.clone();
+            c.preview = false;
+            c
+        }),
     };
     // Se escribe a un temporal y se renombra para no corromper el archivo previo si falla.
     let mut tmp_name = path.as_os_str().to_owned();
@@ -270,6 +316,34 @@ pub fn save_project(path: &Path, doc: &Document, fps: u32, range: FrameRange) ->
     Ok(t0.elapsed().as_secs_f32() * 1000.0)
 }
 
+/// Rutas de imagen de la mesa de luz: dentro de la carpeta del proyecto se guardan relativas (con
+/// `/`), así el proyecto se puede mover con sus referencias; fuera, absolutas.
+fn relativize_image_paths(lt: &mut crate::document::LightTable, base: Option<&Path>) {
+    let Some(base) = base.filter(|b| !b.as_os_str().is_empty()) else { return };
+    for e in lt.general.iter_mut().chain(lt.per_cel.values_mut().flatten()) {
+        if let crate::document::LtSource::Image { path } = &mut e.source {
+            if let Ok(rel) = Path::new(path.as_str()).strip_prefix(base) {
+                *path = rel.to_string_lossy().replace('\\', "/");
+            }
+        }
+    }
+}
+
+/// Al abrir, las rutas relativas se resuelven contra la carpeta del proyecto (en memoria son
+/// siempre absolutas).
+fn resolve_image_paths(lt: &mut crate::document::LightTable, base: Option<&Path>) {
+    let Some(base) = base else { return };
+    for e in lt.general.iter_mut().chain(lt.per_cel.values_mut().flatten()) {
+        if let crate::document::LtSource::Image { path } = &mut e.source {
+            if Path::new(path.as_str()).is_relative() {
+                // Por componentes: separadores nativos, igual que las rutas que da el diálogo.
+                let rel: std::path::PathBuf = Path::new(path.as_str()).components().collect();
+                *path = base.join(rel).to_string_lossy().into_owned();
+            }
+        }
+    }
+}
+
 fn read_entry<R: Read + std::io::Seek>(zip: &mut ZipArchive<R>, name: &str) -> Result<Vec<u8>, String> {
     let mut f = zip.by_name(name).map_err(|e| format!("falta {name}: {e}"))?;
     let mut v = Vec::with_capacity(f.size() as usize);
@@ -283,11 +357,12 @@ pub fn load_project(path: &Path) -> Result<(Document, u32, FrameRange, f32), Str
     let t0 = Instant::now();
     let file = std::fs::File::open(path).map_err(err("abrir"))?;
     let mut zip = ZipArchive::new(std::io::BufReader::new(file)).map_err(err("zip inválido"))?;
+    let base = path.parent();
     let m: Manifest = serde_json::from_slice(&read_entry(&mut zip, "manifest.json")?).map_err(err("manifest"))?;
     if m.format != FORMAT {
         return Err("no es un proyecto de Oniri".into());
     }
-    if m.version > VERSION_RANGES {
+    if m.version > VERSION_MOTION {
         return Err(format!("versión {} no soportada", m.version));
     }
     check_load_size(m.width, m.height).map_err(|e| format!("tamaño de documento inválido: {e}"))?;
@@ -304,6 +379,12 @@ pub fn load_project(path: &Path) -> Result<(Document, u32, FrameRange, f32), Str
         l.expanded = lm.expanded;
         l.mask_enabled = lm.mask_enabled;
         l.text = lm.text;
+        l.onion = lm.onion;
+        l.lt = lm.light_table.sanitized();
+        l.motion = lm.motion;
+        sanitize_motion(&mut l.motion);
+        l.motion_parent = lm.motion_parent;
+        resolve_image_paths(&mut l.lt, base);
         if lm.mask {
             let d = read_entry(&mut zip, &format!("layers/{}/mask.bin", lm.id))?;
             l.mask = Some(decode_surface(m.width, m.height, &d)?);
@@ -331,6 +412,9 @@ pub fn load_project(path: &Path) -> Result<(Document, u32, FrameRange, f32), Str
             }
             l.cels.insert(c.id, cel);
         }
+        // Tablas de cel de dibujos que ya no existen: fuera.
+        let ids: Vec<u32> = l.cels.keys().copied().collect();
+        l.lt.per_cel.retain(|k, _| ids.contains(k));
         layers.push(l);
     }
     // Antes de la v5 el inicio no pasaba de 1 ni el fin bajaba de 1.
@@ -345,6 +429,11 @@ pub fn load_project(path: &Path) -> Result<(Document, u32, FrameRange, f32), Str
     if let Some(v) = &m.doc_meta {
         doc.set_meta(DocMeta::from_json(v));
     }
+    if let Some(mut cam) = m.camera {
+        cam.sanitize();
+        cam.preview = false;
+        doc.camera = cam;
+    }
     doc.composite_dirty();
     Ok((doc, m.fps.max(1), range, t0.elapsed().as_secs_f32() * 1000.0))
 }
@@ -353,7 +442,7 @@ pub fn load_project(path: &Path) -> Result<(Document, u32, FrameRange, f32), Str
 // Exportación
 // ---------------------------------------------------------------------------
 
-/// Oculta las capas borrador y el papel cebolla, ejecuta `f` y restaura todo.
+/// Oculta las capas borrador, el papel cebolla y la mesa de luz, ejecuta `f` y restaura todo.
 fn with_export_state<T>(doc: &mut Document, f: impl FnOnce(&mut Document) -> Result<T, String>) -> Result<T, String> {
     let saved_frame = doc.frame;
     let drafts: Vec<(usize, bool)> =
@@ -363,8 +452,11 @@ fn with_export_state<T>(doc: &mut Document, f: impl FnOnce(&mut Document) -> Res
     }
     let onion = doc.onion.enabled;
     doc.onion.enabled = false;
+    let light = doc.light_table_enabled;
+    doc.light_table_enabled = false;
     let r = f(doc);
     doc.onion.enabled = onion;
+    doc.light_table_enabled = light;
     for (i, v) in drafts {
         doc.layers[i].visible = v;
     }
@@ -641,6 +733,66 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    #[test]
+    fn export_never_includes_onion_skin() {
+        let mut doc = sample_doc(128, 64);
+        let l = 1;
+        doc.active = l;
+        doc.layers[l].draft = false;
+        doc.layers[l].blend = BlendMode::Normal;
+        doc.layers[l].opacity = 1.0;
+        doc.onion.prev_count = 3;
+        doc.onion.next_count = 3;
+        doc.set_frame(3); // hueco entre el cel 1 y el 2: ambos se ven como papel cebolla
+        doc.mark_all_dirty();
+        doc.composite_dirty();
+        assert!(!doc.onion_plan().is_empty());
+        let with_onion = doc.composite.clone();
+        let seen = with_export_state(&mut doc, |d| {
+            assert!(!d.onion.enabled && d.onion_plan().is_empty());
+            render_frame(d, 3);
+            Ok(d.composite.clone())
+        })
+        .unwrap();
+        assert_ne!(seen, with_onion, "sin papel cebolla la composición cambia");
+        assert!(doc.onion.enabled, "se restaura");
+        // La secuencia exportada tampoco lo lleva: coincide con el fotograma sin papel cebolla.
+        let dir = std::env::temp_dir().join(format!("oniri_onion_exp_{}", std::process::id()));
+        export_png_sequence(&dir, "s", &mut doc, FrameRange::new(3, 3)).unwrap();
+        let png = image::open(dir.join("s_0001.png")).unwrap().to_rgba8();
+        assert_eq!(png.as_raw(), &seen);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn layer_onion_flag_is_optional_and_not_a_content_change() {
+        let mut doc = sample_doc(128, 64);
+        let range = FrameRange::new(1, 4);
+        let before = content_fingerprint(&doc, 12, range);
+        doc.set_layer_onion(1, true, false);
+        assert_eq!(content_fingerprint(&doc, 12, range), before, "marcar pistas no ensucia el documento");
+        let dir = std::env::temp_dir().join(format!("oniri_onion_flag_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("o.oniri");
+        save_project(&p, &doc, 12, range).unwrap();
+        let json = manifest_json(&p);
+        assert_eq!(json["layers"][1]["onion"], serde_json::json!(true));
+        assert!(json["layers"][0].get("onion").is_none(), "falso = no se escribe");
+        assert_eq!(json["version"].as_u64(), Some(3), "no cambia la versión");
+        let (d2, ..) = load_project(&p).unwrap();
+        assert!(d2.layers[1].onion && !d2.layers[0].onion);
+        // Un archivo sin la clave (otra versión de la app) carga con todo desmarcado.
+        let old = dir.join("old.oniri");
+        rewrite_manifest(&p, &old, |v| {
+            for l in v["layers"].as_array_mut().unwrap() {
+                l.as_object_mut().unwrap().remove("onion");
+            }
+        });
+        let (d3, ..) = load_project(&old).unwrap();
+        assert!(d3.layers.iter().all(|l| !l.onion));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     /// Reescribe `manifest.json` de un `.oniri` aplicando `edit` (para simular otros archivos).
     fn rewrite_manifest(src: &Path, dst: &Path, edit: impl Fn(&mut serde_json::Value)) {
         let mut zip = ZipArchive::new(std::fs::File::open(src).unwrap()).unwrap();
@@ -702,7 +854,7 @@ mod tests {
         });
         let (d4, _, range, _) = load_project(&bad).unwrap();
         assert_eq!((range.start, d4.frame), (crate::document::MIN_START_FRAME, 500));
-        rewrite_manifest(&p, &bad, |v| v["version"] = serde_json::json!(6));
+        rewrite_manifest(&p, &bad, |v| v["version"] = serde_json::json!(7));
         assert!(load_project(&bad).is_err());
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -863,6 +1015,134 @@ mod tests {
     }
 
     #[test]
+    fn light_table_roundtrips_is_optional_and_counts_as_content() {
+        use crate::document::{LightTable, LtSource};
+        let mut doc = sample_doc(128, 64);
+        let range = FrameRange::new(1, 4);
+        let id = doc.layers[1].id;
+        doc.active = 1;
+        doc.set_frame(1);
+        let clean = content_fingerprint(&doc, 12, range);
+        doc.lt_add(1, true, LtSource::Cel { layer_id: id, cel_id: 2 }).unwrap();
+        let dir = std::env::temp_dir().join(format!("oniri_lt_io_{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("ref")).unwrap();
+        let img_in = dir.join("ref").join("a.png").to_string_lossy().into_owned();
+        let img_out = std::env::temp_dir().join("fuera.png").to_string_lossy().into_owned();
+        doc.lt_add(1, false, LtSource::Image { path: img_in.clone() }).unwrap();
+        doc.lt_add(1, true, LtSource::Image { path: img_out.clone() }).unwrap();
+        let with_lt = content_fingerprint(&doc, 12, range);
+        assert_ne!(with_lt, clean, "la mesa de luz es contenido del documento");
+        // Cambiar un valor la cambia; el interruptor de la sesión no.
+        doc.light_table_enabled = false;
+        assert_eq!(content_fingerprint(&doc, 12, range), with_lt);
+        doc.light_table_enabled = true;
+        let mut lt = doc.layers[1].lt.clone();
+        lt.general[0].offset = [4.0, 2.0];
+        doc.lt_apply(id, lt, true);
+        assert_ne!(content_fingerprint(&doc, 12, range), with_lt);
+
+        let p = dir.join("l.oniri");
+        save_project(&p, &doc, 12, range).unwrap();
+        let json = manifest_json(&p);
+        assert_eq!(json["layers"][1]["light_table"]["general"][0]["source"]["Cel"]["cel_id"], serde_json::json!(2));
+        assert_eq!(json["layers"][1]["light_table"]["per_cel"]["1"][0]["source"]["Image"]["path"], serde_json::json!("ref/a.png"), "dentro del proyecto: relativa");
+        assert_eq!(json["layers"][1]["light_table"]["general"][1]["source"]["Image"]["path"], serde_json::json!(img_out), "fuera: absoluta");
+        assert!(json["layers"][0].get("light_table").is_none(), "vacía = no se escribe");
+        assert_eq!(json["version"].as_u64(), Some(3), "no cambia la versión");
+        let (d2, ..) = load_project(&p).unwrap();
+        assert_eq!(d2.layers[1].lt, doc.layers[1].lt, "al abrir vuelven a ser absolutas");
+        assert_eq!(content_fingerprint(&d2, 12, range), content_fingerprint(&doc, 12, range), "guardar y abrir no ensucia");
+        // Un archivo sin la clave (versión anterior) carga con la mesa vacía.
+        let old = dir.join("old.oniri");
+        rewrite_manifest(&p, &old, |v| {
+            for l in v["layers"].as_array_mut().unwrap() {
+                l.as_object_mut().unwrap().remove("light_table");
+            }
+        });
+        let (d3, ..) = load_project(&old).unwrap();
+        assert!(d3.layers.iter().all(|l| l.lt == LightTable::default()));
+        // Valores absurdos se acotan al abrir.
+        let bad = dir.join("bad.oniri");
+        rewrite_manifest(&p, &bad, |v| {
+            v["layers"][1]["light_table"]["general"][0]["opacity"] = serde_json::json!(9.0);
+            v["layers"][1]["light_table"]["general"][0]["scale"] = serde_json::json!([0.0, 1e9]);
+        });
+        let (d4, ..) = load_project(&bad).unwrap();
+        let e = &d4.layers[1].lt.general[0];
+        assert_eq!((e.opacity, e.scale), (1.0, [crate::document::MIN_LT_SCALE, 50.0]));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn load_prunes_tables_of_missing_cels_and_preview_is_clean() {
+        use crate::document::{LtEntry, LtSource, OnionColor};
+        let mut doc = sample_doc(128, 64);
+        doc.onion.enabled = false;
+        doc.active = 1;
+        doc.layers[1].draft = false;
+        doc.layers[1].blend = BlendMode::Normal;
+        doc.layers[1].opacity = 1.0;
+        doc.set_frame(1);
+        let id = doc.layers[1].id;
+        doc.lt_add(1, false, LtSource::Cel { layer_id: id, cel_id: 2 }).unwrap();
+        let mut lt = doc.layers[1].lt.clone();
+        lt.general.push(LtEntry { opacity: 1.0, color: OnionColor::Color, ..LtEntry::new(LtSource::Cel { layer_id: id, cel_id: 2 }) });
+        lt.per_cel.insert(77, vec![LtEntry::default()]); // un cel que no existe
+        doc.lt_apply(id, lt, true);
+        render_frame(&mut doc, 1);
+        // La vista previa del archivo no lleva la mesa de luz.
+        doc.light_table_enabled = true;
+        let png = image::load_from_memory(&preview_png(&doc).unwrap()).unwrap().to_rgba8();
+        doc.light_table_enabled = false;
+        render_frame(&mut doc, 1);
+        assert_eq!(png.as_raw(), &doc.composite, "vista previa == composición limpia");
+        doc.light_table_enabled = true;
+        let dir = std::env::temp_dir().join(format!("oniri_lt_prune_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("p.oniri");
+        save_project(&p, &doc, 12, FrameRange::new(1, 4)).unwrap();
+        let (d2, ..) = load_project(&p).unwrap();
+        assert!(!d2.layers[1].lt.per_cel.contains_key(&77) && d2.layers[1].lt.per_cel.contains_key(&1));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn export_never_includes_light_table() {
+        use crate::document::{LightTable, LtSource, OnionColor};
+        let mut doc = sample_doc(128, 64);
+        doc.onion.enabled = false;
+        doc.active = 1;
+        doc.layers[1].draft = false;
+        doc.layers[1].blend = BlendMode::Normal;
+        doc.layers[1].opacity = 1.0;
+        doc.set_frame(1);
+        let id = doc.layers[1].id;
+        let mut lt = LightTable::default();
+        lt.general.push(crate::document::LtEntry { opacity: 1.0, color: OnionColor::Color, ..crate::document::LtEntry::new(LtSource::Cel { layer_id: id, cel_id: 2 }) });
+        doc.lt_apply(id, lt, true);
+        render_frame(&mut doc, 1);
+        let with_lt = doc.composite.clone();
+        doc.light_table_enabled = false;
+        render_frame(&mut doc, 1);
+        let without = doc.composite.clone();
+        doc.light_table_enabled = true;
+        assert_ne!(with_lt, without, "en pantalla la mesa de luz se ve");
+        let seen = with_export_state(&mut doc, |d| {
+            assert!(!d.light_table_enabled && d.lt_plan_len() == 0);
+            render_frame(d, 1);
+            Ok(d.composite.clone())
+        })
+        .unwrap();
+        assert_eq!(seen, without);
+        assert!(doc.light_table_enabled, "se restaura");
+        let dir = std::env::temp_dir().join(format!("oniri_lt_exp_{}", std::process::id()));
+        export_png_sequence(&dir, "s", &mut doc, FrameRange::new(1, 1)).unwrap();
+        let png = image::open(dir.join("s_0001.png")).unwrap().to_rgba8();
+        assert_eq!(png.as_raw(), &without);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
     fn timing_1080p() {
         let mut doc = Document::new(1920, 1080);
         let (w, h) = (1920, 1080);
@@ -887,5 +1167,65 @@ mod tests {
         println!("1080p save {ms_s:.0} ms, load {ms_l:.0} ms, {} bytes", std::fs::metadata(&p).unwrap().len());
         assert_eq!(d2.layers[1].cels.len(), 6);
         std::fs::remove_file(&p).ok();
+    }
+
+    #[test]
+    fn motion_keys_roundtrip_and_version_six_is_written_only_with_keys() {
+        use crate::document::{Ease, MotionKey};
+        let mut doc = sample_doc(128, 64);
+        let dir = std::env::temp_dir().join(format!("oniri_motion_test_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("m.oniri");
+        let range = FrameRange::new(1, 24);
+        save_project(&p, &doc, 24, range).unwrap();
+        let m = manifest_json(&p);
+        assert_eq!(m["version"], 3, "sin claves se sigue escribiendo la versión de siempre");
+        assert!(m["layers"].as_array().unwrap().iter().all(|l| l.get("motion").is_none()));
+        let plain = content_fingerprint(&doc, 24, range);
+
+        let k = MotionKey { pos: [3.5, -2.0], scale: [2.0, 0.5], rot: 7.0, anchor: [10.0, 20.0], opacity: 0.25, ease: Ease::Smooth, ..MotionKey::default() };
+        doc.layers[1].motion.insert(-4, k);
+        doc.layers[1].motion.insert(30, MotionKey { ease: Ease::Hold, ..MotionKey::default() });
+        assert_ne!(content_fingerprint(&doc, 24, range), plain, "las claves cuentan como contenido");
+        // Con pre-roll y claves a la vez manda la versión de las claves, y el rango se conserva.
+        for (pb, version) in [(FrameRange::new(1, 24), 6), (FrameRange::new(-5, 24), 6), (FrameRange::new(8, 20), 6)] {
+            doc.init_ranges(Ranges { playback: pb, export: None });
+            save_project(&p, &doc, 24, pb).unwrap();
+            let m = manifest_json(&p);
+            assert_eq!(m["version"], version);
+            assert_eq!(m["layers"][1]["motion"]["-4"]["ease"], "Smooth");
+            assert!(m["layers"][0].get("motion").is_none());
+            let (d, _, r, _) = load_project(&p).unwrap();
+            assert_eq!(r, pb);
+            assert_eq!(d.layers[1].motion, doc.layers[1].motion);
+            assert_eq!(d.layers[1].motion[&-4], k);
+            assert!(d.layers[0].motion.is_empty());
+            assert!(!d.can_undo());
+        }
+        // Una app anterior (límite 5) rechaza el archivo en vez de abrirlo sin las claves.
+        assert!(VERSION_MOTION > VERSION_RANGES);
+        // Un v5 sin claves sigue cargando igual.
+        let old = dir.join("v5.oniri");
+        rewrite_manifest(&p, &old, |v| {
+            v["version"] = serde_json::json!(5);
+            for l in v["layers"].as_array_mut().unwrap() {
+                l.as_object_mut().unwrap().remove("motion");
+            }
+        });
+        let (d5, ..) = load_project(&old).unwrap();
+        assert!(d5.layers.iter().all(|l| l.motion.is_empty()));
+        // Valores fuera de rango o frames imposibles se acotan al cargar.
+        rewrite_manifest(&p, &old, |v| {
+            let mo = &mut v["layers"][1]["motion"];
+            mo["-4"]["opacity"] = serde_json::json!(9.0);
+            mo["-4"]["scale"] = serde_json::json!([1e30, -1e30]);
+            mo["99999999"] = serde_json::json!({ "rot": 1.0 });
+            mo["-99999999"] = serde_json::json!({});
+        });
+        let (d, ..) = load_project(&old).unwrap();
+        let mo = &d.layers[1].motion;
+        assert_eq!(mo.len(), 2);
+        assert_eq!((mo[&-4].opacity, mo[&-4].scale), (1.0, [1.0e4, -1.0e4]));
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

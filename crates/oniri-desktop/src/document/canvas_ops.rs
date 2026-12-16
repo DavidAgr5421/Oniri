@@ -112,11 +112,19 @@ fn resample_surface(s: &TiledSurface, nw: u32, nh: u32, mode: ResampleMode) -> T
     TiledSurface::from_rgba(nw, nh, &out, nw, nh)
 }
 
-/// Parte de `DocMeta` que una operación de lienzo transforma (se intercambia al deshacer).
+/// Parte de `DocMeta` y cámara que una operación de lienzo transforma (se intercambia al deshacer).
 pub(super) struct CanvasGeom {
     pub(super) guides: PageGuides,
     /// Solo si la operación cambió la resolución.
     pub(super) dpi: Option<f32>,
+    pub(super) camera: super::Camera2D,
+}
+
+/// Lleva las claves de movimiento de las capas nuevas al lienzo transformado.
+fn map_motion(layers: &mut [Layer], op: motion::CanvasMap) {
+    for l in layers.iter_mut().filter(|l| !l.motion.is_empty()) {
+        motion::map_canvas(&mut l.motion, op);
+    }
 }
 
 impl Document {
@@ -167,6 +175,9 @@ impl Document {
     pub(super) fn after_canvas_change(&mut self) {
         self.composite = vec![0u8; (self.width as usize) * (self.height as usize) * 4];
         self.dirty = None;
+        // Los resultados de la mesa de luz son del tamaño del lienzo anterior.
+        self.lt_cache.clear();
+        self.lt_sig = 0;
         self.last_selection = None;
         if self.cel_clipboard.as_ref().is_some_and(|c| c.w != self.width || c.h != self.height) {
             self.cel_clipboard = None;
@@ -180,11 +191,18 @@ impl Document {
 
     /// Sustituye capas y tamaño, y registra UN paso de deshacer.
     /// `guides`: guías ya transformadas; `dpi`: resolución nueva si la operación la cambia.
-    fn commit_canvas(&mut self, nw: u32, nh: u32, new_layers: Vec<Layer>, guides: PageGuides, dpi: Option<f32>) {
+    fn commit_canvas(&mut self, nw: u32, nh: u32, new_layers: Vec<Layer>, guides: PageGuides, dpi: Option<f32>, cam_op: Option<motion::CanvasMap>) {
         let old = std::mem::replace(&mut self.layers, new_layers);
+        let old_cam = self.camera.clone();
+        if let Some(op) = cam_op {
+            if !self.camera.motion.is_empty() {
+                motion::map_canvas(&mut self.camera.motion, op);
+            }
+        }
         let geom = Box::new(CanvasGeom {
             guides: std::mem::replace(&mut self.meta.guides, guides),
             dpi: dpi.map(|d| std::mem::replace(&mut self.meta.dpi, d)),
+            camera: old_cam,
         });
         let entry = HistoryEntry::Canvas { w: self.width, h: self.height, layers: old, selection: self.selection.take(), geom };
         self.width = nw;
@@ -202,9 +220,11 @@ impl Document {
         if new_w == self.width && new_h == self.height && off_x == 0 && off_y == 0 {
             return Ok(());
         }
-        let layers = self.map_layers(&move |s| translate_surface(s, new_w, new_h, off_x, off_y));
+        let mut layers = self.map_layers(&move |s| translate_surface(s, new_w, new_h, off_x, off_y));
+        let op = motion::CanvasMap::Offset(off_x, off_y);
+        map_motion(&mut layers, op);
         let guides = self.meta.guides.translated(off_x, off_y, new_w, new_h);
-        self.commit_canvas(new_w, new_h, layers, guides, None);
+        self.commit_canvas(new_w, new_h, layers, guides, None, Some(op));
         Ok(())
     }
 
@@ -246,9 +266,11 @@ impl Document {
         // de ambos ejes si la escala no es proporcional).
         let scale = ((new_w as f64 / w as f64) * (new_h as f64 / h as f64)).sqrt();
         let dpi = ((self.meta.dpi as f64 * scale) as f32).clamp(MIN_DPI, MAX_DPI);
-        let layers = self.map_layers(&move |s| resample_surface(s, new_w, new_h, mode));
+        let mut layers = self.map_layers(&move |s| resample_surface(s, new_w, new_h, mode));
+        let op = motion::CanvasMap::Scale(new_w as f32 / w as f32, new_h as f32 / h as f32);
+        map_motion(&mut layers, op);
         let guides = self.meta.guides.scaled(w, h, new_w, new_h);
-        self.commit_canvas(new_w, new_h, layers, guides, Some(dpi));
+        self.commit_canvas(new_w, new_h, layers, guides, Some(dpi), Some(op));
         Ok(())
     }
 
@@ -262,13 +284,15 @@ impl Document {
         }
         let (w, h) = (self.width, self.height);
         let (nw, nh) = if q == 2 { (w, h) } else { (h, w) };
-        let layers = match q {
+        let mut layers = match q {
             1 => self.map_layers(&move |s| remap_surface(s, nw, nh, |x, y| (h - 1 - y, x))),
             2 => self.map_layers(&move |s| remap_surface(s, nw, nh, |x, y| (w - 1 - x, h - 1 - y))),
             _ => self.map_layers(&move |s| remap_surface(s, nw, nh, |x, y| (y, w - 1 - x))),
         };
+        let op = motion::CanvasMap::Rotate(q, w, h);
+        map_motion(&mut layers, op);
         let guides = self.meta.guides.rotated(q, w, h);
-        self.commit_canvas(nw, nh, layers, guides, None);
+        self.commit_canvas(nw, nh, layers, guides, None, Some(op));
         Ok(())
     }
 
@@ -276,13 +300,15 @@ impl Document {
     pub fn flip_canvas(&mut self, horizontal: bool) -> Result<(), &'static str> {
         self.canvas_guard()?;
         let (w, h) = (self.width, self.height);
-        let layers = if horizontal {
+        let mut layers = if horizontal {
             self.map_layers(&move |s| remap_surface(s, w, h, |x, y| (w - 1 - x, y)))
         } else {
             self.map_layers(&move |s| remap_surface(s, w, h, |x, y| (x, h - 1 - y)))
         };
+        let op = motion::CanvasMap::Flip(horizontal, w, h);
+        map_motion(&mut layers, op);
         let guides = self.meta.guides.flipped(horizontal, w, h);
-        self.commit_canvas(w, h, layers, guides, None);
+        self.commit_canvas(w, h, layers, guides, None, Some(op));
         Ok(())
     }
 }

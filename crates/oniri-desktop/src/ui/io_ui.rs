@@ -20,6 +20,7 @@ type ClipResult = Result<(crate::document::Document, u32, i32, crate::io_clip::I
 /// Importación de Clip Studio ejecutándose en un hilo: progreso (bits de `f32`) y canal de resultado.
 pub(crate) struct ClipJob {
     name: String,
+    path: Option<PathBuf>,
     progress: std::sync::Arc<std::sync::atomic::AtomicU32>,
     rx: std::sync::mpsc::Receiver<ClipResult>,
     /// Contenido que el usuario aceptó descartar al lanzar esta importación.
@@ -30,7 +31,7 @@ pub(crate) struct ClipJob {
 impl ClipJob {
     pub(super) fn dummy() -> Self {
         let (_, rx) = std::sync::mpsc::channel();
-        Self { name: "x.clip".into(), progress: Default::default(), rx, discard_ok: None }
+        Self { name: "x.clip".into(), path: None, progress: Default::default(), rx, discard_ok: None }
     }
 
     /// Importación ya terminada con `doc` como resultado.
@@ -43,13 +44,14 @@ impl ClipJob {
         let (tx, rx) = std::sync::mpsc::channel();
         let report = crate::io_clip::ImportReport { start_frame: first, ..Default::default() };
         tx.send(Ok((doc, 24, total, report))).unwrap();
-        Self { name: "x.clip".into(), progress: Default::default(), rx, discard_ok: None }
+        Self { name: "x.clip".into(), path: None, progress: Default::default(), rx, discard_ok: None }
     }
 }
 
 /// Resultado de una importación pendiente de aplicarse.
 pub(crate) struct ClipDone {
     name: String,
+    path: Option<PathBuf>,
     doc: crate::document::Document,
     fps: u32,
     total: i32,
@@ -115,6 +117,11 @@ impl OniriApp {
         else {
             return;
         };
+        self.io_open_path(path);
+    }
+
+    /// Abre un `.oniri` o lanza la importación de un `.clip` desde una ruta dada.
+    pub(super) fn io_open_path(&mut self, path: PathBuf) {
         if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("clip")) {
             self.io_open_clip(Some(path));
             return;
@@ -122,9 +129,16 @@ impl OniriApp {
         match io::load_project(&path) {
             Ok((doc, fps, range, ms)) => {
                 self.status_msg = format!("Abierto {} ({:.0} ms)", file_name(&path), ms);
+                self.record_recent(&path);
                 self.replace_document(doc, fps, range, Some(path), None);
             }
-            Err(e) => self.status_msg = format!("Error al abrir: {e}"),
+            Err(e) => {
+                let msg = format!("Error al abrir: {e}");
+                self.status_msg = msg.clone();
+                if self.welcome_open() {
+                    self.ui.welcome.error = Some(msg);
+                }
+            }
         }
     }
 
@@ -137,6 +151,7 @@ impl OniriApp {
         let (tx, rx) = std::sync::mpsc::channel();
         let (p2, ctx) = (progress.clone(), self.ui.io.repaint_ctx.clone());
         let fname = file_name(&path);
+        let clip_path = path.clone();
         std::thread::spawn(move || {
             let report = |f: f32| {
                 p2.store(f.to_bits(), std::sync::atomic::Ordering::Relaxed);
@@ -155,7 +170,7 @@ impl OniriApp {
         });
         self.status_msg = format!("Importando {fname}…");
         let discard_ok = self.ui.session.discard_ok.clone();
-        self.ui.io.clip_job = Some(ClipJob { name: fname, progress, rx, discard_ok });
+        self.ui.io.clip_job = Some(ClipJob { name: fname, path: Some(clip_path), progress, rx, discard_ok });
     }
 
     /// Recoge el resultado de la importación en curso y actualiza el progreso de la barra de estado.
@@ -168,7 +183,7 @@ impl OniriApp {
         let Some(job) = &self.ui.io.clip_job else { return };
         match job.rx.try_recv() {
             Ok(Ok((doc, fps, total, report))) => {
-                let done = ClipDone { name: job.name.clone(), doc, fps, total, report };
+                let done = ClipDone { name: job.name.clone(), path: job.path.clone(), doc, fps, total, report };
                 let approved = job.discard_ok.clone();
                 self.ui.io.clip_job = None;
                 // Se pudo editar mientras se importaba: no se pisa sin preguntar.
@@ -195,7 +210,10 @@ impl OniriApp {
     }
 
     pub(super) fn apply_clip(&mut self, done: ClipDone) {
-        let ClipDone { name, doc, fps, total, report: rep } = done;
+        let ClipDone { name, path, doc, fps, total, report: rep } = done;
+        if let Some(p) = path {
+            self.record_recent(&p);
+        }
         // El inicio y el fin de la línea de tiempo del .clip son el rango de reproducción; los cels
         // anteriores (pre-roll) quedan en la línea de tiempo, a la izquierda del inicio.
         let range = crate::document::FrameRange::new(1, total);
@@ -238,6 +256,7 @@ impl OniriApp {
             Ok(ms) => {
                 self.mark_saved();
                 self.status_msg = format!("Guardado {} ({:.0} ms)", file_name(&path), ms);
+                self.record_recent(&path);
                 self.ui.io.current_path = Some(path);
                 true
             }

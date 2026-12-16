@@ -511,9 +511,17 @@ impl OniriApp {
             s.interval = (ipct / 100.0).max(0.01);
         }
 
-        // (f) Estabilización.
+        // (f) Estabilización y retraso de línea estilo Krita.
         if widgets::num_slider(ui, "Estabilización", &mut s.stabilization, 0.0..=40.0, "", 1).changed() {
             s.stabilization = (s.stabilization * 2.0).round() / 2.0;
+        }
+        widgets::check(ui, &mut s.delay_enabled, "Retraso de línea (círculo)")
+            .on_hover_text("Círculo de zona muerta estilo Krita: el trazo espera hasta salir del radio");
+        if s.delay_enabled {
+            widgets::num_slider(ui, "Radio de retraso", &mut s.delay_radius, 5.0..=200.0, " px", 0);
+            s.delay_radius = s.delay_radius.clamp(5.0, 200.0);
+            widgets::check(ui, &mut s.finish_line, "Completar línea al soltar")
+                .on_hover_text("Al levantar el lápiz, completa el trazo hasta la posición del cursor");
         }
 
         // (f2) Inicio y fin (afinado inicial, como "Starting and ending" de Clip Studio).

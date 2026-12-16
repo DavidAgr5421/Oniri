@@ -358,7 +358,7 @@ fn webtoon(w: f64, h: f64, pages: u32) -> DocSpec {
 }
 
 /// Márgenes de Oniri: 10 % del marco de salida por lado y 5 % del lado corto para títulos.
-fn animation(w: f64, h: f64) -> DocSpec {
+pub(super) fn animation(w: f64, h: f64) -> DocSpec {
     let (mx, my) = ((w * 0.1).round(), (h * 0.1).round());
     DocSpec {
         kind: DocKind::Animation,
@@ -400,8 +400,20 @@ pub(crate) fn builtin_presets() -> Vec<(&'static str, DocSpec)> {
     ]
 }
 
+pub(super) fn quick_animation_spec(w: f64, h: f64, fps: u32, frames: i32) -> DocSpec {
+    DocSpec {
+        fps: fps.clamp(1, MAX_FPS),
+        frames: frames.clamp(1, MAX_FRAMES),
+        ..animation(w, h)
+    }
+}
+
+pub(super) fn quick_illustration_spec(w: f64, h: f64) -> DocSpec {
+    illustration_px(w, h)
+}
+
 /// Primer preajuste del tipo. Animación conserva fps y duración elegidos.
-fn default_for_kind(kind: DocKind) -> DocSpec {
+pub(super) fn default_for_kind(kind: DocKind) -> DocSpec {
     builtin_presets().into_iter().find(|p| p.1.kind == kind).map(|p| p.1).unwrap_or_default()
 }
 
@@ -738,6 +750,14 @@ impl OniriApp {
     }
 
     pub(super) fn open_new_doc_dialog(&mut self) {
+        self.open_new_doc_dialog_with(DocSpec::default());
+    }
+
+    pub(super) fn open_new_doc_dialog_for(&mut self, kind: DocKind) {
+        self.open_new_doc_dialog_with(default_for_kind(kind));
+    }
+
+    fn open_new_doc_dialog_with(&mut self, spec: DocSpec) {
         if self.new_doc_open() {
             return;
         }
@@ -746,12 +766,18 @@ impl OniriApp {
         let store = load_presets(&path);
         self.ui.new_doc.dialog = Some(Box::new(Dialog {
             name: String::new(),
-            spec: DocSpec::default(),
+            spec,
             store,
             path,
             preset_name: String::new(),
             note: None,
         }));
+    }
+
+    /// Crea un documento directamente desde un `DocSpec` (usado por la pantalla de inicio).
+    pub(super) fn create_quick_doc(&mut self, spec: DocSpec, name: &str) -> Result<(), String> {
+        let plan = spec.plan()?;
+        self.create_document(plan, name)
     }
 
     /// Crea el documento y sustituye al actual.

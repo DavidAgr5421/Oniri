@@ -235,6 +235,7 @@ pub struct OniriApp {
     /// Centro del panel del lienzo en el último frame (pivote del zoom por menú/atajo).
     last_canvas_center: egui::Pos2,
     canvas_texture: canvas_texture::CanvasTexture,
+    playback_cache: document::PlaybackCache,
 
     metrics: Metrics,
     show_metrics: bool,
@@ -289,6 +290,7 @@ impl OniriApp {
             last_canvas_rect: egui::Rect::NOTHING,
             last_canvas_center: egui::Pos2::ZERO,
             canvas_texture: Default::default(),
+            playback_cache: document::PlaybackCache::default(),
             metrics: Metrics::new(),
             show_metrics: bench.is_some(),
             bench,
@@ -349,9 +351,11 @@ impl OniriApp {
         }
         self.stroke_tracker.engine.tilt = self.pen_stroke.tilt.amount;
         self.stroke_tracker.engine.azimuth = self.pen_stroke.tilt.azimuth;
-        let pos = self.ruler_begin_stroke(pos); // gancho regla: ajuste al inicio
+        let [lx, ly] = self.doc.screen_doc_to_active_layer([pos.x, pos.y]);
+        let pos = self.ruler_begin_stroke(egui::pos2(lx, ly)); // gancho regla: ajuste al inicio
         let t0 = Instant::now();
         self.stroke_tracker.begin(pos, pressure);
+        self.stroke_tracker.stabilizer.set_finish_line(self.brush_settings.finish_line);
         let color = self.color_u8();
         // Herramienta Difuminar: parámetros propios; si no, gancho de mezcla de color del pincel.
         let blend_params = self.blend_stroke_setup(pos);
@@ -374,9 +378,23 @@ impl OniriApp {
         if !self.doc.is_stroking() {
             return;
         }
-        let pos = self.ruler_snap(pos); // gancho regla: ajuste magnético
+        let [lx, ly] = self.doc.screen_doc_to_active_layer([pos.x, pos.y]);
+        let pos = self.ruler_snap(egui::pos2(lx, ly)); // gancho regla: ajuste magnético
         let stab = self.brush_settings.stabilization;
-        let n = self.stroke_tracker.stabilizer.add_raw_point(pos.x, pos.y, pressure, stab, is_pen);
+        let delay_doc = if self.brush_settings.delay_enabled {
+            self.brush_settings.delay_radius.clamp(5.0, 200.0) / self.viewport.zoom.max(0.01)
+        } else {
+            0.0
+        };
+        let n = self.stroke_tracker.stabilizer.add_raw_point_with_delay(
+            pos.x,
+            pos.y,
+            pressure,
+            stab,
+            delay_doc,
+            self.brush_settings.finish_line,
+            is_pen,
+        );
         self.stamp_emitted(n);
     }
 
@@ -440,6 +458,30 @@ impl OniriApp {
         }
         if self.canvas_texture.size().is_none() {
             self.doc.mark_all_dirty();
+        }
+        if self.is_playing && self.playback_cache.enabled && self.doc.dirty_is_full() {
+            let key = document::CacheKey {
+                frame: self.doc.frame,
+                serial: self.doc.edit_serial(),
+                camera_preview: self.doc.camera.enabled && self.doc.camera.preview,
+                onion_hash: self.doc.onion_signature(),
+                half_res: self.playback_cache.half_res,
+            };
+            if self.playback_cache.get(key, &mut self.doc.composite, size[0], size[1]) {
+                self.doc.clear_dirty();
+                let t1 = Instant::now();
+                let bytes = self.canvas_texture.upload(ctx, size, &self.doc.composite, [0, 0, size[0], size[1]]);
+                self.metrics.record_upload(t1.elapsed().as_secs_f32() * 1000.0, bytes);
+                return;
+            }
+            let t0 = Instant::now();
+            let Some(r) = self.doc.composite_dirty() else { return };
+            self.metrics.record_composite_ms(t0.elapsed().as_secs_f32() * 1000.0);
+            self.playback_cache.put(key, &self.doc.composite, size[0], size[1]);
+            let t1 = Instant::now();
+            let bytes = self.canvas_texture.upload(ctx, size, &self.doc.composite, r);
+            self.metrics.record_upload(t1.elapsed().as_secs_f32() * 1000.0, bytes);
+            return;
         }
         let t0 = Instant::now();
         let Some(r) = self.doc.composite_dirty() else { return };
@@ -749,6 +791,7 @@ impl OniriApp {
                 self.grid_overlay(&painter, cv);
             }
             self.guides_overlay(&painter, cv);
+            self.motion_overlay(&painter, cv);
 
             // Superposiciones de herramientas (hormigas de selección, gizmo de transformar, figuras…).
             self.select_overlay(&painter, cv);
@@ -812,6 +855,22 @@ impl OniriApp {
         for stroke in [outer, inner] {
             painter.line_segment([anchor - egui::vec2(4.0, 0.0), anchor + egui::vec2(4.0, 0.0)], stroke);
             painter.line_segment([anchor - egui::vec2(0.0, 4.0), anchor + egui::vec2(0.0, 4.0)], stroke);
+        }
+        if self.brush_resize.is_none() && s.delay_enabled {
+            let r_px = s.delay_radius.clamp(5.0, 200.0);
+            if self.doc.is_stroking() {
+                let (tx, ty) = self.stroke_tracker.stabilizer.delayed_tip();
+                let tip_s = self.to_screen(cv, egui::pos2(tx, ty));
+                let holding = self.stroke_tracker.stabilizer.is_delay_holding();
+                let ring_col = if holding { pal::ACCENT_LAVENDER() } else { pal::ACCENT_LAVENDER().gamma_multiply(0.75) };
+                painter.circle_stroke(tip_s, r_px, egui::Stroke::new(2.2_f32, egui::Color32::from_black_alpha(150)));
+                painter.circle_stroke(tip_s, r_px, egui::Stroke::new(1.1_f32, ring_col));
+                painter.line_segment([tip_s, anchor], egui::Stroke::new(2.0_f32, egui::Color32::from_black_alpha(140)));
+                painter.line_segment([tip_s, anchor], egui::Stroke::new(1.0_f32, pal::ACCENT_LAVENDER()));
+                painter.circle_filled(tip_s, 3.0, pal::ACCENT_LAVENDER());
+            } else {
+                painter.circle_stroke(anchor, r_px, egui::Stroke::new(1.0_f32, pal::ACCENT_LAVENDER().gamma_multiply(0.45)));
+            }
         }
         if self.brush_resize.is_some() {
             let galley = painter.layout_no_wrap(format!("⌀ {:.0} px", s.size), egui::FontId::proportional(12.0), egui::Color32::WHITE);
@@ -890,6 +949,10 @@ impl OniriApp {
             if self.decoration_input(ctx, response, cv) {
                 return;
             }
+            // Gizmo de movimiento de claves / cámara 2D en el lienzo.
+            if self.motion_input(ctx, response, cv) {
+                return;
+            }
             // Ctrl+Alt+arrastrar (Pincel/Goma): cambia el tamaño sin pintar. Espacio y la
             // transformación tienen prioridad (se resuelven arriba).
             if self.brush_resize_input(ctx, response) {
@@ -905,7 +968,7 @@ impl OniriApp {
                 }
                 ToolMode::Eyedropper => {
                     if response.clicked() || response.dragged() {
-                        if let Some(rgb) = doc_pos.and_then(|p| self.doc.sample_composite(p.x, p.y)) {
+                        if let Some(rgb) = doc_pos.and_then(|p| self.doc.sample_clean(p.x, p.y)) {
                             self.brush_color = rgb;
                             self.transparent_ink = false;
                         }
@@ -1085,6 +1148,7 @@ impl OniriApp {
         if !typing {
             // Esc en pleno arrastre de frames lo cancela antes de que lo vea ninguna herramienta.
             self.timeline_cancel_drag(ctx);
+            self.timeline_delete_keys(ctx);
             self.select_shortcuts(ctx);
             self.transform_shortcuts(ctx);
             self.shape_shortcuts(ctx);
@@ -1107,6 +1171,14 @@ impl eframe::App for OniriApp {
         self.poll_pen(ctx);
         self.io_poll_clip(ctx);
         self.handle_shortcuts(ctx);
+        // Mesa de luz: confirma el arrastre de un valor al soltar el ratón (esté o no abierto el
+        // panel) y recoge las imágenes que terminaron de decodificarse.
+        if self.doc.lt_gesture_active() && !ctx.input(|i| i.pointer.any_down()) {
+            self.doc.lt_commit();
+        }
+        if self.doc.lt_poll() {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
 
         if self.is_playing {
             let frame_dur = Duration::from_secs_f32(1.0 / self.fps.max(1) as f32);
@@ -1125,17 +1197,25 @@ impl eframe::App for OniriApp {
         // columnas) y el lienzo; los paneles flotantes van encima.
         self.window_frame(ctx);
         self.top_bar(ctx);
-        if self.arrangement().status_bar {
-            self.status_bar(ctx);
+        if self.welcome_open() {
+            if !ctx.input(|i| i.pointer.any_down()) {
+                self.doc.end_range_edit();
+            }
+            self.welcome_view(ctx);
+        } else {
+            if self.arrangement().status_bar {
+                self.status_bar(ctx);
+            }
+            self.tools_panel(ctx);
+            self.dock_panels(ctx);
+            // Un arrastre de rangos termina al soltar, aunque su panel ya no esté a la vista.
+            if !ctx.input(|i| i.pointer.any_down()) {
+                self.doc.end_range_edit();
+            }
+            self.canvas(ctx);
+            self.floating_panels(ctx);
+            self.graph_editor_window(ctx);
         }
-        self.tools_panel(ctx);
-        self.dock_panels(ctx);
-        // Un arrastre de rangos termina al soltar, aunque su panel ya no esté a la vista.
-        if !ctx.input(|i| i.pointer.any_down()) {
-            self.doc.end_range_edit();
-        }
-        self.canvas(ctx);
-        self.floating_panels(ctx);
         self.session_windows(ctx);
         self.workspaces_tick(ctx);
         self.tool_memory_tick(ctx);
@@ -1311,7 +1391,8 @@ fn main() -> eframe::Result<()> {
             if app.bench.is_none() {
                 app.load_tool_memory(ui::ToolMemory::default_path());
                 app.load_workspaces(workspace::profiles::Workspaces::config_path());
-                app.load_anim_prefs(document::AutoCel::default_path());
+                app.load_anim_prefs(document::AnimPrefs::default_path());
+                app.init_welcome();
             }
             if let Some(e) = font_err {
                 app.status_msg = e;

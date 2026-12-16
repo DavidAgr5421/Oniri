@@ -159,6 +159,19 @@ impl TiledSurface {
         self.tiles.iter().all(|t| t.is_none())
     }
 
+    /// Rectángulo envolvente de las teselas reservadas (`None` si está vacía).
+    pub fn tile_bounds(&self) -> Option<Rect> {
+        let mut out: Option<Rect> = None;
+        for t in self.allocated_indices() {
+            let r = self.tile_rect(t);
+            out = Some(match out {
+                None => r,
+                Some(a) => [a[0].min(r[0]), a[1].min(r[1]), a[2].max(r[2]), a[3].max(r[3])],
+            });
+        }
+        out
+    }
+
     /// Bytes reservados (teselas + tabla de punteros).
     pub fn bytes(&self) -> usize {
         self.allocated_tiles() * TILE_BYTES + self.tiles.len() * std::mem::size_of::<Option<Tile>>()

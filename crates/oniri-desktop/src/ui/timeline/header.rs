@@ -17,6 +17,8 @@ enum G {
     Loop,
     ZoomIn,
     ZoomOut,
+    /// Rombo con un signo más: añadir clave de movimiento.
+    AddKey,
 }
 
 fn tri(p: &Painter, c: egui::Pos2, k: f32, dir: f32, col: egui::Color32) {
@@ -61,6 +63,14 @@ fn paint_glyph(p: &Painter, rect: Rect, g: G, col: egui::Color32) {
                     Stroke::NONE,
                 ));
             }
+        }
+        G::AddKey => {
+            let r = k * 1.1;
+            let d = pos2(c.x - k * 0.25, c.y);
+            p.add(egui::Shape::convex_polygon(vec![pos2(d.x, d.y - r), pos2(d.x + r, d.y), pos2(d.x, d.y + r), pos2(d.x - r, d.y)], col, Stroke::NONE));
+            let pc = pos2(c.x + k * 0.95, c.y - k * 0.75);
+            p.line_segment([pos2(pc.x - k * 0.45, pc.y), pos2(pc.x + k * 0.45, pc.y)], st);
+            p.line_segment([pos2(pc.x, pc.y - k * 0.45), pos2(pc.x, pc.y + k * 0.45)], st);
         }
         G::ZoomIn | G::ZoomOut => {
             p.line_segment([pos2(c.x - k * 0.7, c.y), pos2(c.x + k * 0.7, c.y)], st);
@@ -190,13 +200,96 @@ impl OniriApp {
             ui.painter().galley(r.center() - galley.size() * 0.5, galley, pal::HIGHLIGHT());
 
             vsep(ui);
-            if glyph_btn(ui, sq, "Papel cebolla", self.doc.onion.enabled, G::Icon(Icon::Onion)).clicked() {
+            let onion_btn = glyph_btn(ui, sq, "Papel cebolla (clic derecho: ajustes)", self.doc.onion.enabled, G::Icon(Icon::Onion));
+            if onion_btn.clicked() {
                 self.doc.onion.enabled = !self.doc.onion.enabled;
                 self.doc.mark_all_dirty();
             }
+            onion_btn.context_menu(|ui| self.onion_options(ui));
+            ui.menu_button("Cebolla", |ui| self.onion_options(ui)).response.on_hover_text("Ajustes del papel cebolla");
             ui.menu_button("Cel auto", |ui| self.auto_cel_options(ui))
                 .response
                 .on_hover_text("Cel que se crea al dibujar en la línea de tiempo");
+            vsep(ui);
+            let tip = format!("Clave de movimiento en el cabezal ({})", self.sc(crate::shortcuts::Action::AddMotionKey));
+            if glyph_btn(ui, sq, &tip, false, G::AddKey).clicked() {
+                self.add_motion_key_active_in(tl);
+            }
+            if ui
+                .selectable_label(self.ui.motion.active, "Objeto")
+                .on_hover_text("Mover, escalar, rotar y editar el ancla de las claves en el lienzo")
+                .clicked()
+            {
+                self.ui.motion.active = !self.ui.motion.active;
+            }
+            let auto_label = egui::RichText::new("Auto").color(if self.ui.motion.auto_key { pal::DANGER() } else { pal::TEXT_DIM() });
+            if ui
+                .selectable_label(self.ui.motion.auto_key, auto_label)
+                .on_hover_text("Auto-clave: crea una clave al mover el objeto en otro frame")
+                .clicked()
+            {
+                self.ui.motion.auto_key = !self.ui.motion.auto_key;
+            }
+            if ui
+                .selectable_label(self.ui.graph.open, "Curvas")
+                .on_hover_text("Editor de gráficas y aceleraciones")
+                .clicked()
+            {
+                self.ui.graph.open = !self.ui.graph.open;
+            }
+            ui.menu_button("Cámara", |ui| {
+                let mut en = self.doc.camera.enabled;
+                if ui.checkbox(&mut en, "Activar cámara 2D").changed() {
+                    self.doc.camera_set_enabled(en);
+                }
+                let mut prev = self.doc.camera.preview;
+                if ui.checkbox(&mut prev, "Ver a través de la cámara").changed() {
+                    self.doc.camera_set_preview(prev);
+                }
+                let mut exp = self.doc.camera.apply_on_export;
+                if ui.checkbox(&mut exp, "Aplicar al exportar").changed() {
+                    self.doc.camera_set_export(exp);
+                }
+                ui.separator();
+                if ui.checkbox(&mut self.ui.motion.edit_camera, "Editar cámara en el lienzo").changed() && self.ui.motion.edit_camera {
+                    self.ui.motion.active = true;
+                    if !self.doc.camera.enabled {
+                        self.doc.camera_set_enabled(true);
+                    }
+                }
+                if ui.button("Añadir clave de cámara aquí").clicked() {
+                    let f = self.doc.frame;
+                    if let Err(e) = self.doc.camera_add_key(f) {
+                        self.status_msg = e.into();
+                    }
+                    ui.close_menu();
+                }
+            })
+            .response
+            .on_hover_text("Pista de cámara 2D");
+            ui.menu_button("Caché", |ui| {
+                ui.checkbox(&mut self.playback_cache.enabled, "Caché de reproducción (LZ4)");
+                if ui.checkbox(&mut self.playback_cache.half_res, "Preferir velocidad (1/2 resolución)").changed() {
+                    self.playback_cache.clear();
+                }
+                ui.separator();
+                ui.label(egui::RichText::new("Presupuesto máximo").color(pal::TEXT_DIM()));
+                for mb in [128usize, 256, 512, 1024] {
+                    let bytes = mb * 1024 * 1024;
+                    if ui.selectable_label(self.playback_cache.budget_bytes == bytes, format!("{mb} MB")).clicked() {
+                        self.playback_cache.budget_bytes = bytes;
+                    }
+                }
+                let (n, used, budget) = self.playback_cache.stats();
+                ui.separator();
+                ui.label(format!("{n} frames · {:.1} / {} MB", used as f64 / 1048576.0, budget / 1048576));
+                if ui.button("Limpiar caché").clicked() {
+                    self.playback_cache.clear();
+                    ui.close_menu();
+                }
+            })
+            .response
+            .on_hover_text("Caché comprimida de fotogramas reproducidos");
             vsep(ui);
 
             let zs = vec2(22.0, 22.0);

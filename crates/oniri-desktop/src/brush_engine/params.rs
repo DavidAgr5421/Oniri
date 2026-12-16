@@ -306,6 +306,15 @@ pub struct BrushParams {
     pub interval: f32,
     pub interval_mode: IntervalMode,
     pub stabilization: f32,
+    /// Retraso de línea estilo Krita (círculo de zona muerta).
+    #[serde(default)]
+    pub delay_enabled: bool,
+    /// Radio del círculo de retraso en píxeles de pantalla (5..=200 px).
+    #[serde(default = "default_delay_radius")]
+    pub delay_radius: f32,
+    /// Al soltar el trazo, completar la línea hasta el cursor (como "Finish line" de Krita).
+    #[serde(default = "default_true")]
+    pub finish_line: bool,
     pub taper_start: f32,
     pub taper_min: f32,
     pub blend: StrokeBlend,
@@ -339,6 +348,9 @@ impl Default for BrushParams {
             interval: 0.08,
             interval_mode: IntervalMode::Ratio,
             stabilization: 2.0,
+            delay_enabled: false,
+            delay_radius: default_delay_radius(),
+            finish_line: true,
             taper_start: 0.0,
             taper_min: 0.3,
             blend: StrokeBlend::Normal,
@@ -374,4 +386,8 @@ impl BrushParams {
 
 fn default_true() -> bool {
     true
+}
+
+fn default_delay_radius() -> f32 {
+    30.0
 }

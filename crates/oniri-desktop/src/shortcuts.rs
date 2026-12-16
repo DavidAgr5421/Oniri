@@ -136,11 +136,13 @@ actions! {
     PrevFrame, "anim.prev", "Frame anterior", Anim, ["Left", "Comma"], 0;
     NextFrame, "anim.next", "Frame siguiente", Anim, ["Right", "Period"], 0;
     ToggleOnion, "anim.onion", "Papel cebolla", Anim, ["O"], 0;
+    ToggleLightTable, "anim.light_table", "Mesa de luz", Anim, ["Shift+O"], 0;
     InsertFrame, "anim.insert_frame", "Insertar frame (extender exposición)", Anim, ["F5"], 0;
     RemoveFrame, "anim.remove_frame", "Quitar frame", Anim, ["Shift+F5"], 0;
     KeyCel, "anim.key_cel", "Cel nuevo como copia en el cabezal", Anim, ["F6"], 0;
     BlankCel, "anim.blank_cel", "Cel nuevo vacío en el cabezal", Anim, ["F7"], 0;
     UniqueCel, "anim.unique_cel", "Duplicar dibujo (copia independiente)", Anim, [], 0;
+    AddMotionKey, "anim.motion_key", "Clave de movimiento en el cabezal", Anim, ["F8"], 0;
 }
 
 impl Action {

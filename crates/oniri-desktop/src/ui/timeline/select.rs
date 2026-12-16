@@ -10,10 +10,14 @@ use crate::document::{resize_target, DropMode, Edge, FrameSel, MAX_FRAME, MIN_ST
 use crate::ui::prelude::*;
 use egui::{pos2, vec2, Color32, FontId, Modifiers, Painter, Pos2, Rect, Stroke, StrokeKind};
 
-pub(super) const ROW_H: f32 = 38.0;
+/// Alto de la franja de cels de una pista.
+pub(super) const CEL_H: f32 = 38.0;
+/// Alto de la fila de claves de movimiento, bajo la franja de cels.
+pub(super) const KEY_H: f32 = 14.0;
+pub(super) const ROW_H: f32 = CEL_H + KEY_H;
 /// Distancia (px) a partir de la cual una pulsación pasa a ser un arrastre.
-const DRAG_PX: f32 = 3.0;
-const COPY_COL: Color32 = Color32::from_rgb(110, 205, 140);
+pub(super) const DRAG_PX: f32 = 3.0;
+pub(super) const COPY_COL: Color32 = Color32::from_rgb(110, 205, 140);
 
 /// Colocación de la rejilla en este fotograma.
 #[derive(Clone, Copy)]
@@ -39,7 +43,7 @@ impl Geom {
     }
 
     /// Fila bajo `y` (puede quedar fuera de las pistas).
-    fn row_at(&self, y: f32) -> i32 {
+    pub fn row_at(&self, y: f32) -> i32 {
         ((y - self.rows.min.y + self.sy) / ROW_H).floor() as i32
     }
 
@@ -49,7 +53,7 @@ impl Geom {
 
     fn block(&self, row: usize, a: i32, b: i32) -> Rect {
         let y = self.row_y(row);
-        Rect::from_min_max(pos2(self.x_of(a), y), pos2(self.x_of(b), y + ROW_H)).shrink2(vec2(1.0, 4.0))
+        Rect::from_min_max(pos2(self.x_of(a), y), pos2(self.x_of(b), y + CEL_H)).shrink2(vec2(1.0, 4.0))
     }
 }
 
@@ -74,6 +78,10 @@ impl Hit {
 
 pub(super) fn hit_test(doc: &Document, g: &Geom, p: Pos2) -> Option<Hit> {
     let row = usize::try_from(g.row_at(p.y)).ok()?;
+    // La fila de claves (bajo los cels) no es de los cels.
+    if p.y - g.row_y(row) >= CEL_H {
+        return None;
+    }
     let idx = *doc.anim_tracks().get(row)?;
     let layer = &doc.layers[idx];
     let frame = g.frame_at(p.x);
@@ -216,6 +224,10 @@ impl OniriApp {
             ui.input(|i| (i.pointer.latest_pos(), i.pointer.primary_down(), i.modifiers, i.pointer.press_origin()));
         if self.doc.is_stroking() {
             tl.gesture = Gesture::Idle;
+            return out;
+        }
+        // La fila de claves (bajo los cels) tiene sus propios gestos.
+        if self.key_lane_input(ui, tl, g, gr, &mut out) {
             return out;
         }
         if gr.secondary_clicked() {
@@ -402,7 +414,7 @@ impl OniriApp {
         for (row, &idx) in tracks.iter().enumerate() {
             for &(a, b) in tl.sel.ranges(self.doc.layers[idx].id) {
                 let y = g.row_y(row);
-                let r = Rect::from_min_max(pos2(g.x_of(a).max(g.rows.min.x - 2.0), y + 2.0), pos2(clip_x(b), y + ROW_H - 2.0));
+                let r = Rect::from_min_max(pos2(g.x_of(a).max(g.rows.min.x - 2.0), y + 2.0), pos2(clip_x(b), y + CEL_H - 2.0));
                 if r.width() > 0.0 {
                     p.rect_filled(r, 2.0, pal::HIGHLIGHT().gamma_multiply(0.16));
                     p.rect_stroke(r, 2.0, Stroke::new(1.5_f32, pal::ACCENT_LAVENDER()), StrokeKind::Inside);
@@ -481,14 +493,19 @@ impl OniriApp {
             _ => {}
         }
         if let (Some((text, col)), Some(at)) = (readout, pointer) {
-            let top = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, ui.id().with("timeline_readout")));
-            let galley = top.layout_no_wrap(text, FontId::proportional(12.0), pal::TEXT());
-            let size = galley.size() + vec2(12.0, 6.0);
-            let screen = ui.ctx().screen_rect();
-            let min = pos2((at.x + 14.0).min(screen.max.x - size.x).max(screen.min.x), (at.y - size.y - 10.0).max(screen.min.y));
-            let r = Rect::from_min_size(min, size);
-            top.rect(r, 4.0, pal::BG_INPUT(), Stroke::new(1.0_f32, col), StrokeKind::Inside);
-            top.galley(r.min + vec2(6.0, 3.0), galley, pal::TEXT());
+            paint_readout(ui, at, text, col);
         }
     }
+}
+
+/// Lectura flotante junto al puntero durante un arrastre.
+pub(super) fn paint_readout(ui: &egui::Ui, at: Pos2, text: String, col: Color32) {
+    let top = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, ui.id().with("timeline_readout")));
+    let galley = top.layout_no_wrap(text, FontId::proportional(12.0), pal::TEXT());
+    let size = galley.size() + vec2(12.0, 6.0);
+    let screen = ui.ctx().screen_rect();
+    let min = pos2((at.x + 14.0).min(screen.max.x - size.x).max(screen.min.x), (at.y - size.y - 10.0).max(screen.min.y));
+    let r = Rect::from_min_size(min, size);
+    top.rect(r, 4.0, pal::BG_INPUT(), Stroke::new(1.0_f32, col), StrokeKind::Inside);
+    top.galley(r.min + vec2(6.0, 3.0), galley, pal::TEXT());
 }

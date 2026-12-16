@@ -26,10 +26,11 @@ pub enum PanelKind {
     Color,
     Layers,
     Timeline,
+    LightTable,
 }
 
 impl PanelKind {
-    pub const ALL: [PanelKind; 5] = [Self::Subtools, Self::ToolProps, Self::Color, Self::Layers, Self::Timeline];
+    pub const ALL: [PanelKind; 6] = [Self::Subtools, Self::ToolProps, Self::Color, Self::Layers, Self::Timeline, Self::LightTable];
 
     pub fn title(self) -> &'static str {
         match self {
@@ -38,6 +39,7 @@ impl PanelKind {
             Self::Color => "Color",
             Self::Layers => "Capas",
             Self::Timeline => "Línea de tiempo",
+            Self::LightTable => "Mesa de luz",
         }
     }
 
@@ -49,6 +51,7 @@ impl PanelKind {
             Self::Color => "Color",
             Self::Layers => "Capas",
             Self::Timeline => "Tiempo",
+            Self::LightTable => "Luz",
         }
     }
 
@@ -60,6 +63,7 @@ impl PanelKind {
             Self::Color => [260.0, 400.0],
             Self::Layers => [270.0, 420.0],
             Self::Timeline => [640.0, 220.0],
+            Self::LightTable => [280.0, 420.0],
         }
     }
 }
@@ -627,7 +631,7 @@ mod tests {
     fn close_and_reopen_every_panel() {
         let mut a = sample();
         for p in PanelKind::ALL {
-            a.toggle(p);
+            a.close(p); // la mesa de luz no está en la disposición de fábrica
             assert!(!a.contains(p));
         }
         assert!(a.left.is_empty() && a.right.is_empty() && a.bottom.is_empty());

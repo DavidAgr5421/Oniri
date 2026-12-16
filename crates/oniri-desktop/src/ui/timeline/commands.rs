@@ -32,6 +32,7 @@ impl TimelineUi {
     pub(super) fn revalidate(&mut self, doc: &Document) {
         let tracks = doc.anim_tracks();
         self.sel.retain_layers(|id| tracks.iter().any(|&i| doc.layers[i].id == id));
+        self.revalidate_keys(doc);
         let (frame, layer) = self.sel_at;
         // En pleno gesto el cabezal puede moverse solo (reproducción).
         let moved = !self.sel_range && frame != doc.frame && matches!(self.gesture, Gesture::Idle);
@@ -181,6 +182,11 @@ impl OniriApp {
 
     /// Esc en pleno arrastre lo cancela (va antes que las teclas de las herramientas).
     pub(crate) fn timeline_cancel_drag(&mut self, ctx: &egui::Context) {
+        let keys = self.ui.timeline.kgesture.dragging() && !matches!(self.ui.timeline.kgesture, super::keys::KeyGesture::Scrub);
+        if keys && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+            self.ui.timeline.kgesture = super::keys::KeyGesture::Ignore;
+            return;
+        }
         if self.ui.timeline.gesture.dragging() && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
             // Un recuadro a medias no deja selección.
             if matches!(self.ui.timeline.gesture, Gesture::Box { .. }) {
@@ -192,8 +198,9 @@ impl OniriApp {
 
     /// Esc sin nada más que cancelar deselecciona los frames.
     pub(crate) fn timeline_escape(&mut self, ctx: &egui::Context) {
-        if !self.ui.timeline.sel.is_empty() && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+        if (!self.ui.timeline.sel.is_empty() || !self.ui.timeline.ksel.is_empty()) && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
             self.ui.timeline.clear_selection();
+            self.ui.timeline.clear_keys();
         }
     }
 }
