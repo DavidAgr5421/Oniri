@@ -28,6 +28,8 @@ pub(crate) enum Glyph {
     Decoration,
     Fill,
     Shape,
+    VectorBrush,
+    Vector,
     Bone,
     Rotate,
     Gradient,
@@ -147,6 +149,29 @@ pub(crate) fn paint_glyph(p: &Painter, rect: Rect, g: Glyph, col: Color32) {
             line(&[(-0.8, -0.85), (0.8, -0.85)]);
             line(&[(0.0, -0.85), (0.0, 0.9)]);
             line(&[(-0.3, 0.9), (0.3, 0.9)]);
+        }
+        Glyph::Vector => {
+            // Curva Bézier con nodo central y tangentes.
+            let mut curve = Vec::with_capacity(13);
+            for i in 0..=12 {
+                let t = i as f32 / 12.0;
+                let u = 1.0 - t;
+                let x = u * u * u * -0.9 + 3.0 * u * u * t * -0.25 + 3.0 * u * t * t * 0.25 + t * t * t * 0.9;
+                let y = u * u * u * 0.7 + 3.0 * u * u * t * -0.8 + 3.0 * u * t * t * -0.8 + t * t * t * 0.7;
+                curve.push((x, y));
+            }
+            line(&curve);
+            line(&[(-0.65, -0.45), (0.65, -0.45)]);
+            p.circle_filled(pt(-0.65, -0.45), 0.14 * r, col);
+            p.circle_filled(pt(0.65, -0.45), 0.14 * r, col);
+            p.rect_filled(Rect::from_center_size(pt(0.0, -0.45), Vec2::splat(0.38 * r)), 0.0, col);
+        }
+        Glyph::VectorBrush => {
+            // Plumilla diagonal con curva vectorial y nodo de anclaje.
+            line(&[(-0.85, 0.85), (0.25, -0.25), (0.65, -0.05), (0.85, -0.85), (0.05, -0.65), (0.25, -0.25)]);
+            line(&[(-0.85, 0.35), (-0.45, -0.25), (0.05, -0.05)]);
+            p.rect_filled(Rect::from_center_size(pt(-0.45, -0.25), Vec2::splat(0.32 * r)), 0.0, col);
+            p.circle_filled(pt(-0.85, 0.85), 0.13 * r, col);
         }
         Glyph::Rotate => {
             line(&arc(0.0, 0.0, 0.85, -60.0, 220.0));
@@ -279,7 +304,9 @@ pub(crate) enum RailTool {
     Wand,
     Eyedropper,
     Pen,
+    Pencil,
     Brush,
+    VectorBrush,
     Decoration,
     Eraser,
     Blend,
@@ -289,6 +316,7 @@ pub(crate) enum RailTool {
     Ruler,
     Text,
     Liquify,
+    Vector,
     Bone,
     Hand,
     Rotate,
@@ -307,13 +335,15 @@ const fn tool(id: RailTool, tip: &'static str, action: Option<Action>, icon: Too
     Tool { id, tip, action, icon, gap }
 }
 
-const TOOLS: [Tool; 18] = [
+const TOOLS: [Tool; 21] = [
     tool(RailTool::Move, "Mover", Some(Action::ToolMove), ToolIcon::Local(Glyph::Move), false),
     tool(RailTool::Select, "Área de selección", Some(Action::ToolSelect), ToolIcon::Local(Glyph::Select), false),
     tool(RailTool::Wand, "Selección automática", Some(Action::ToolWand), ToolIcon::Local(Glyph::Wand), false),
     tool(RailTool::Eyedropper, "Cuentagotas", Some(Action::ToolEyedropper), ToolIcon::Theme(Icon::Eyedropper), false),
     tool(RailTool::Pen, "Pluma", Some(Action::ToolPen), ToolIcon::Theme(Icon::GPen), true),
+    tool(RailTool::Pencil, "Lápiz", Some(Action::ToolPencil), ToolIcon::Theme(Icon::Pencil), false),
     tool(RailTool::Brush, "Pincel", Some(Action::ToolBrush), ToolIcon::Theme(Icon::Airbrush), false),
+    tool(RailTool::VectorBrush, "Pincel vectorial", Some(Action::ToolVectorBrush), ToolIcon::Local(Glyph::VectorBrush), false),
     tool(RailTool::Decoration, "Decoración", Some(Action::ToolDecoration), ToolIcon::Local(Glyph::Decoration), false),
     tool(RailTool::Eraser, "Borrador", Some(Action::ToolEraser), ToolIcon::Theme(Icon::HardEraser), false),
     tool(RailTool::Blend, "Difuminar", Some(Action::ToolBlend), ToolIcon::Local(Glyph::Blend), false),
@@ -323,7 +353,8 @@ const TOOLS: [Tool; 18] = [
     tool(RailTool::Ruler, "Regla", Some(Action::ToolRuler), ToolIcon::Local(Glyph::Ruler), false),
     tool(RailTool::Text, "Texto", Some(Action::ToolText), ToolIcon::Local(Glyph::Text), false),
     tool(RailTool::Liquify, "Licuar", Some(Action::ToolLiquify), ToolIcon::Local(Glyph::Liquify), false),
-    tool(RailTool::Bone, "Hueso", None, ToolIcon::Local(Glyph::Bone), false),
+    tool(RailTool::Vector, "Corrección vectorial", Some(Action::ToolVector), ToolIcon::Local(Glyph::Vector), false),
+    tool(RailTool::Bone, "Hueso", Some(Action::ToolBone), ToolIcon::Local(Glyph::Bone), false),
     tool(RailTool::Hand, "Mano", Some(Action::ToolHand), ToolIcon::Theme(Icon::Hand), true),
     tool(RailTool::Rotate, "Rotar vista", Some(Action::ToolRotate), ToolIcon::Local(Glyph::Rotate), false),
 ];
@@ -371,7 +402,9 @@ impl OniriApp {
     pub(crate) fn select_tool(&mut self, t: RailTool) {
         let mode = match t {
             RailTool::Pen => return self.select_family(Family::Pen),
+            RailTool::Pencil => return self.select_family(Family::Pencil),
             RailTool::Brush => return self.select_family(Family::Brush),
+            RailTool::VectorBrush => return self.select_vector_brush(),
             RailTool::Decoration => return self.select_family(Family::Decoration),
             RailTool::Eraser => return self.select_family(Family::Eraser),
             RailTool::Move => ToolMode::Move,
@@ -385,9 +418,10 @@ impl OniriApp {
             RailTool::Ruler => ToolMode::Ruler,
             RailTool::Text => ToolMode::Text,
             RailTool::Liquify => ToolMode::Liquify,
+            RailTool::Vector => ToolMode::VectorEdit,
+            RailTool::Bone => ToolMode::Bone,
             RailTool::Hand => ToolMode::Pan,
             RailTool::Rotate => ToolMode::Rotate,
-            RailTool::Bone => return,
         };
         if mode != self.tool_mode {
             // Un lazo o polilínea a medias no pasa a la herramienta siguiente.
@@ -401,7 +435,9 @@ impl OniriApp {
         let mode = self.tool_mode;
         match t {
             RailTool::Pen => painting(Family::Pen),
+            RailTool::Pencil => painting(Family::Pencil),
             RailTool::Brush => painting(Family::Brush),
+            RailTool::VectorBrush => mode == ToolMode::VectorBrush,
             RailTool::Decoration => painting(Family::Decoration),
             RailTool::Eraser => mode == ToolMode::Eraser,
             RailTool::Move => mode == ToolMode::Move,
@@ -415,9 +451,10 @@ impl OniriApp {
             RailTool::Ruler => mode == ToolMode::Ruler,
             RailTool::Text => mode == ToolMode::Text,
             RailTool::Liquify => mode == ToolMode::Liquify,
+            RailTool::Vector => mode == ToolMode::VectorEdit,
+            RailTool::Bone => mode == ToolMode::Bone,
             RailTool::Hand => mode == ToolMode::Pan,
             RailTool::Rotate => mode == ToolMode::Rotate,
-            RailTool::Bone => false,
         }
     }
 

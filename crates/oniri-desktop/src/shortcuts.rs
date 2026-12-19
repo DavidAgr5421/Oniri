@@ -83,7 +83,7 @@ actions! {
 
     Undo, "edit.undo", "Deshacer", Edit, ["Ctrl+Z"], 0;
     Redo, "edit.redo", "Rehacer", Edit, ["Ctrl+Y", "Ctrl+Shift+Z"], 0;
-    ClearCel, "edit.clear", "Borrar cel / capa", Edit, ["Delete"], 0;
+    ClearCel, "edit.clear", "Borrar cel / capa", Edit, ["Delete", "Backspace"], 0;
     FillColor, "edit.fill_color", "Rellenar con color de dibujo", Edit, ["Alt+Delete", "Alt+Backspace"], 0;
     SelectAll, "sel.all", "Seleccionar todo", Edit, ["Ctrl+A"], 0;
     Deselect, "sel.none", "Deseleccionar", Edit, ["Ctrl+D"], 0;
@@ -100,8 +100,10 @@ actions! {
     MergeVisibleNew, "layer.merge_new", "Combinar visibles en capa nueva", Layer, ["Ctrl+Shift+Alt+E"], 0;
 
     ToolBrush, "tool.brush", "Pincel", Tool, ["B"], 0;
+    ToolVectorBrush, "tool.vector_brush", "Pincel vectorial", Tool, ["Shift+B"], 0;
     ToolEraser, "tool.eraser", "Goma", Tool, ["E"], 0;
     ToolPen, "tool.pen", "Pluma", Tool, ["P"], 0;
+    ToolPencil, "tool.pencil", "Lápiz", Tool, ["Shift+P"], 0;
     ToolDecoration, "tool.decoration", "Decoración", Tool, ["D"], 0;
     ToolEyedropper, "tool.eyedropper", "Cuentagotas", Tool, ["I"], 0;
     ToolFill, "tool.fill", "Relleno", Tool, ["G"], 0;
@@ -114,6 +116,8 @@ actions! {
     ToolLiquify, "tool.liquify", "Licuar", Tool, ["L"], 0;
     ToolBlend, "tool.blend", "Difuminar", Tool, ["N"], 0;
     ToolText, "tool.text", "Texto", Tool, ["T"], 0;
+    ToolVector, "tool.vector", "Corrección vectorial", Tool, ["Y"], 0;
+    ToolBone, "tool.bone", "Hueso", Tool, ["K"], 0;
     ToolRotate, "tool.rotate", "Rotar vista", Tool, ["R"], 0;
     ToolHand, "tool.hand", "Mano", Tool, ["H"], 0;
 
@@ -872,5 +876,29 @@ mod tests {
         assert!(store.import(&file).is_err());
         assert_eq!(store.list().len(), 2);
         let _ = std::fs::remove_dir_all(&store.dir);
+    }
+
+    #[test]
+    fn clear_cel_binds_delete_and_backspace() {
+        let km = Keymap::default();
+        assert_eq!(km.label(Action::ClearCel), "Supr");
+        let poll_one = |key: Key, modifiers: Modifiers| {
+            let mut input = egui::InputState::default();
+            input.modifiers = modifiers;
+            input.events.push(egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers,
+            });
+            let mut out = Vec::new();
+            km.poll(&mut input, false, &mut out);
+            out
+        };
+        assert_eq!(poll_one(Key::Delete, Modifiers::NONE), vec![Action::ClearCel]);
+        assert_eq!(poll_one(Key::Backspace, Modifiers::NONE), vec![Action::ClearCel]);
+        assert_eq!(poll_one(Key::Delete, Modifiers::ALT), vec![Action::FillColor]);
+        assert_eq!(poll_one(Key::Backspace, Modifiers::ALT), vec![Action::FillColor]);
     }
 }

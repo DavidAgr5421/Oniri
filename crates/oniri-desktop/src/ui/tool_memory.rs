@@ -21,17 +21,19 @@ const MAX_TIPS: usize = 6;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Family {
     Pen,
+    Pencil,
     Brush,
     Decoration,
     Eraser,
 }
 
 impl Family {
-    pub const ALL: [Family; 4] = [Self::Pen, Self::Brush, Self::Decoration, Self::Eraser];
+    pub const ALL: [Family; 5] = [Self::Pen, Self::Pencil, Self::Brush, Self::Decoration, Self::Eraser];
 
     pub fn of(p: BrushPreset) -> Self {
         match p.group() {
-            BrushGroup::Pluma | BrushGroup::Lapiz => Self::Pen,
+            BrushGroup::Pluma => Self::Pen,
+            BrushGroup::Lapiz => Self::Pencil,
             BrushGroup::Acuarela | BrushGroup::Tinta | BrushGroup::Aerografo | BrushGroup::Gruesa => Self::Brush,
             BrushGroup::Decoracion => Self::Decoration,
             BrushGroup::Goma => Self::Eraser,
@@ -45,6 +47,7 @@ impl Family {
     fn initial(self) -> BrushPreset {
         match self {
             Self::Pen => BrushPreset::GPen,
+            Self::Pencil => BrushPreset::PencilCsp,
             Self::Brush => BrushPreset::Airbrush,
             Self::Decoration => BrushPreset::Deco(DecoPreset::Sparkles),
             Self::Eraser => BrushPreset::HardEraser,
@@ -63,7 +66,7 @@ struct FileData {
 
 pub(crate) struct ToolMemory {
     params: HashMap<BrushPreset, BrushParams>,
-    last: [BrushPreset; 4],
+    last: [BrushPreset; 5],
     current: BrushPreset,
     /// `None` = no se guarda (pruebas y benchmark).
     path: Option<PathBuf>,
@@ -252,9 +255,14 @@ mod tests {
         a.select_tool(RailTool::Brush); // Pincel
         a.set_preset(BrushPreset::OilPaint);
         a.brush_settings.opacity = 0.4;
+        a.select_tool(RailTool::Pencil); // Lápiz
+        a.set_preset(BrushPreset::Charcoal);
+        a.brush_settings.size = 24.0;
         a.select_tool(RailTool::Decoration); // Decoración
         a.select_tool(RailTool::Pen); // Pluma
         assert_eq!((a.brush_settings.preset, a.brush_settings.size), (BrushPreset::MaruPen, 33.0));
+        a.select_tool(RailTool::Pencil);
+        assert_eq!((a.brush_settings.preset, a.brush_settings.size), (BrushPreset::Charcoal, 24.0));
         a.select_tool(RailTool::Eraser);
         assert_eq!((a.brush_settings.preset, a.brush_settings.size), (BrushPreset::SoftEraser, 77.0));
         a.select_tool(RailTool::Brush);

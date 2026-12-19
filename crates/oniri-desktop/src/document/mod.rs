@@ -16,6 +16,7 @@ use crate::tiles::{Canvas, Tile, TiledSurface, TILE, TILE_BYTES};
 
 mod anim;
 mod anim_move;
+pub mod bones;
 mod camera;
 mod canvas_ops;
 mod cel;
@@ -33,9 +34,18 @@ mod onion;
 pub mod playback_cache;
 pub mod ruler;
 mod selection;
+pub mod shading;
 mod text;
 mod transform;
 mod tree;
+pub mod vector;
+pub mod vector_tween;
+#[allow(unused_imports)]
+pub use shading::{ShadingConfig, ShadingStyle, ShadowSeparateConfig};
+#[allow(unused_imports)]
+pub use bones::{auto_bind_vector_drawing, deform_vector_drawing, Armature, Bone, BonePose, BoneWorld};
+#[allow(unused_imports)]
+pub use vector::{VectorDrawing, VectorEraserMode, VectorPoint, VectorStroke, WidthEditMode};
 #[allow(unused_imports)] // `CelSpan` es parte de la API pública de `Layer::spans`
 pub use light_table::{LightTable, LtEntry, LtSource, LT_CACHE_BUDGET, LT_DEFAULT_TINT, MAX_LT_ENTRIES, MAX_LT_PLAN, MIN_LT_SCALE};
 use light_table::LtCache;
@@ -46,6 +56,7 @@ pub use motion::{eval as motion_eval, sanitize as sanitize_motion, CanvasMap, Ea
 pub use playback_cache::{CacheKey, PlaybackCache, DEFAULT_PLAYBACK_CACHE_MB};
 pub use onion::{bracket_count, OnionCel, OnionColor, OnionSkin, MAX_ONION};
 use onion::OnionEntry;
+pub(crate) use anim::PendingCel;
 pub use anim::{AnimPrefs, AutoCel, CelLength, CelSpan, FrameRange, HeldFrame, Ranges, StrokeIntent, MAX_FRAME, MIN_START_FRAME};
 pub use anim_move::{resize_target, DropMode, Edge, FrameSel, OPEN};
 pub use cel::{Cel, DEFAULT_CEL_BUDGET};
@@ -513,6 +524,14 @@ pub struct Layer {
     pub(crate) next_cel: u32,
     /// Capa de texto editable: los píxeles de `static_surf` se regeneran desde estos datos.
     pub text: Option<TextData>,
+    /// Capa vectorial híbrida estilo CSP: trazos Bézier con pincel real rasterizados en la superficie.
+    pub vector: bool,
+    /// Dibujo vectorial si la capa es estática y `vector == true`.
+    pub(crate) static_vector: Option<VectorDrawing>,
+    /// Interpolación vectorial por tramo: `start_frame -> Ease` hacia el siguiente cel expuesto.
+    pub vector_tween: BTreeMap<i32, Ease>,
+    /// Caché efímera de superficie rasterizada cuando hay tween vectorial o deformación de huesos en `frame`.
+    pub(crate) vector_cache: Option<(i32, u64, TiledSurface)>,
 }
 
 impl Layer {
@@ -545,6 +564,10 @@ impl Layer {
             exposure: BTreeMap::new(),
             next_cel: 1,
             text: None,
+            vector: false,
+            static_vector: None,
+            vector_tween: BTreeMap::new(),
+            vector_cache: None,
         }
     }
 
@@ -574,10 +597,40 @@ impl Layer {
 
     #[inline]
     pub fn surface(&self, frame: i32) -> Option<&TiledSurface> {
+        if self.vector {
+            if let Some((cf, _, surf)) = &self.vector_cache {
+                if *cf == frame {
+                    return Some(surf);
+                }
+            }
+        }
         if self.animated {
             self.cel_at(frame).and_then(|c| self.cels.get(&c)).map(|c| c.surf())
         } else {
             self.static_surf.as_ref()
+        }
+    }
+
+    /// Devuelve `(cel_a, cel_b, progreso_ease)` si `frame` cae dentro de un tramo con tween vectorial.
+    pub fn vector_tween_at(&self, frame: i32) -> Option<(u32, u32, f32)> {
+        if !self.vector || !self.animated || self.vector_tween.is_empty() {
+            return None;
+        }
+        let span = self.span_at(frame)?;
+        if frame <= span.start {
+            return None;
+        }
+        let (&next_f, next_opt) = self.exposure.range((span.start + 1)..).next()?;
+        let cel_b = (*next_opt)?;
+        let t = vector_tween::eval_tween_progress(&self.vector_tween, span.start, next_f, frame)?;
+        Some((span.cel, cel_b, t))
+    }
+
+    /// Devuelve el dibujo vectorial canónico de un cel o capa estática.
+    pub fn vector_drawing(&self, cel: Option<u32>) -> Option<&VectorDrawing> {
+        match cel {
+            None => self.static_vector.as_ref(),
+            Some(id) => self.cels.get(&id).and_then(|c| c.vector()),
         }
     }
 
@@ -719,6 +772,25 @@ enum HistoryEntry {
     MotionParent { layer_id: u32, before: Option<u32>, after: Option<u32> },
     /// Cambio en la pista de cámara 2D.
     Camera { before: Box<Camera2D>, after: Box<Camera2D> },
+    /// Edición de dibujo vectorial (intercambia el `VectorDrawing` y re-rasteriza la superficie).
+    VectorSwap { layer_id: u32, cel: Option<u32>, other: VectorDrawing },
+    /// Rasterización de una capa vectorial (simétrica para deshacer/rehacer).
+    VectorRasterize {
+        layer_id: u32,
+        vector: bool,
+        static_vector: Option<VectorDrawing>,
+        cel_vectors: Vec<(u32, Option<VectorDrawing>)>,
+        tweens: BTreeMap<i32, Ease>,
+    },
+    /// Cambio en las curvas de interpolación vectorial de una capa.
+    VectorTween { layer_id: u32, before: BTreeMap<i32, Ease>, after: BTreeMap<i32, Ease> },
+    /// Cambio en las armaduras 2D (huesos, vínculos y poses).
+    Armatures {
+        before: Vec<Armature>,
+        after: Vec<Armature>,
+        active_before: Option<usize>,
+        active_after: Option<usize>,
+    },
 }
 
 impl HistoryEntry {
@@ -737,6 +809,15 @@ impl HistoryEntry {
             HistoryEntry::Motion { before, after, .. } => motion::bytes(before) + motion::bytes(after),
             HistoryEntry::MotionParent { .. } => 0,
             HistoryEntry::Camera { before, after } => Document::camera_bytes(before) + Document::camera_bytes(after),
+            HistoryEntry::VectorSwap { other, .. } => other.approx_bytes(),
+            HistoryEntry::VectorRasterize { static_vector, cel_vectors, .. } => {
+                static_vector.as_ref().map_or(0, |v| v.approx_bytes())
+                    + cel_vectors.iter().map(|(_, v)| v.as_ref().map_or(0, |d| d.approx_bytes())).sum::<usize>()
+            }
+            HistoryEntry::VectorTween { before, after, .. } => (before.len() + after.len()) * 32,
+            HistoryEntry::Armatures { before, after, .. } => {
+                (before.len() + after.len()) * std::mem::size_of::<Armature>()
+            }
             HistoryEntry::TextSwap { surf, .. } => surf.as_ref().and_then(|s| s.as_ref()).map_or(0, |s| s.bytes()),
             HistoryEntry::Batch(v) => v.iter().map(|e| e.bytes()).sum(),
             HistoryEntry::LayerAdded { layer, .. } | HistoryEntry::LayerRemoved { layer, .. } => {
@@ -863,6 +944,11 @@ pub struct Document {
     /// Pista de cámara 2D del documento (ver `camera.rs`).
     pub camera: Camera2D,
     camera_gesture: Option<Camera2D>,
+    /// Armaduras 2D del documento (huesos, IK/FK, cut-out y piel vectorial).
+    pub armatures: Vec<Armature>,
+    pub active_armature: Option<usize>,
+    next_armature_id: u32,
+    armature_gesture: Option<(Vec<Armature>, Option<usize>)>,
     /// Firma de las entradas transformadas del último dibujo (ver `lt_prepare`).
     lt_sig: u64,
     /// Preferencias del cel automático (de la aplicación, no se guardan en el proyecto).
@@ -932,6 +1018,10 @@ impl Document {
             motion_gesture: None,
             camera: Camera2D::default(),
             camera_gesture: None,
+            armatures: Vec::new(),
+            active_armature: None,
+            next_armature_id: 1,
+            armature_gesture: None,
             lt_sig: 0,
             composite: vec![0u8; width as usize * height as usize * 4],
             dirty: None,
@@ -1106,6 +1196,21 @@ impl Document {
                 m = Mat2D::mul(m, local);
             }
         }
+        // Cut-out rig: si algún hueso visible está vinculado a esta capa, aplica su delta_mat.
+        for arm in &self.armatures {
+            if !arm.visible {
+                continue;
+            }
+            if let Some(bone) = arm.bones.iter().find(|b| b.bound_layer == Some(l.id)) {
+                let wt = arm.world_transforms(frame);
+                if let Some(bw) = wt.get(&bone.id) {
+                    if !bw.delta_mat.is_identity() {
+                        m = Mat2D::mul(bw.delta_mat, m);
+                    }
+                }
+                break;
+            }
+        }
         m
     }
 
@@ -1169,6 +1274,7 @@ impl Document {
         if frame != self.frame {
             self.frame = frame;
             self.ensure_resident();
+            self.prepare_vector_frames(frame);
             self.mark_all_dirty();
         }
     }
@@ -1192,6 +1298,7 @@ impl Document {
         let mut rect = rect_clamp(rect, self.width, self.height)?;
         self.ensure_resident();
         let frame = self.frame;
+        self.prepare_vector_frames(frame);
         let apply_cam = self.camera.enabled && self.camera.preview;
         let cam_view = apply_cam.then(|| self.camera.view_matrix(self.width, self.height, frame));
         let xforms = build_xforms(self, frame, apply_cam);
@@ -1770,6 +1877,68 @@ impl Document {
                 self.camera_restore(if undoing { &before } else { &after });
                 HistoryEntry::Camera { before, after }
             }
+            HistoryEntry::VectorSwap { layer_id, cel, mut other } => {
+                if let Some(idx) = self.layers.iter().position(|l| l.id == layer_id) {
+                    let l = &mut self.layers[idx];
+                    match cel {
+                        None => {
+                            let cur = l.static_vector.get_or_insert_with(VectorDrawing::default);
+                            std::mem::swap(cur, &mut other);
+                            let surf = vector::rasterize_vector_drawing(cur, w, h);
+                            l.static_surf = Some(surf);
+                        }
+                        Some(cid) => {
+                            if let Some(c) = l.cels.get_mut(&cid) {
+                                let mut cur = c.vector().cloned().unwrap_or_default();
+                                std::mem::swap(&mut cur, &mut other);
+                                let surf = vector::rasterize_vector_drawing(&cur, w, h);
+                                c.set_surf(surf);
+                                c.set_vector(Some(cur));
+                            }
+                        }
+                    }
+                    l.vector_cache = None;
+                    self.active = idx;
+                    self.mark_all_dirty();
+                }
+                HistoryEntry::VectorSwap { layer_id, cel, other }
+            }
+            HistoryEntry::VectorRasterize { layer_id, mut vector, mut static_vector, mut cel_vectors, mut tweens } => {
+                if let Some(idx) = self.layers.iter().position(|l| l.id == layer_id) {
+                    let l = &mut self.layers[idx];
+                    std::mem::swap(&mut l.vector, &mut vector);
+                    std::mem::swap(&mut l.static_vector, &mut static_vector);
+                    std::mem::swap(&mut l.vector_tween, &mut tweens);
+                    for (cid, slot) in cel_vectors.iter_mut() {
+                        if let Some(c) = l.cels.get_mut(cid) {
+                            let prev = c.vector().cloned();
+                            c.set_vector(slot.take());
+                            *slot = prev;
+                        }
+                    }
+                    l.vector_cache = None;
+                    self.active = idx;
+                    self.mark_all_dirty();
+                }
+                HistoryEntry::VectorRasterize { layer_id, vector, static_vector, cel_vectors, tweens }
+            }
+            HistoryEntry::VectorTween { layer_id, before, after } => {
+                if let Some(idx) = self.layers.iter().position(|l| l.id == layer_id) {
+                    self.layers[idx].vector_tween = if undoing { before.clone() } else { after.clone() };
+                    self.layers[idx].vector_cache = None;
+                    self.mark_all_dirty();
+                }
+                HistoryEntry::VectorTween { layer_id, before, after }
+            }
+            HistoryEntry::Armatures { before, after, active_before, active_after } => {
+                self.armatures = if undoing { before.clone() } else { after.clone() };
+                self.active_armature = if undoing { active_before } else { active_after };
+                for l in &mut self.layers {
+                    l.vector_cache = None;
+                }
+                self.mark_all_dirty();
+                HistoryEntry::Armatures { before, after, active_before, active_after }
+            }
         }
     }
 
@@ -1788,6 +1957,401 @@ impl Document {
         self.mark_all_dirty();
     }
 
+    /// Crea una capa vectorial (estática o animada) encima de la activa.
+    pub fn add_vector_layer(&mut self, name: impl Into<String>, animated: bool) -> usize {
+        let id = self.alloc_id();
+        let mut layer = Layer::new(id, name, animated);
+        layer.vector = true;
+        if !animated {
+            layer.static_vector = Some(VectorDrawing::default());
+        }
+        let (index, parent) = self.new_layer_slot();
+        layer.parent = parent;
+        self.layers.insert(index, layer);
+        self.active = index;
+        self.push_history(HistoryEntry::LayerAdded { index, layer: None });
+        self.mark_all_dirty();
+        index
+    }
+
+    /// ¿La capa activa es una capa vectorial?
+    pub fn active_is_vector(&self) -> bool {
+        self.layers.get(self.active).is_some_and(|l| l.vector)
+    }
+
+    /// Dibujo vectorial activo (si la capa activa es vectorial y tiene cel/superficie estática).
+    pub fn active_vector_drawing(&self) -> Option<&VectorDrawing> {
+        let l = self.layers.get(self.active)?;
+        if !l.vector {
+            return None;
+        }
+        if l.animated {
+            let cid = l.cel_at(self.frame)?;
+            l.cels.get(&cid)?.vector()
+        } else {
+            l.static_vector.as_ref()
+        }
+    }
+
+    /// Prepara un destino vectorial para editar (crea cel pendiente en capas animadas si corresponde).
+    pub fn begin_vector_edit(&mut self, intent: StrokeIntent) -> Result<(Option<u32>, VectorDrawing, Option<anim::PendingCel>), &'static str> {
+        let idx = self.active;
+        let l = self.layers.get(idx).ok_or("No hay capa activa")?;
+        if !l.vector {
+            return Err("La capa activa no es vectorial");
+        }
+        if self.is_locked(idx) {
+            return Err("La capa está bloqueada");
+        }
+        if !l.animated {
+            let cur = l.static_vector.clone().unwrap_or_default();
+            return Ok((None, cur, None));
+        }
+        let (cid, pending, _) = self.stroke_target_cel(idx, intent)?;
+        let cur = self.layers[idx]
+            .cels
+            .get(&cid)
+            .and_then(|c| c.vector().cloned())
+            .unwrap_or_default();
+        Ok((Some(cid), cur, pending))
+    }
+
+    /// Descarta un cel vectorial pendiente creado por `begin_vector_edit`.
+    pub fn cancel_vector_edit(&mut self, pending: Option<anim::PendingCel>) {
+        if let Some(p) = pending {
+            self.discard_pending_cel(self.active, p);
+        }
+    }
+
+    /// Confirma una edición vectorial: re-rasteriza con el motor de pinceles real y registra undo.
+    pub fn commit_vector_edit(
+        &mut self,
+        cel: Option<u32>,
+        before: VectorDrawing,
+        mut after: VectorDrawing,
+        pending: Option<anim::PendingCel>,
+    ) {
+        let (w, h, idx) = (self.width, self.height, self.active);
+        let Some(layer_id) = self.layers.get(idx).map(|l| l.id) else { return };
+        after.touch();
+        let surf = vector::rasterize_vector_drawing(&after, w, h);
+        {
+            let l = &mut self.layers[idx];
+            match cel {
+                None => {
+                    l.static_vector = Some(after.clone());
+                    l.static_surf = Some(surf);
+                }
+                Some(cid) => {
+                    if let Some(c) = l.cels.get_mut(&cid) {
+                        c.set_surf(surf);
+                        c.set_vector(Some(after.clone()));
+                    }
+                }
+            }
+            l.vector_cache = None;
+        }
+        let swap = HistoryEntry::VectorSwap { layer_id, cel, other: before };
+        if let Some(p) = pending {
+            let anim_e = self.confirm_pending_cel(idx, p);
+            self.push_history(HistoryEntry::Batch(vec![anim_e, swap]));
+        } else {
+            self.push_history(swap);
+        }
+        self.mark_all_dirty();
+    }
+
+    /// Actualiza en vivo la caché de dibujo vectorial (solo para vista previa durante un arrastre).
+    pub fn preview_vector_edit(&mut self, cel: Option<u32>, draft: &VectorDrawing) {
+        let (w, h, idx) = (self.width, self.height, self.active);
+        let Some(l) = self.layers.get_mut(idx) else { return };
+        if !l.vector {
+            return;
+        }
+        let _ = cel;
+        let surf = vector::rasterize_vector_drawing(draft, w, h);
+        l.vector_cache = Some((self.frame, u64::MAX, surf));
+        self.mark_all_dirty();
+    }
+
+    /// Limpia la vista previa vectorial temporal.
+    pub fn clear_vector_preview(&mut self) {
+        if let Some(l) = self.layers.get_mut(self.active) {
+            l.vector_cache = None;
+        }
+        self.mark_all_dirty();
+    }
+
+    /// Rasteriza la capa vectorial activa (la convierte en capa raster normal, con deshacer).
+    pub fn rasterize_vector_layer(&mut self) -> Result<(), &'static str> {
+        let idx = self.active;
+        let l = self.layers.get(idx).ok_or("No hay capa activa")?;
+        if !l.vector {
+            return Err("La capa activa no es vectorial");
+        }
+        if self.is_locked(idx) {
+            return Err("La capa está bloqueada");
+        }
+        let layer_id = l.id;
+        let l = &mut self.layers[idx];
+        let static_vector = l.static_vector.take();
+        let tweens = std::mem::take(&mut l.vector_tween);
+        let mut cel_vectors = Vec::new();
+        for (&cid, c) in &mut l.cels {
+            let v = c.vector().cloned();
+            c.set_vector(None);
+            cel_vectors.push((cid, v));
+        }
+        l.vector = false;
+        l.vector_cache = None;
+        self.push_history(HistoryEntry::VectorRasterize {
+            layer_id,
+            vector: true,
+            static_vector,
+            cel_vectors,
+            tweens,
+        });
+        self.mark_all_dirty();
+        Ok(())
+    }
+
+    /// Activa, cambia o quita la interpolación vectorial del tramo que empieza en `start_frame`.
+    pub fn set_vector_tween(&mut self, layer_idx: usize, start_frame: i32, ease: Option<Ease>) -> Result<(), &'static str> {
+        let l = self.layers.get_mut(layer_idx).ok_or("Capa inexistente")?;
+        if !l.vector || !l.animated {
+            return Err("Solo las capas vectoriales animadas admiten interpolación vectorial");
+        }
+        let layer_id = l.id;
+        let before = l.vector_tween.clone();
+        match ease {
+            Some(e) => {
+                l.vector_tween.insert(start_frame, e.sanitized());
+            }
+            None => {
+                l.vector_tween.remove(&start_frame);
+            }
+        }
+        let after = l.vector_tween.clone();
+        if before == after {
+            return Ok(());
+        }
+        l.vector_cache = None;
+        self.push_history(HistoryEntry::VectorTween { layer_id, before, after });
+        self.mark_all_dirty();
+        Ok(())
+    }
+
+    /// "Hornear intermedio a cel": convierte el dibujo interpolado en `frame` en un cel vectorial real.
+    pub fn bake_vector_inbetween(&mut self, layer_idx: usize, frame: i32) -> Result<u32, &'static str> {
+        let (w, h) = (self.width, self.height);
+        let l = self.layers.get(layer_idx).ok_or("Capa inexistente")?;
+        if !l.vector || !l.animated {
+            return Err("No es una capa vectorial animada");
+        }
+        let (cel_a, cel_b, t) = l.vector_tween_at(frame).ok_or("No hay interpolación vectorial activa en este frame")?;
+        let da = l.cels.get(&cel_a).and_then(|c| c.vector()).cloned().unwrap_or_default();
+        let db = l.cels.get(&cel_b).and_then(|c| c.vector()).cloned().unwrap_or_default();
+        let mid = vector_tween::interpolate_drawings(&da, &db, t);
+        let surf = vector::rasterize_vector_drawing(&mid, w, h);
+
+        let l = &mut self.layers[layer_idx];
+        let layer_id = l.id;
+        let exp_before = l.exposure.clone();
+        let cid = l.create_cel(w, h);
+        if let Some(c) = l.cels.get_mut(&cid) {
+            c.set_surf(surf);
+            c.set_vector(Some(mid));
+        }
+        l.exposure.insert(frame, Some(cid));
+        l.normalize_exposure();
+        let exp_after = l.exposure.clone();
+        l.vector_cache = None;
+        self.push_history(HistoryEntry::Anim {
+            layer_id,
+            before: exp_before,
+            after: exp_after,
+            added: vec![(cid, None)],
+            removed: Vec::new(),
+        });
+        self.mark_all_dirty();
+        Ok(cid)
+    }
+
+    /// Prepara las cachés vectoriales de las capas con tween o deformación de huesos en `frame`.
+    pub(crate) fn prepare_vector_frames(&mut self, frame: i32) {
+        let (w, h) = (self.width, self.height);
+        let armatures = self.armatures.clone();
+        for l in &mut self.layers {
+            if !l.vector || !l.visible {
+                continue;
+            }
+            // No pisar una vista previa en vivo mientras se arrastra una herramienta.
+            if l.vector_cache.as_ref().is_some_and(|(cf, sig, _)| *cf == frame && *sig == u64::MAX) {
+                continue;
+            }
+            let tween = l.vector_tween_at(frame);
+            let base_opt: Option<(u64, VectorDrawing)> = if let Some((ca, cb, t)) = tween {
+                let da = l.cels.get(&ca).and_then(|c| c.vector());
+                let db = l.cels.get(&cb).and_then(|c| c.vector());
+                match (da, db) {
+                    (Some(a), Some(b)) => {
+                        let sig = a.serial.wrapping_mul(31) ^ b.serial.wrapping_mul(17) ^ t.to_bits() as u64;
+                        Some((sig, vector_tween::interpolate_drawings(a, b, t)))
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            };
+
+            let canonical: Option<&VectorDrawing> = if l.animated {
+                l.cel_at(frame).and_then(|id| l.cels.get(&id)).and_then(|c| c.vector())
+            } else {
+                l.static_vector.as_ref()
+            };
+
+            let active_arm = armatures.iter().find(|a| {
+                a.visible
+                    && bones::armature_has_pose_delta(a, frame)
+                    && base_opt
+                        .as_ref()
+                        .map(|(_, d)| d)
+                        .or(canonical)
+                        .is_some_and(|d| d.strokes.iter().any(|s| !s.bone_weights.is_empty()))
+            });
+
+            if base_opt.is_none() && active_arm.is_none() {
+                l.vector_cache = None;
+                continue;
+            }
+
+            let (mut sig, mut draw) = match base_opt {
+                Some(pair) => pair,
+                None => match canonical {
+                    Some(d) => (d.serial, d.clone()),
+                    None => {
+                        l.vector_cache = None;
+                        continue;
+                    }
+                },
+            };
+
+            if let Some(arm) = active_arm {
+                sig ^= arm.serial.wrapping_mul(131) ^ (arm.id as u64).wrapping_mul(977);
+                draw = bones::deform_vector_drawing(&draw, arm, frame);
+            }
+
+            let fresh = l.vector_cache.as_ref().is_some_and(|(cf, s, _)| *cf == frame && *s == sig);
+            if !fresh {
+                let surf = vector::rasterize_vector_drawing(&draw, w, h);
+                l.vector_cache = Some((frame, sig, surf));
+            }
+        }
+    }
+
+    // ----- Armaduras 2D (Huesos) --------------------------------------------
+
+    pub(crate) fn set_loaded_armatures(&mut self, mut armatures: Vec<Armature>) {
+        self.next_armature_id = armatures.iter().map(|a| a.id).max().unwrap_or(0) + 1;
+        for a in &mut armatures {
+            a.touch();
+        }
+        self.active_armature = (!armatures.is_empty()).then_some(0);
+        self.armatures = armatures;
+    }
+
+    pub fn add_armature(&mut self, name: impl Into<String>) -> usize {
+        let before = self.armatures.clone();
+        let active_before = self.active_armature;
+        let id = self.next_armature_id.max(1);
+        self.next_armature_id = id + 1;
+        let idx = self.armatures.len();
+        self.armatures.push(Armature::new(id, name));
+        self.active_armature = Some(idx);
+        let after = self.armatures.clone();
+        self.push_history(HistoryEntry::Armatures { before, after, active_before, active_after: self.active_armature });
+        self.mark_all_dirty();
+        idx
+    }
+
+    pub fn delete_armature(&mut self, idx: usize) -> bool {
+        if idx >= self.armatures.len() {
+            return false;
+        }
+        let before = self.armatures.clone();
+        let active_before = self.active_armature;
+        self.armatures.remove(idx);
+        self.active_armature = if self.armatures.is_empty() {
+            None
+        } else {
+            Some(idx.min(self.armatures.len() - 1))
+        };
+        for l in &mut self.layers {
+            l.vector_cache = None;
+        }
+        let after = self.armatures.clone();
+        self.push_history(HistoryEntry::Armatures { before, after, active_before, active_after: self.active_armature });
+        self.mark_all_dirty();
+        true
+    }
+
+    pub fn begin_armature_gesture(&mut self) {
+        if self.armature_gesture.is_none() {
+            self.armature_gesture = Some((self.armatures.clone(), self.active_armature));
+        }
+    }
+
+    pub fn commit_armature_gesture(&mut self) {
+        if let Some((before, active_before)) = self.armature_gesture.take() {
+            if before != self.armatures || active_before != self.active_armature {
+                let after = self.armatures.clone();
+                let active_after = self.active_armature;
+                for l in &mut self.layers {
+                    l.vector_cache = None;
+                }
+                self.push_history(HistoryEntry::Armatures { before, after, active_before, active_after });
+                self.mark_all_dirty();
+            }
+        }
+    }
+
+    pub fn invalidate_vector_caches(&mut self) {
+        for l in &mut self.layers {
+            l.vector_cache = None;
+        }
+        self.mark_all_dirty();
+    }
+
+    /// Aplica una mutación discreta a la armadura `idx` y la registra en el historial.
+    pub fn mutate_armature<R>(&mut self, idx: usize, f: impl FnOnce(&mut Armature) -> R) -> Option<R> {
+        if idx >= self.armatures.len() {
+            return None;
+        }
+        let before = self.armatures.clone();
+        let active_before = self.active_armature;
+        let res = f(&mut self.armatures[idx]);
+        self.armatures[idx].touch();
+        let after = self.armatures.clone();
+        if before != after {
+            for l in &mut self.layers {
+                l.vector_cache = None;
+            }
+            self.push_history(HistoryEntry::Armatures { before, after, active_before, active_after: self.active_armature });
+            self.mark_all_dirty();
+        }
+        Some(res)
+    }
+
+    /// Auto-vincula todos los puntos de control de la capa vectorial activa a la armadura `arm_idx`.
+    pub fn auto_bind_active_vector_layer(&mut self, arm_idx: usize, influence_radius: f32) -> Result<(), &'static str> {
+        let arm = self.armatures.get(arm_idx).cloned().ok_or("No hay esqueleto activo")?;
+        let (cel, before, pending) = self.begin_vector_edit(StrokeIntent::Modify)?;
+        let mut after = before.clone();
+        bones::auto_bind_vector_drawing(&mut after, &arm, influence_radius);
+        self.commit_vector_edit(cel, before, after, pending);
+        Ok(())
+    }
+
     /// Crea una capa estática con una imagen RGBA (se recorta al tamaño del documento).
     pub fn add_image_layer(&mut self, name: impl Into<String>, rgba: &[u8], img_w: u32, img_h: u32) {
         let id = self.alloc_id();
@@ -1801,8 +2365,38 @@ impl Document {
         self.mark_all_dirty();
     }
 
-    /// Borra el contenido del cel/capa activo (deshacible). Libera todas sus teselas.
+    /// Borra el contenido del cel/capa activo (deshacible). En capas raster libera todas sus
+    /// teselas; en capas vectoriales vacía los trazos y su superficie rasterizada.
     pub fn clear_active(&mut self) -> Result<(), &'static str> {
+        if !self.editing_mask() && self.active_is_vector() {
+            if self.stroke.is_some() {
+                return Err("Hay una operación en curso");
+            }
+            if !self.is_shown(self.active) {
+                return Err("La capa está oculta");
+            }
+            let (cel, before, pending) = self.begin_vector_edit(StrokeIntent::Modify)?;
+            if !before.strokes.is_empty() {
+                self.commit_vector_edit(cel, before, VectorDrawing::default(), pending);
+            } else {
+                self.cancel_vector_edit(pending);
+                let (w, h, idx) = (self.width, self.height, self.active);
+                if let Some(l) = self.layers.get_mut(idx) {
+                    l.vector_cache = None;
+                    let empty = TiledSurface::new(w, h);
+                    match cel {
+                        None => l.static_surf = Some(empty),
+                        Some(cid) => {
+                            if let Some(c) = l.cels.get_mut(&cid) {
+                                c.set_surf(empty);
+                            }
+                        }
+                    }
+                }
+                self.mark_all_dirty();
+            }
+            return Ok(());
+        }
         self.begin_stroke_for(StrokeIntent::Modify)?;
         let (w, h) = (self.width, self.height);
         let s = self.stroke.as_mut().unwrap();
@@ -2837,5 +3431,64 @@ mod tests {
             d.composite_dirty();
         }
         println!("composite 1920x1080 plano: {:.3} ms", t.elapsed().as_secs_f32() * 1000.0 / 40.0);
+    }
+
+    fn sample_vector_stroke(x0: f32, x1: f32, y: f32) -> vector::VectorStroke {
+        vector::VectorStroke {
+            id: 0,
+            points: vec![
+                vector::VectorPoint::corner([x0, y], 6.0),
+                vector::VectorPoint::corner([x1, y], 6.0),
+            ],
+            closed: false,
+            color: [0, 0, 0, 255],
+            preset: crate::brush::BrushPreset::GPen,
+            base_size: 6.0,
+            params: None,
+            fill: None,
+            bone_weights: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn clear_active_clears_vector_cel_and_undoes() {
+        // Capa vectorial animada.
+        let mut d = Document::new(128, 128);
+        d.add_vector_layer("Vec anim", true);
+        d.set_frame(1);
+        let (cel, before, pending) = d.begin_vector_edit(StrokeIntent::Paint).unwrap();
+        let mut after = before.clone();
+        after.push_stroke(sample_vector_stroke(16.0, 96.0, 64.0));
+        d.commit_vector_edit(cel, before, after, pending);
+        assert_eq!(d.active_vector_drawing().unwrap().strokes.len(), 1);
+        assert!(d.layers[d.active].surface(1).unwrap().allocated_tiles() > 0);
+
+        d.clear_active().unwrap();
+        assert!(d.active_vector_drawing().unwrap().strokes.is_empty());
+        assert_eq!(d.layers[d.active].surface(1).unwrap().allocated_tiles(), 0);
+
+        assert!(d.undo());
+        assert_eq!(d.active_vector_drawing().unwrap().strokes.len(), 1);
+        assert!(d.layers[d.active].surface(1).unwrap().allocated_tiles() > 0);
+
+        assert!(d.redo());
+        assert!(d.active_vector_drawing().unwrap().strokes.is_empty());
+        assert_eq!(d.layers[d.active].surface(1).unwrap().allocated_tiles(), 0);
+
+        // Capa vectorial estática.
+        d.add_vector_layer("Vec estática", false);
+        let (cel, before, pending) = d.begin_vector_edit(StrokeIntent::Paint).unwrap();
+        let mut after = before.clone();
+        after.push_stroke(sample_vector_stroke(10.0, 80.0, 40.0));
+        d.commit_vector_edit(cel, before, after, pending);
+        assert_eq!(d.active_vector_drawing().unwrap().strokes.len(), 1);
+        assert!(d.layers[d.active].static_surf.as_ref().unwrap().allocated_tiles() > 0);
+
+        d.clear_active().unwrap();
+        assert!(d.active_vector_drawing().unwrap().strokes.is_empty());
+        assert_eq!(d.layers[d.active].static_surf.as_ref().unwrap().allocated_tiles(), 0);
+
+        assert!(d.undo());
+        assert_eq!(d.active_vector_drawing().unwrap().strokes.len(), 1);
     }
 }

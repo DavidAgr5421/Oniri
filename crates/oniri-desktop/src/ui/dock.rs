@@ -24,7 +24,8 @@ const HARDNESS: [f32; 5] = [0.1, 0.35, 0.6, 0.8, 1.0];
 /// Estado de los paneles de herramienta.
 pub(crate) struct DockUi {
     /// Pestaña activa (índice en GROUPS) de cada herramienta de pincel.
-    pub groups: [usize; 4],
+    pub groups: [usize; 5],
+    pub vector_brush_group: usize,
     preview_sig: u64,
     preview_tex: Option<egui::TextureHandle>,
     preview_buf: Vec<u8>,
@@ -33,7 +34,8 @@ pub(crate) struct DockUi {
 impl Default for DockUi {
     fn default() -> Self {
         Self {
-            groups: [0, 0, 8, 6],
+            groups: [1, 2, 0, 8, 6],
+            vector_brush_group: 0,
             preview_sig: 0,
             preview_tex: None,
             preview_buf: Vec::new(),
@@ -58,7 +60,8 @@ fn group_for(current: usize, p: BrushPreset) -> usize {
 /// Pestañas (índices en GROUPS) que muestra cada herramienta.
 fn tabs_of(f: Family) -> &'static [usize] {
     match f {
-        Family::Pen => &[0, 1, 2],
+        Family::Pen => &[1],
+        Family::Pencil => &[2],
         Family::Brush => &[0, 3, 4, 5, 7],
         Family::Decoration => &[8],
         Family::Eraser => &[6],
@@ -180,6 +183,8 @@ impl OniriApp {
                     ToolMode::Liquify => self.liquify_subtools(ui),
                     ToolMode::Blend => self.blend_subtools(ui),
                     ToolMode::Text => self.text_subtools(ui),
+                    ToolMode::VectorEdit => self.vector_subtools(ui),
+                    ToolMode::Bone => self.bone_subtools(ui),
                     _ => {}
                 }
             });
@@ -187,9 +192,10 @@ impl OniriApp {
         }
         let w = ui.available_width();
 
-        // Pestañas de grupo: solo las de la herramienta en uso.
+        let is_vec_brush = self.tool_mode == ToolMode::VectorBrush;
+        // Pestañas de grupo: solo las de la herramienta en uso (o todas las no-goma en Pincel vectorial).
         let family = Family::of(self.brush_settings.preset);
-        let tabs = tabs_of(family);
+        let tabs: &[usize] = if is_vec_brush { &[0, 1, 2, 3, 4, 5, 7] } else { tabs_of(family) };
         if tabs.len() > 1 {
             // Se reparten en varias filas si no caben.
             let tab_w: Vec<f32> = tabs.iter().map(|&i| ui.painter().layout_no_wrap(GROUPS[i].to_string(), FontId::proportional(10.5), pal::TEXT_DIM()).size().x + 12.0).collect();
@@ -215,7 +221,8 @@ impl OniriApp {
             for ((&i, &tw), &(tx, k)) in tabs.iter().zip(&tab_w).zip(&places) {
                 let r = Rect::from_min_size(Pos2::new(trect.left() + tx, trect.top() + 3.0 + k as f32 * TAB_ROW_H), Vec2::new(tw, TAB_ROW_H - 1.0));
                 let resp = ui.interact(r, ui.id().with(("grp", i)), Sense::click());
-                let active = self.ui.dock.groups[family.index()] == i;
+                let cur_grp = if is_vec_brush { self.ui.dock.vector_brush_group } else { self.ui.dock.groups[family.index()] };
+                let active = cur_grp == i;
                 let enabled = ui.is_enabled();
                 resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, enabled, active, GROUPS[i]));
                 let p = ui.painter();
@@ -229,14 +236,18 @@ impl OniriApp {
                 let col = if active { pal::TEXT() } else { pal::TEXT_DIM() };
                 p.text(r.center(), egui::Align2::CENTER_CENTER, GROUPS[i], FontId::proportional(10.5), col);
                 if resp.clicked() {
-                    self.ui.dock.groups[family.index()] = i;
+                    if is_vec_brush {
+                        self.ui.dock.vector_brush_group = i;
+                    } else {
+                        self.ui.dock.groups[family.index()] = i;
+                    }
                 }
             }
         }
 
         // Lista de subherramientas.
         let list_h = ui.available_height().max(20.0);
-        let group = self.ui.dock.groups[family.index()];
+        let group = if is_vec_brush { self.ui.dock.vector_brush_group } else { self.ui.dock.groups[family.index()] };
         let active_preset = self.brush_settings.preset;
         let cur_size = self.brush_settings.size;
         let mut pick: Option<BrushPreset> = None;
@@ -255,7 +266,14 @@ impl OniriApp {
                     (BrushPreset::Deco(d), Some(c)) => d.category() == c,
                     _ => true,
                 };
-                for p in ALL_PRESETS.into_iter().chain(crate::brush_engine::decoration::DecoPreset::ALL.map(BrushPreset::Deco)).filter(|p| Family::of(*p) == family && in_group(group, *p) && deco_ok(p)) {
+                for p in ALL_PRESETS
+                    .into_iter()
+                    .chain(crate::brush_engine::decoration::DecoPreset::ALL.map(BrushPreset::Deco))
+                    .filter(|p| {
+                        let fam_ok = if is_vec_brush { !p.is_eraser() } else { Family::of(*p) == family };
+                        fam_ok && in_group(group, *p) && deco_ok(p)
+                    })
+                {
                     let active = p == active_preset;
                     let size = if active { cur_size } else { tools.size_of(p) };
                     if brush_row(ui, p, size, active).clicked() {
@@ -268,6 +286,9 @@ impl OniriApp {
         }
         if let Some(p) = pick {
             self.set_preset(p);
+            if is_vec_brush && !p.is_eraser() {
+                self.tool_mode = ToolMode::VectorBrush;
+            }
         }
     }
 
@@ -410,7 +431,7 @@ impl OniriApp {
 
     /// ¿Las propiedades mostradas son las del pincel (Pluma, Pincel, Decoración, Borrador)?
     pub(super) fn uses_brush_properties(&self) -> bool {
-        matches!(self.tool_mode, ToolMode::Brush | ToolMode::Eraser | ToolMode::Eyedropper | ToolMode::Pan)
+        matches!(self.tool_mode, ToolMode::Brush | ToolMode::VectorBrush | ToolMode::Eraser | ToolMode::Eyedropper | ToolMode::Pan)
     }
 
     /// Nombre de la herramienta o subherramienta en uso (título del modal de configuración).
@@ -427,6 +448,9 @@ impl OniriApp {
             ToolMode::Liquify => "Licuar",
             ToolMode::Blend => "Difuminar",
             ToolMode::Text => "Texto",
+            ToolMode::VectorEdit => self.ui.vector.subtool.name(),
+            ToolMode::Bone => "Hueso / Armadura",
+            ToolMode::VectorBrush => "Pincel vectorial",
             ToolMode::Brush | ToolMode::Eraser | ToolMode::Eyedropper | ToolMode::Pan => self.brush_settings.preset.name(),
         }
     }
@@ -444,11 +468,15 @@ impl OniriApp {
             ToolMode::Liquify => self.liquify_properties(ui),
             ToolMode::Blend => self.blend_properties(ui),
             ToolMode::Text => self.text_properties(ui),
-            ToolMode::Brush | ToolMode::Eraser | ToolMode::Eyedropper | ToolMode::Pan => {
+            ToolMode::VectorEdit => self.vector_properties(ui),
+            ToolMode::Bone => self.bone_properties(ui),
+            ToolMode::Brush | ToolMode::VectorBrush | ToolMode::Eraser | ToolMode::Eyedropper | ToolMode::Pan => {
                 if self.ink_transparent() {
                     ui.label(egui::RichText::new("Modo transparente: el trazo borra (C para volver al color)").size(11.0).color(pal::HIGHLIGHT()));
                 }
                 self.stroke_preview(ui);
+                let is_eraser = self.tool_mode == ToolMode::Eraser || self.brush_settings.preset.is_eraser();
+                self.vector_brush_section(ui, is_eraser);
                 self.property_controls(ui);
             }
         }

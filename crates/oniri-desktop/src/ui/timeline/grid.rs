@@ -448,7 +448,15 @@ impl OniriApp {
                     if end - span.start > 1 {
                         let (x0, x1) = (label_end + 6.0, b.max.x - 8.0);
                         if x1 > x0 {
-                            bp.hline(x0..=x1, cy, Stroke::new(1.0_f32, pal::CEL_DOT().gamma_multiply(0.45)));
+                            let tween_col = layer.vector_tween.get(&span.start).map(|e| {
+                                let c = e.color();
+                                Color32::from_rgb(c[0], c[1], c[2])
+                            });
+                            if let Some(tc) = tween_col {
+                                bp.hline(x0..=x1, cy, Stroke::new(2.2_f32, tc));
+                            } else {
+                                bp.hline(x0..=x1, cy, Stroke::new(1.0_f32, pal::CEL_DOT().gamma_multiply(0.45)));
+                            }
                         }
                     }
                 }

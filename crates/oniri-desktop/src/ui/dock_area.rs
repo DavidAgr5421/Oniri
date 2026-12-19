@@ -903,7 +903,7 @@ mod tests {
         drag(&mut a, &ctx, from, onto + vec2(12.0, 0.0));
         let arr = a.arrangement();
         assert!(arr.floating.is_empty());
-        assert_eq!(arr.right[0].groups[0].tabs, vec![PanelKind::Layers, PanelKind::Color]);
+        assert_eq!(arr.right[0].groups[1].tabs, vec![PanelKind::Layers, PanelKind::Color]);
     }
 
     #[test]

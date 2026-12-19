@@ -49,11 +49,12 @@ pub fn builtins() -> Vec<(&'static str, &'static str, Arrangement)> {
     let mut list = vec![
         (
             DEFAULT_NAME,
-            "La disposición de siempre: herramientas y color a la izquierda, capas a la derecha",
+            "Disposición de estudio: subherramientas y color a la izquierda, propiedades y capas a la derecha, línea de tiempo abajo",
             Arrangement {
-                left: vec![column(250.0, vec![group(&[Subtools], 0.40), group(&[ToolProps], 0.28), group(&[Color], 0.32)])],
-                right: vec![column(250.0, vec![group(&[Layers], 1.0)])],
+                left: vec![column(220.0, vec![group(&[Subtools], 0.60), group(&[Color], 0.40)])],
+                right: vec![column(260.0, vec![group(&[ToolProps], 0.50), group(&[Layers], 0.50)])],
                 bottom: vec![group(&[Timeline], 1.0)],
+                bottom_height: 155.0,
                 ..base()
             },
         ),
@@ -87,12 +88,12 @@ pub fn builtins() -> Vec<(&'static str, &'static str, Arrangement)> {
         ),
         (
             "Animación",
-            "Línea de tiempo alta; ajustes de herramienta en pestañas",
+            "Línea de tiempo amplia con la misma disposición ergonómica de estudio",
             Arrangement {
-                left: vec![column(240.0, vec![group(&[Subtools, ToolProps], 0.55), group(&[Color], 0.45)])],
-                right: vec![column(250.0, vec![group(&[Layers], 1.0)])],
+                left: vec![column(220.0, vec![group(&[Subtools], 0.60), group(&[Color], 0.40)])],
+                right: vec![column(260.0, vec![group(&[ToolProps], 0.48), group(&[Layers], 0.52)])],
                 bottom: vec![group(&[Timeline], 1.0)],
-                bottom_height: 300.0,
+                bottom_height: 220.0,
                 ..base()
             },
         ),

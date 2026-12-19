@@ -18,6 +18,9 @@ enum Act {
     /// Mesa de luz: añadir un cel / registrar el papel cebolla (no cambian la pista activa).
     AddLight(u32),
     RegisterOnion,
+    /// Interpolación vectorial del tramo actual y horneado a cel real.
+    VecTween(Option<crate::document::Ease>),
+    VecBake,
 }
 
 impl OniriApp {
@@ -162,6 +165,9 @@ impl OniriApp {
         // Fin del bloque tal como se ve (un tramo abierto llega al menos hasta el frame pulsado).
         let end = span.map(|s| super::block_end(s, playback_end.max(frame)));
         let cels = layer.cel_list();
+        let is_vec_anim = layer.vector && layer.animated;
+        let has_vec_tween = layer.vector_tween_at(frame).is_some();
+        let cur_tween_ease = span.and_then(|s| layer.vector_tween.get(&s.start).copied());
         let has_clip = self.doc.has_cel_clipboard();
         let mut act: Option<Act> = None;
         // Las órdenes de frames trabajan sobre el estado del panel, que aquí está en `tl`.
@@ -227,6 +233,25 @@ impl OniriApp {
                 }
             });
         });
+        if is_vec_anim {
+            ui.separator();
+            ui.add_enabled_ui(span.is_some(), |ui| {
+                ui.menu_button("Interpolación vectorial", |ui| {
+                    if ui.selectable_label(cur_tween_ease.is_none(), "Desactivada").clicked() {
+                        act = Some(Act::VecTween(None));
+                    }
+                    ui.separator();
+                    for e in crate::document::Ease::PRESETS {
+                        if ui.selectable_label(cur_tween_ease == Some(e), e.name()).clicked() {
+                            act = Some(Act::VecTween(Some(e)));
+                        }
+                    }
+                });
+            });
+            if ui.add_enabled(has_vec_tween, egui::Button::new("Hornear intermedio a cel")).clicked() {
+                act = Some(Act::VecBake);
+            }
+        }
         ui.separator();
         let del = span.map(|s| s.cel);
         if ui
@@ -261,6 +286,8 @@ impl OniriApp {
                 self.doc.anim_set_duration(s.start, e.saturating_sub(s.start).saturating_add(d).max(1))
             }),
             Act::Delete(c) => self.doc.anim_delete_cel(c),
+            Act::VecTween(ease) => span.map_or(Ok(()), |s| self.doc.set_vector_tween(idx, s.start, ease)),
+            Act::VecBake => self.doc.bake_vector_inbetween(idx, frame).map(|_| ()),
             Act::AddLight(_) | Act::RegisterOnion => Ok(()),
         };
         if let Err(m) = res {

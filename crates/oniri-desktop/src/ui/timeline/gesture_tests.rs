@@ -645,3 +645,66 @@ fn right_clicking_a_key_opens_its_menu_state_and_double_click_opens_the_inspecto
     assert_eq!(r.a.doc.layers[r.a.doc.anim_tracks()[0]].motion[&4].opacity, 0.2);
     assert_eq!(r.undo_depth(), base + 2);
 }
+
+#[test]
+fn delete_key_clears_raster_and_vector_cels() {
+    use crate::brush::BrushPreset;
+    use crate::document::vector::{VectorPoint, VectorStroke};
+    use crate::document::StrokeIntent;
+    use crate::tiles::Canvas;
+
+    let stroke = |y: f32| VectorStroke {
+        id: 0,
+        points: vec![VectorPoint::corner([10.0, y], 6.0), VectorPoint::corner([90.0, y], 6.0)],
+        closed: false,
+        color: [0, 0, 0, 255],
+        preset: BrushPreset::GPen,
+        base_size: 6.0,
+        params: None,
+        fill: None,
+        bone_weights: Vec::new(),
+    };
+
+    // 1. Cel raster activo: Supr borra todo.
+    let mut r = Rig::new(1);
+    r.a.doc.set_frame(1);
+    r.a.doc.begin_stroke().unwrap();
+    r.a.doc.stroke_canvas().unwrap().for_each_chunk_mut([0, 0, 16, 16], true, &mut |b, st, ox, oy, a| {
+        for yy in a[1]..a[3] {
+            for xx in a[0]..a[2] {
+                let i = (((yy - oy) as usize * st) + (xx - ox) as usize) * 4;
+                b[i..i + 4].copy_from_slice(&[20, 40, 60, 255]);
+            }
+        }
+    });
+    r.a.doc.after_stamp([0, 0, 16, 16]);
+    r.a.doc.end_stroke();
+    assert!(r.a.doc.layers[r.a.doc.active].surface(1).unwrap().allocated_tiles() > 0);
+    r.key(Key::Delete, NONE);
+    assert_eq!(r.a.doc.layers[r.a.doc.active].surface(1).unwrap().allocated_tiles(), 0);
+
+    // 2. Capa vectorial en VectorEdit: con un trazo seleccionado borra solo ese trazo.
+    r.a.doc.add_vector_layer("Vec", true);
+    r.a.doc.set_frame(1);
+    let (cel, before, pending) = r.a.doc.begin_vector_edit(StrokeIntent::Paint).unwrap();
+    let mut after = before.clone();
+    after.push_stroke(stroke(20.0));
+    after.push_stroke(stroke(60.0));
+    r.a.doc.commit_vector_edit(cel, before, after, pending);
+    r.a.tool_mode = ToolMode::VectorEdit;
+    r.a.ui.vector.selected_stroke = Some(0);
+    r.key(Key::Delete, NONE);
+    assert_eq!(r.a.doc.active_vector_drawing().unwrap().strokes.len(), 1);
+    assert_eq!(r.a.ui.vector.selected_stroke, None);
+
+    // 3. Sin trazo seleccionado en VectorEdit: Supr borra todo el cel vectorial.
+    r.key(Key::Delete, NONE);
+    assert!(r.a.doc.active_vector_drawing().unwrap().strokes.is_empty());
+    assert_eq!(r.a.doc.layers[r.a.doc.active].surface(1).unwrap().allocated_tiles(), 0);
+
+    // 4. Deshacer restaura el trazo; Retroceso vuelve a borrar el cel.
+    assert!(r.a.doc.undo());
+    assert_eq!(r.a.doc.active_vector_drawing().unwrap().strokes.len(), 1);
+    r.key(Key::Backspace, NONE);
+    assert!(r.a.doc.active_vector_drawing().unwrap().strokes.is_empty());
+}

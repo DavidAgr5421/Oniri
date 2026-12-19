@@ -189,10 +189,9 @@ impl OniriApp {
             ui.separator();
             ui.menu_button("Lienzo", |ui| self.menu_canvas(ui));
             ui.separator();
-            if menu_item(ui, "Borrar cel / capa", "Supr", true).clicked() {
-                if let Err(e) = self.doc.clear_active() {
-                    self.status_msg = e.into();
-                }
+            let clear_sc = self.sc(Action::ClearCel);
+            if menu_item(ui, "Borrar cel / capa", &clear_sc, true).clicked() {
+                self.clear_active_cel();
                 ui.close_menu();
             }
             ui.separator();
@@ -258,6 +257,19 @@ impl OniriApp {
             }
             if menu_item(ui, "Nueva capa de animación", "", true).clicked() {
                 self.doc.add_layer(true);
+                ui.close_menu();
+            }
+            if menu_item(ui, "Nueva capa vectorial", "", true).clicked() {
+                self.doc.add_vector_layer("Capa vectorial", false);
+                ui.close_menu();
+            }
+            if menu_item(ui, "Nueva animación vectorial", "", true).clicked() {
+                self.doc.add_vector_layer("Animación vectorial", true);
+                ui.close_menu();
+            }
+            ui.separator();
+            if menu_item(ui, "Asistente de sombreado y líneas de sombra…", "", true).clicked() {
+                self.ui.shading.open = true;
                 ui.close_menu();
             }
             if menu_item(ui, "Duplicar capa", "", true).clicked() {
@@ -331,6 +343,10 @@ impl OniriApp {
                 self.ui.appearance.open = true;
                 ui.close_menu();
             }
+            if menu_item(ui, "Puente IA (MCP)…", "", true).clicked() {
+                self.ui.mcp.open = true;
+                ui.close_menu();
+            }
             ui.separator();
             self.menu_window(ui);
         });
@@ -339,6 +355,10 @@ impl OniriApp {
             ui.set_min_width(240.0);
             if menu_item(ui, "Atajos de teclado…", "", true).clicked() {
                 self.open_keys_dialog();
+                ui.close_menu();
+            }
+            if menu_item(ui, "Buscar actualizaciones…", "", true).clicked() {
+                self.trigger_update_check(true);
                 ui.close_menu();
             }
             disabled_items(ui, &[("Documentación", "")]);
@@ -365,10 +385,9 @@ impl OniriApp {
                     self.doc.redo();
                 }
                 cmd_separator(ui);
-                if cmd_button(ui, ToolIcon::Theme(Icon::Trash), false, true, "Borrar cel / capa (Supr)").clicked() {
-                    if let Err(e) = self.doc.clear_active() {
-                        self.status_msg = e.into();
-                    }
+                let clear_tip = self.tip("Borrar cel / capa", Action::ClearCel);
+                if cmd_button(ui, ToolIcon::Theme(Icon::Trash), false, true, &clear_tip).clicked() {
+                    self.clear_active_cel();
                 }
                 cmd_separator(ui);
                 if cmd_button(ui, ToolIcon::Local(Glyph::Fit), false, true, &self.tip("Ajustar vista", Action::FitView)).clicked() {
@@ -381,6 +400,19 @@ impl OniriApp {
                 cmd_separator(ui);
                 if cmd_button(ui, ToolIcon::Local(Glyph::Metrics), self.show_metrics, true, &self.tip("Métricas", Action::ToggleMetrics)).clicked() {
                     self.show_metrics = !self.show_metrics;
+                }
+                if self.ui.mcp.bridge.enabled {
+                    let lbl = if self.ui.mcp.bridge.paused { "IA (Pausa)" } else { "IA (MCP)" };
+                    if ui.small_button(egui::RichText::new(lbl).color(pal::ACCENT_LAVENDER())).clicked() {
+                        self.ui.mcp.open = true;
+                    }
+                }
+                if self.ui.updater.has_available_update() {
+                    if let Some(v) = self.ui.updater.latest.as_ref().map(|r| r.version.clone()) {
+                        if ui.small_button(egui::RichText::new(format!("Actualización v{v}")).color(pal::HIGHLIGHT())).clicked() {
+                            self.ui.updater.open = true;
+                        }
+                    }
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     // Zoom: el porcentaje abre la lista de pasos (derecha a izquierda: va primero).

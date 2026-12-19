@@ -16,3 +16,8 @@ crates/*/target/
 
 # Instalador generado
 installer/Output/
+release-artifacts/
+
+# Planes internos de desarrollo
+PLAN_*.md
+OPTIMIZACION_Y_MIGRACION_NATIVA.md

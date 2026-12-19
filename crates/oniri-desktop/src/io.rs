@@ -16,7 +16,7 @@
 //! `doc_meta` (tipo, ppp, modo de color y guías) es opcional y no cambia la versión: se omite
 //! con los valores por defecto y las apps anteriores lo ignoran.
 
-use crate::document::{check_load_size, sanitize_motion, BlendMode, Camera2D, Cel, DocMeta, Document, FrameRange, Layer, LightTable, MotionMap, Ranges, MAX_FRAME, MIN_START_FRAME};
+use crate::document::{check_load_size, sanitize_motion, Armature, BlendMode, Camera2D, Cel, DocMeta, Document, Ease, FrameRange, Layer, LightTable, MotionMap, Ranges, VectorDrawing, MAX_FRAME, MIN_START_FRAME};
 use crate::tiles::{TiledSurface, TILE_BYTES};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -34,6 +34,8 @@ const VERSION_PREROLL: u32 = 4;
 const VERSION_RANGES: u32 = 5;
 /// Versión con claves de movimiento, que las apps anteriores perderían en silencio.
 const VERSION_MOTION: u32 = 6;
+/// Versión con capas vectoriales, interpolación vectorial y armaduras 2D.
+const VERSION_VECTOR: u32 = 7;
 
 fn default_true() -> bool {
     true
@@ -95,6 +97,10 @@ struct LayerMeta {
     motion: MotionMap,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     motion_parent: Option<u32>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    vector: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    vector_tween: Vec<(i32, Ease)>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -121,6 +127,9 @@ struct Manifest {
     /// Cámara 2D del documento (opcional; con ella el proyecto se guarda como v6).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     camera: Option<Camera2D>,
+    /// Armaduras 2D del documento (opcional; con ellas el proyecto se guarda como v7).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    armatures: Vec<Armature>,
 }
 
 fn err<E: std::fmt::Display>(ctx: &'static str) -> impl Fn(E) -> String {
@@ -203,6 +212,8 @@ fn layer_metas(doc: &Document) -> Vec<LayerMeta> {
             light_table: l.lt.clone(),
             motion: l.motion.clone(),
             motion_parent: l.motion_parent,
+            vector: l.vector,
+            vector_tween: l.vector_tween.iter().map(|(k, v)| (*k, *v)).collect(),
         })
         .collect()
 }
@@ -225,7 +236,7 @@ pub fn content_fingerprint(doc: &Document, fps: u32, range: FrameRange) -> Vec<u
         c.preview = false;
         c
     });
-    serde_json::to_vec(&(doc.width, doc.height, fps, range.start, range.end, export, doc.meta(), layers, cam)).unwrap_or_default()
+    serde_json::to_vec(&(doc.width, doc.height, fps, range.start, range.end, export, doc.meta(), layers, cam, &doc.armatures)).unwrap_or_default()
 }
 
 fn export_pair(doc: &Document) -> Option<(i32, i32)> {
@@ -233,8 +244,10 @@ fn export_pair(doc: &Document) -> Option<(i32, i32)> {
 }
 
 /// Versión mínima del formato que conserva estos rangos.
-fn format_version(range: FrameRange, export: Option<(i32, i32)>, motion: bool) -> u32 {
-    if motion {
+fn format_version(range: FrameRange, export: Option<(i32, i32)>, motion: bool, vector: bool) -> u32 {
+    if vector {
+        VERSION_VECTOR
+    } else if motion {
         VERSION_MOTION
     } else if range.start > 1 || range.end < 1 || export.is_some() {
         VERSION_RANGES
@@ -255,9 +268,10 @@ pub fn save_project(path: &Path, doc: &Document, fps: u32, range: FrameRange) ->
         relativize_image_paths(&mut l.light_table, path.parent());
     }
     let has_motion = doc.layers.iter().any(|l| !l.motion.is_empty() || l.motion_parent.is_some()) || !doc.camera.is_empty();
+    let has_vector = doc.layers.iter().any(|l| l.vector || !l.vector_tween.is_empty()) || !doc.armatures.is_empty();
     let manifest = Manifest {
         format: FORMAT.into(),
-        version: format_version(range, export_pair(doc), has_motion),
+        version: format_version(range, export_pair(doc), has_motion, has_vector),
         width: doc.width,
         height: doc.height,
         fps,
@@ -276,6 +290,7 @@ pub fn save_project(path: &Path, doc: &Document, fps: u32, range: FrameRange) ->
             c.preview = false;
             c
         }),
+        armatures: doc.armatures.clone(),
     };
     // Se escribe a un temporal y se renombra para no corromper el archivo previo si falla.
     let mut tmp_name = path.as_os_str().to_owned();
@@ -304,6 +319,14 @@ pub fn save_project(path: &Path, doc: &Document, fps: u32, range: FrameRange) ->
                 zw.start_file(format!("surf/{}/cel_{}.bin", l.id, cid), opts).map_err(err("zip"))?;
                 // Un cel frío se descomprime solo mientras se codifica (sin picos de RAM).
                 zw.write_all(&encode_surface(&c.to_hot())).map_err(err("zip"))?;
+                if let Some(v) = c.vector() {
+                    zw.start_file(format!("vec/{}/cel_{}.json", l.id, cid), opts).map_err(err("zip"))?;
+                    zw.write_all(&serde_json::to_vec(v).map_err(err("vector"))?).map_err(err("zip"))?;
+                }
+            }
+            if let Some(v) = &l.static_vector {
+                zw.start_file(format!("vec/{}/static.json", l.id), opts).map_err(err("zip"))?;
+                zw.write_all(&serde_json::to_vec(v).map_err(err("vector"))?).map_err(err("zip"))?;
             }
         }
         zw.finish().map_err(err("zip"))?.flush().map_err(err("zip"))?;
@@ -362,7 +385,7 @@ pub fn load_project(path: &Path) -> Result<(Document, u32, FrameRange, f32), Str
     if m.format != FORMAT {
         return Err("no es un proyecto de Oniri".into());
     }
-    if m.version > VERSION_MOTION {
+    if m.version > VERSION_VECTOR {
         return Err(format!("versión {} no soportada", m.version));
     }
     check_load_size(m.width, m.height).map_err(|e| format!("tamaño de documento inválido: {e}"))?;
@@ -384,6 +407,8 @@ pub fn load_project(path: &Path) -> Result<(Document, u32, FrameRange, f32), Str
         l.motion = lm.motion;
         sanitize_motion(&mut l.motion);
         l.motion_parent = lm.motion_parent;
+        l.vector = lm.vector;
+        l.vector_tween = lm.vector_tween.into_iter().map(|(k, v)| (k, v.sanitized())).collect();
         resolve_image_paths(&mut l.lt, base);
         if lm.mask {
             let d = read_entry(&mut zip, &format!("layers/{}/mask.bin", lm.id))?;
@@ -402,9 +427,25 @@ pub fn load_project(path: &Path) -> Result<(Document, u32, FrameRange, f32), Str
             let d = read_entry(&mut zip, &format!("surf/{}/static.bin", lm.id))?;
             l.static_surf = Some(decode_surface(m.width, m.height, &d)?);
         }
+        if lm.vector && !lm.animated {
+            if let Ok(vd) = read_entry(&mut zip, &format!("vec/{}/static.json", lm.id)) {
+                if let Ok(mut draw) = serde_json::from_slice::<VectorDrawing>(&vd) {
+                    draw.touch();
+                    l.static_vector = Some(draw);
+                }
+            }
+        }
         for c in lm.cels {
             let d = read_entry(&mut zip, &format!("surf/{}/cel_{}.bin", lm.id, c.id))?;
             let mut cel = Cel::new(c.name, decode_surface(m.width, m.height, &d)?);
+            if lm.vector {
+                if let Ok(vd) = read_entry(&mut zip, &format!("vec/{}/cel_{}.json", lm.id, c.id)) {
+                    if let Ok(mut draw) = serde_json::from_slice::<VectorDrawing>(&vd) {
+                        draw.touch();
+                        cel.set_vector(Some(draw));
+                    }
+                }
+            }
             // Superado el presupuesto de cels calientes, el resto se comprime al cargar.
             hot_total += cel.hot_bytes();
             if hot_total > crate::document::DEFAULT_CEL_BUDGET {
@@ -433,6 +474,9 @@ pub fn load_project(path: &Path) -> Result<(Document, u32, FrameRange, f32), Str
         cam.sanitize();
         cam.preview = false;
         doc.camera = cam;
+    }
+    if !m.armatures.is_empty() {
+        doc.set_loaded_armatures(m.armatures);
     }
     doc.composite_dirty();
     Ok((doc, m.fps.max(1), range, t0.elapsed().as_secs_f32() * 1000.0))
@@ -854,7 +898,7 @@ mod tests {
         });
         let (d4, _, range, _) = load_project(&bad).unwrap();
         assert_eq!((range.start, d4.frame), (crate::document::MIN_START_FRAME, 500));
-        rewrite_manifest(&p, &bad, |v| v["version"] = serde_json::json!(7));
+        rewrite_manifest(&p, &bad, |v| v["version"] = serde_json::json!(VERSION_VECTOR + 1));
         assert!(load_project(&bad).is_err());
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -1226,6 +1270,94 @@ mod tests {
         let mo = &d.layers[1].motion;
         assert_eq!(mo.len(), 2);
         assert_eq!((mo[&-4].opacity, mo[&-4].scale), (1.0, [1.0e4, -1.0e4]));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn vector_and_bones_v7_roundtrip() {
+        use crate::brush::BrushPreset;
+        use crate::document::vector::fit_polyline_to_stroke;
+        use crate::document::{BonePose, StrokeIntent};
+
+        let mut doc = Document::new(128, 128);
+        let dir = std::env::temp_dir().join(format!("oniri_v7_test_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("v7.oniri");
+        let range = FrameRange::new(1, 24);
+
+        // Capa vectorial animada con dos cels y tween
+        let v_idx = doc.add_vector_layer("VecAnim", true);
+        doc.active = v_idx;
+        doc.set_frame(1);
+        let (cel1, b1, p1) = doc.begin_vector_edit(StrokeIntent::Paint).unwrap();
+        let mut d1 = b1.clone();
+        let st1 = fit_polyline_to_stroke(&[([10.0, 20.0], 1.0), ([90.0, 20.0], 1.0)], 1.0, [0, 0, 0, 255], BrushPreset::GPen, 6.0, None).unwrap();
+        d1.push_stroke(st1.clone());
+        doc.commit_vector_edit(cel1, b1, d1, p1);
+
+        doc.set_frame(11);
+        doc.auto_cel.held = crate::document::HeldFrame::NewBlank;
+        let (cel2, b2, p2) = doc.begin_vector_edit(StrokeIntent::Paint).unwrap();
+        let mut d2 = b2.clone();
+        let mut st2 = st1;
+        for pt in &mut st2.points {
+            pt.pos[1] += 40.0;
+            pt.handle_in[1] += 40.0;
+            pt.handle_out[1] += 40.0;
+        }
+        d2.push_stroke(st2);
+        doc.commit_vector_edit(cel2, b2, d2, p2);
+
+        doc.set_vector_tween(v_idx, 1, Some(Ease::Linear)).unwrap();
+        assert!(doc.layers[v_idx].vector_tween_at(6).is_some());
+
+        // Horneado intermedio a cel + deshacer/rehacer
+        let baked_id = doc.bake_vector_inbetween(v_idx, 6).unwrap();
+        assert!(doc.layers[v_idx].cel(baked_id).unwrap().vector().is_some());
+        assert!(doc.undo());
+        assert!(doc.layers[v_idx].cel(baked_id).is_none());
+        assert!(doc.redo());
+        assert!(doc.layers[v_idx].cel(baked_id).is_some());
+
+        // Armadura 2D + cut-out rig + auto-bind vectorial
+        let arm_idx = doc.add_armature("Rig");
+        let layer_id = doc.layers[v_idx].id;
+        let bid = doc.mutate_armature(arm_idx, |a| {
+            let b = a.add_bone("Hueso", None, [0.0, 0.0], [80.0, 0.0]);
+            a.bone_mut(b).unwrap().bound_layer = Some(layer_id);
+            let mut pose = BonePose::default();
+            pose.rotations.insert(b, std::f32::consts::FRAC_PI_2);
+            a.set_pose_key(1, pose, Ease::Smooth);
+            b
+        }).unwrap();
+        assert!(!doc.layer_world_matrix(v_idx, 1).is_identity(), "cut-out bound_layer debe transformar la capa");
+        doc.set_frame(1);
+        doc.auto_bind_active_vector_layer(arm_idx, 200.0).unwrap();
+
+        // Guardar y recargar como v7
+        save_project(&p, &doc, 24, range).unwrap();
+        let m = manifest_json(&p);
+        assert_eq!(m["version"], 7);
+
+        let (loaded, fps, r, _) = load_project(&p).unwrap();
+        assert_eq!(fps, 24);
+        assert_eq!(r, range);
+        assert!(loaded.layers[v_idx].vector);
+        assert_eq!(loaded.layers[v_idx].vector_tween.get(&1), Some(&Ease::Linear));
+        assert_eq!(loaded.armatures.len(), 1);
+        assert_eq!(loaded.armatures[0].bones[0].id, bid);
+        assert_eq!(loaded.armatures[0].bones[0].bound_layer, Some(layer_id));
+        let loaded_vec = loaded.layers[v_idx].cel(baked_id).unwrap().vector().unwrap();
+        assert_eq!(loaded_vec.strokes.len(), 1);
+
+        // Rasterizar capa vectorial y deshacer
+        let mut d_rast = loaded;
+        d_rast.active = v_idx;
+        d_rast.rasterize_vector_layer().unwrap();
+        assert!(!d_rast.layers[v_idx].vector);
+        assert!(d_rast.undo());
+        assert!(d_rast.layers[v_idx].vector);
+
         std::fs::remove_dir_all(&dir).ok();
     }
 }

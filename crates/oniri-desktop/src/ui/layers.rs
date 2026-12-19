@@ -355,6 +355,24 @@ impl OniriApp {
                     self.doc.add_layer(true);
                     changed = true;
                 }
+                if mini_btn_g(ui, false, "Nueva capa vectorial", |p, r, c| {
+                    let st = egui::Stroke::new(1.4_f32, c);
+                    p.line_segment([egui::pos2(r.left() + 2.0, r.top() + 2.5), egui::pos2(r.center().x, r.bottom() - 2.0)], st);
+                    p.line_segment([egui::pos2(r.center().x, r.bottom() - 2.0), egui::pos2(r.right() - 2.0, r.top() + 2.5)], st);
+                    p.circle_filled(egui::pos2(r.center().x, r.bottom() - 2.0), 1.6, c);
+                }).clicked() {
+                    self.doc.add_vector_layer("Capa vectorial", false);
+                    changed = true;
+                }
+                if mini_btn_g(ui, false, "Nueva animación vectorial", |p, r, c| {
+                    let st = egui::Stroke::new(1.3_f32, c);
+                    p.rect_stroke(r, 2.0, st, egui::StrokeKind::Inside);
+                    p.line_segment([egui::pos2(r.left() + 3.0, r.top() + 3.5), egui::pos2(r.center().x, r.bottom() - 3.5)], st);
+                    p.line_segment([egui::pos2(r.center().x, r.bottom() - 3.5), egui::pos2(r.right() - 3.0, r.top() + 3.5)], st);
+                }).clicked() {
+                    self.doc.add_vector_layer("Animación vectorial", true);
+                    changed = true;
+                }
                 if mini_btn_g(ui, false, "Nueva carpeta", |p, r, c| paint_folder_glyph(p, r.shrink2(egui::vec2(0.0, 1.5)), c, false)).clicked() {
                     acts.push(Act::NewFolder);
                 }
@@ -571,6 +589,11 @@ impl OniriApp {
                     let b = egui::Rect::from_min_size(thumb.right_bottom() - egui::vec2(11.0, 11.0), egui::vec2(11.0, 11.0));
                     p.rect_filled(b, 2.0, pal::ACTIVE_BORDER());
                     p.text(b.center(), egui::Align2::CENTER_CENTER, "T", egui::FontId::proportional(9.0), egui::Color32::WHITE);
+                } else if l.vector {
+                    // Insignia "V": capa vectorial editable.
+                    let b = egui::Rect::from_min_size(thumb.right_bottom() - egui::vec2(11.0, 11.0), egui::vec2(11.0, 11.0));
+                    p.rect_filled(b, 2.0, pal::ACCENT_LAVENDER());
+                    p.text(b.center(), egui::Align2::CENTER_CENTER, "V", egui::FontId::proportional(9.0), egui::Color32::WHITE);
                 }
 
                 // Miniatura de la máscara (a la derecha de la de la capa).
@@ -838,7 +861,7 @@ impl OniriApp {
                         acts.push(Act::Duplicate);
                         ui.close_menu();
                     }
-                    if ui.add_enabled(l.text.is_some(), egui::Button::new("Rasterizar")).clicked() {
+                    if ui.add_enabled(l.text.is_some() || l.vector, egui::Button::new("Rasterizar")).clicked() {
                         acts.push(Act::Select(i));
                         acts.push(Act::Rasterize);
                         ui.close_menu();
@@ -1144,7 +1167,13 @@ impl OniriApp {
                     dirty = true;
                 }
                 Act::Rasterize => {
-                    self.text_rasterize_active();
+                    if self.doc.active_is_vector() {
+                        if let Err(e) = self.doc.rasterize_vector_layer() {
+                            self.status_msg = e.into();
+                        }
+                    } else {
+                        self.text_rasterize_active();
+                    }
                     dirty = true;
                 }
                 Act::MergeDown => {
@@ -1154,9 +1183,7 @@ impl OniriApp {
                     dirty = true;
                 }
                 Act::Clear => {
-                    if let Err(e) = self.doc.clear_active() {
-                        self.status_msg = e.into();
-                    }
+                    self.clear_active_cel();
                     dirty = true;
                 }
                 Act::Delete => {

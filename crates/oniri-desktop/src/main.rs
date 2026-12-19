@@ -7,6 +7,7 @@ mod clipboard;
 mod brush_engine;
 mod io;
 mod io_clip;
+mod mcp;
 mod document;
 mod metrics;
 mod pen;
@@ -14,6 +15,7 @@ mod shortcuts;
 mod theme;
 mod tiles;
 mod ui;
+mod updater;
 mod viewport;
 mod workspace;
 
@@ -30,6 +32,8 @@ use viewport::ViewportState;
 #[derive(PartialEq, Clone, Copy, Debug)]
 pub enum ToolMode {
     Brush,
+    /// Pincel vectorial (siempre traza curvas editables estilo CSP, sin elegir "archivo vectorial").
+    VectorBrush,
     Eraser,
     Eyedropper,
     Fill,
@@ -54,6 +58,10 @@ pub enum ToolMode {
     Blend,
     /// Texto: `ui/tool_text.rs`.
     Text,
+    /// Corrección vectorial estilo CSP: `ui/tool_vector.rs`.
+    VectorEdit,
+    /// Huesos / Armadura 2D: `ui/tool_bone.rs`.
+    Bone,
 }
 
 /// Geometría del lienzo en pantalla para las herramientas (conversión doc ↔ pantalla).
@@ -335,14 +343,67 @@ impl OniriApp {
 
     // ----- Trazo (compartido por el puntero real y el benchmark) -------------
 
+    /// Selecciona la herramienta Pincel vectorial (si estaba en goma, vuelve a Plumilla G).
+    pub(crate) fn select_vector_brush(&mut self) {
+        if self.brush_settings.preset.is_eraser() {
+            self.set_preset(BrushPreset::GPen);
+        }
+        self.tool_mode = ToolMode::VectorBrush;
+    }
+
+    /// Asegura una capa del tipo pedido (raster o vectorial) para separar Pincel normal vs Vectorial.
+    pub(crate) fn ensure_stroke_layer_for_mode(&mut self, want_vector: bool) {
+        if self.doc.editing_mask() {
+            return;
+        }
+        let cur_ok = self.doc.active_layer().is_some_and(|l| !l.folder && l.paper.is_none() && l.vector == want_vector && !self.doc.is_locked(self.doc.active));
+        if cur_ok {
+            return;
+        }
+        let is_anim = self.doc.active_layer().is_some_and(|l| l.animated);
+        // Busca primero una capa desbloqueada y visible del tipo deseado (preferiblemente la más cercana arriba).
+        if let Some(idx) = self.doc.layers.iter().enumerate().rev().find(|(i, l)| {
+            !l.folder && l.paper.is_none() && l.visible && l.vector == want_vector && !self.doc.is_locked(*i)
+        }).map(|(i, _)| i) {
+            self.doc.active = idx;
+            return;
+        }
+        if want_vector {
+            let name = if is_anim { "Animación vectorial" } else { "Capa vectorial" };
+            self.doc.add_vector_layer(name, is_anim);
+        } else {
+            self.doc.add_layer(is_anim);
+        }
+    }
+
     pub(crate) fn stroke_begin(&mut self, pos: egui::Pos2, pressure: f32) {
         // La goma, la tinta transparente y las herramientas de difuminar solo actúan sobre lo que
         // ya hay: en un frame vacío no crean cel.
         let eraser = self.brush_settings.preset.is_eraser() || self.pen_stroke.eraser;
+        let is_erasing = eraser || self.ink_transparent();
         let alters = match self.tool_mode {
             ToolMode::Blend => self.ui.blend_only_alters(),
-            _ => eraser || self.ink_transparent(),
+            _ => is_erasing,
         };
+        if !self.doc.editing_mask() && !is_erasing {
+            if self.tool_mode == ToolMode::VectorBrush {
+                self.ensure_stroke_layer_for_mode(true);
+            } else if self.tool_mode == ToolMode::Brush {
+                self.ensure_stroke_layer_for_mode(false);
+            }
+        }
+        if matches!(self.tool_mode, ToolMode::VectorBrush | ToolMode::Eraser)
+            && self.doc.active_is_vector()
+            && self.vector_freehand_begin(pos, pressure, is_erasing)
+        {
+            if self.is_vector_freehand_active() && !self.is_vector_freehand_erasing() {
+                let [lx, ly] = self.doc.screen_doc_to_active_layer([pos.x, pos.y]);
+                let lp = self.ruler_begin_stroke(egui::pos2(lx, ly));
+                self.stroke_tracker.begin(lp, pressure);
+                self.stroke_tracker.stabilizer.set_finish_line(self.brush_settings.finish_line);
+            }
+            return;
+        }
         let intent = if alters { document::StrokeIntent::Erase } else { document::StrokeIntent::Paint };
         if let Err(e) = self.doc.begin_stroke_for(intent) {
             self.status_msg = e.to_string();
@@ -375,6 +436,31 @@ impl OniriApp {
     }
 
     pub(crate) fn stroke_move(&mut self, pos: egui::Pos2, pressure: f32, is_pen: bool) {
+        if self.is_vector_freehand_active() {
+            if self.is_vector_freehand_erasing() {
+                self.vector_freehand_move(pos, pressure);
+            } else {
+                let [lx, ly] = self.doc.screen_doc_to_active_layer([pos.x, pos.y]);
+                let lp = self.ruler_snap(egui::pos2(lx, ly));
+                let stab = self.brush_settings.stabilization;
+                let delay_doc = if self.brush_settings.delay_enabled {
+                    self.brush_settings.delay_radius.clamp(5.0, 200.0) / self.viewport.zoom.max(0.01)
+                } else {
+                    0.0
+                };
+                let n = self.stroke_tracker.stabilizer.add_raw_point_with_delay(
+                    lp.x,
+                    lp.y,
+                    pressure,
+                    stab,
+                    delay_doc,
+                    self.brush_settings.finish_line,
+                    is_pen,
+                );
+                self.push_stabilized_to_vector(n);
+            }
+            return;
+        }
         if !self.doc.is_stroking() {
             return;
         }
@@ -399,6 +485,16 @@ impl OniriApp {
     }
 
     pub(crate) fn stroke_end(&mut self) {
+        if self.is_vector_freehand_active() {
+            if !self.is_vector_freehand_erasing() {
+                let n = self.stroke_tracker.stabilizer.flush_tail();
+                self.push_stabilized_to_vector(n);
+            }
+            self.vector_freehand_end();
+            self.stroke_tracker.reset();
+            self.pen_stroke = PenStroke::default();
+            return;
+        }
         if self.doc.is_stroking() {
             let n = self.stroke_tracker.stabilizer.flush_tail();
             self.stamp_emitted(n);
@@ -414,6 +510,19 @@ impl OniriApp {
         }
         self.stroke_tracker.reset();
         self.pen_stroke = PenStroke::default();
+    }
+
+    fn push_stabilized_to_vector(&mut self, count: usize) {
+        if count == 0 {
+            return;
+        }
+        let total_len = self.stroke_tracker.stabilizer.get_emitted_len();
+        let ptr = self.stroke_tracker.stabilizer.get_emitted_ptr();
+        // SAFETY: el estabilizador mantiene vivo su búfer de puntos emitidos hasta la próxima llamada mutable.
+        let points: Vec<f32> = unsafe { std::slice::from_raw_parts(ptr, total_len) }[..count * 3].to_vec();
+        for p in points.chunks_exact(3) {
+            self.vector_freehand_push_local([p[0], p[1]], p[2]);
+        }
     }
 
     fn stamp_emitted(&mut self, count: usize) {
@@ -802,6 +911,8 @@ impl OniriApp {
             self.liquify_overlay(ctx, &painter, cv);
             self.blend_overlay(ctx, &painter, cv);
             self.text_overlay(ctx, &painter, cv);
+            self.vector_overlay(&painter, &response, cv);
+            self.bone_overlay(&painter, cv);
             self.decoration_overlay(ctx, &painter, cv);
             self.brush_cursor_overlay(&painter, &response, cv);
 
@@ -814,7 +925,7 @@ impl OniriApp {
     /// Cursor de pincel: contorno según la punta (doble línea), cruz central y, al redimensionar,
     /// HUD de tamaño anclado en el punto inicial.
     fn brush_cursor_overlay(&self, painter: &egui::Painter, response: &egui::Response, cv: CanvasView) {
-        if !matches!(self.tool_mode, ToolMode::Brush | ToolMode::Eraser) {
+        if !matches!(self.tool_mode, ToolMode::Brush | ToolMode::VectorBrush | ToolMode::Eraser) {
             return;
         }
         let anchor = match self.brush_resize {
@@ -858,7 +969,7 @@ impl OniriApp {
         }
         if self.brush_resize.is_none() && s.delay_enabled {
             let r_px = s.delay_radius.clamp(5.0, 200.0);
-            if self.doc.is_stroking() {
+            if self.doc.is_stroking() || (self.is_vector_freehand_active() && !self.is_vector_freehand_erasing()) {
                 let (tx, ty) = self.stroke_tracker.stabilizer.delayed_tip();
                 let tip_s = self.to_screen(cv, egui::pos2(tx, ty));
                 let holding = self.stroke_tracker.stabilizer.is_delay_holding();
@@ -963,7 +1074,7 @@ impl OniriApp {
                 ToolMode::Move => self.transform_input(ctx, response, cv),
                 ToolMode::Shape => self.shape_input(ctx, response, cv),
                 ToolMode::Rotate => self.rotate_input(ctx, response, cv),
-                ToolMode::Brush | ToolMode::Eraser => {
+                ToolMode::Brush | ToolMode::VectorBrush | ToolMode::Eraser => {
                     self.brush_input(ctx, response, canvas_rect, center, doc_w, doc_h);
                 }
                 ToolMode::Eyedropper => {
@@ -984,6 +1095,8 @@ impl OniriApp {
                 ToolMode::Liquify => self.liquify_input(ctx, response, cv),
                 ToolMode::Blend => self.blend_input(ctx, response, cv),
                 ToolMode::Text => self.text_input(ctx, response, cv),
+                ToolMode::VectorEdit => self.vector_input(ctx, response, cv),
+                ToolMode::Bone => self.bone_input(ctx, response, cv),
             }
         }
     }
@@ -999,7 +1112,7 @@ impl OniriApp {
             (pressed_at, i.pointer.primary_down(), i.pointer.latest_pos())
         });
         if self.brush_resize.is_none() {
-            let can_start = matches!(self.tool_mode, ToolMode::Brush | ToolMode::Eraser) && !self.doc.is_stroking() && response.hovered();
+            let can_start = matches!(self.tool_mode, ToolMode::Brush | ToolMode::VectorBrush | ToolMode::Eraser) && !self.doc.is_stroking() && response.hovered();
             let Some(start) = pressed_at.filter(|_| can_start) else { return false };
             self.brush_resize = Some(BrushResize { start, start_size: self.brush_settings.size });
         }
@@ -1089,7 +1202,7 @@ impl OniriApp {
 
         // 1) Inicio inmediato al presionar sobre el lienzo.
         if let Some(sp) = pressed_at {
-            if !self.doc.is_stroking() && response.hovered() {
+            if !self.doc.is_stroking() && !self.is_vector_freehand_active() && response.hovered() {
                 let down = start.map(|i| self.touch_points[i]);
                 self.pen_stroke = down.map_or_else(PenStroke::default, |t| PenStroke {
                     touch: Some(t.id),
@@ -1102,7 +1215,7 @@ impl OniriApp {
         }
 
         // 2) Todas las muestras del frame, en orden.
-        if self.doc.is_stroking() {
+        if self.doc.is_stroking() || self.is_vector_freehand_active() {
             if let Some(id) = self.pen_stroke.touch {
                 for i in first_touch..self.touch_points.len() {
                     let t = self.touch_points[i];
@@ -1158,6 +1271,8 @@ impl OniriApp {
             self.liquify_shortcuts(ctx);
             self.blend_shortcuts(ctx);
             self.text_shortcuts(ctx);
+            self.vector_shortcuts(ctx);
+            self.bone_shortcuts(ctx);
             self.timeline_escape(ctx);
         }
         self.run_keymap(ctx, typing);
@@ -1170,6 +1285,8 @@ impl eframe::App for OniriApp {
         self.handle_close_request(ctx);
         self.poll_pen(ctx);
         self.io_poll_clip(ctx);
+        self.poll_mcp(ctx);
+        self.poll_updater(ctx);
         self.handle_shortcuts(ctx);
         // Mesa de luz: confirma el arrastre de un valor al soltar el ratón (esté o no abierto el
         // panel) y recoge las imágenes que terminaron de decodificarse.
@@ -1216,6 +1333,9 @@ impl eframe::App for OniriApp {
             self.floating_panels(ctx);
             self.graph_editor_window(ctx);
         }
+        self.shading_window(ctx);
+        self.mcp_window(ctx);
+        self.updater_window(ctx);
         self.session_windows(ctx);
         self.workspaces_tick(ctx);
         self.tool_memory_tick(ctx);
@@ -1326,6 +1446,9 @@ fn cli_import_clip(file: &str, out: Option<&str>) -> i32 {
 
 fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--mcp") {
+        std::process::exit(mcp::server::run_mcp_stdio());
+    }
     if let Some(i) = args.iter().position(|a| a == "--import-clip") {
         let Some(file) = args.get(i + 1) else {
             eprintln!("uso: oniri-desktop --import-clip <archivo.clip> [salida.json]");
@@ -1393,6 +1516,7 @@ fn main() -> eframe::Result<()> {
                 app.load_workspaces(workspace::profiles::Workspaces::config_path());
                 app.load_anim_prefs(document::AnimPrefs::default_path());
                 app.init_welcome();
+                app.init_updater(updater::UpdaterPrefs::default_path());
             }
             if let Some(e) = font_err {
                 app.status_msg = e;
@@ -1474,5 +1598,34 @@ mod tests {
     fn outline_has_minimum_size() {
         let pts = brush_outline(TipShape::Round, 1.0, 1.0, 0.0, 4.0);
         assert!(pts.iter().all(|p| (p.length() - 4.0).abs() < 1e-3));
+    }
+
+    #[test]
+    fn normal_vs_vector_brush_routing_and_default_layout() {
+        use workspace::PanelKind::{Color, Layers, Subtools, Timeline, ToolProps};
+        let mut app = OniriApp::new(None, appearance::Appearance::default());
+        // Layout por defecto = referencia de la captura 1:
+        let layout = &app.arrangement();
+        assert_eq!(layout.left.len(), 1);
+        assert_eq!(layout.left[0].groups[0].tabs, vec![Subtools]);
+        assert_eq!(layout.left[0].groups[1].tabs, vec![Color]);
+        assert_eq!(layout.right.len(), 1);
+        assert_eq!(layout.right[0].groups[0].tabs, vec![ToolProps]);
+        assert_eq!(layout.right[0].groups[1].tabs, vec![Layers]);
+        assert_eq!(layout.bottom[0].tabs, vec![Timeline]);
+
+        // Puntos vectoriales ocultos por defecto al dibujar:
+        assert!(!app.ui.vector.show_control_points);
+
+        // Pincel vectorial crea/selecciona capa vectorial automáticamente:
+        assert!(!app.doc.active_is_vector());
+        app.select_vector_brush();
+        app.ensure_stroke_layer_for_mode(true);
+        assert!(app.doc.active_is_vector());
+
+        // Pincel normal vuelve automáticamente a una capa raster:
+        app.tool_mode = ToolMode::Brush;
+        app.ensure_stroke_layer_for_mode(false);
+        assert!(!app.doc.active_is_vector());
     }
 }

@@ -440,6 +440,7 @@ impl OniriApp {
             self.status_msg = if self.doc.rulers.snap { "Ajustar a regla: activado".into() } else { "Ajustar a regla: desactivado".into() };
         }
         if self.tool_mode == ToolMode::Ruler
+            && self.doc.rulers.selected.is_some()
             && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Delete) || i.consume_key(egui::Modifiers::NONE, egui::Key::Backspace))
         {
             self.doc.rulers.remove_selected();

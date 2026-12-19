@@ -60,17 +60,33 @@ pub struct Cel {
     /// Último "tick" de residencia en que fue necesario (LRU).
     stamp: u64,
     thumb: ThumbCache,
+    /// Datos vectoriales si el cel pertenece a una capa vectorial (siempre pequeños en RAM).
+    vector: Option<super::vector::VectorDrawing>,
 }
 
 impl Cel {
     /// Cel caliente nuevo.
     pub fn new(name: String, surf: TiledSurface) -> Self {
-        Self { name, serial: next_serial(), ver: next_serial(), hot: Some(surf), packed: None, stamp: 0, thumb: ThumbCache::default() }
+        Self { name, serial: next_serial(), ver: next_serial(), hot: Some(surf), packed: None, stamp: 0, thumb: ThumbCache::default(), vector: None }
     }
 
     /// Cel frío (ya comprimido).
     pub fn from_packed(name: String, packed: PackedSurface) -> Self {
-        Self { name, serial: next_serial(), ver: next_serial(), hot: None, packed: Some(packed), stamp: 0, thumb: ThumbCache::default() }
+        Self { name, serial: next_serial(), ver: next_serial(), hot: None, packed: Some(packed), stamp: 0, thumb: ThumbCache::default(), vector: None }
+    }
+
+    pub fn vector(&self) -> Option<&super::vector::VectorDrawing> {
+        self.vector.as_ref()
+    }
+
+    pub fn vector_mut(&mut self) -> Option<&mut super::vector::VectorDrawing> {
+        self.vector.as_mut()
+    }
+
+    pub fn set_vector(&mut self, v: Option<super::vector::VectorDrawing>) {
+        self.vector = v;
+        self.ver = next_serial();
+        *self.thumb.0.get_mut().unwrap() = None;
     }
 
     pub(super) fn serial(&self) -> u64 {

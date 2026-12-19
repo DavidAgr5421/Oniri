@@ -22,20 +22,25 @@ mod brush_props;
 mod tool_blend;
 mod tool_decoration;
 mod tool_text;
+mod tool_bone;
+mod tool_vector;
 mod tool_select;
 mod tool_shape;
 mod tool_transform;
 mod layers;
 mod light_table_ui;
+mod mcp_ui;
 mod menubar;
 mod new_doc;
 mod pen_settings;
 mod rail;
 mod session;
+mod shading_ui;
 mod subtool_cfg;
 mod tool_memory;
 mod timeline;
 mod titlebar;
+mod updater_ui;
 mod welcome;
 mod widgets;
 mod workspace_ui;
@@ -63,6 +68,8 @@ pub(crate) struct UiState {
     pub blend: tool_blend::BlendUi,
     pub decoration: tool_decoration::DecorationUi,
     pub text: tool_text::TextUi,
+    pub vector: tool_vector::VectorUi,
+    pub bone: tool_bone::BoneUi,
     pub edit: edit_menu::EditMenuUi,
     pub canvas: canvas_ui::CanvasUi,
     pub appearance: appearance_ui::AppearanceUi,
@@ -72,6 +79,9 @@ pub(crate) struct UiState {
     pub session: session::SessionUi,
     pub new_doc: new_doc::NewDocUi,
     pub welcome: welcome::WelcomeUi,
+    pub shading: shading_ui::ShadingUi,
+    pub mcp: mcp_ui::McpUi,
+    pub updater: updater_ui::UpdaterUi,
     pub tools: tool_memory::ToolMemory,
     pub subtool: subtool_cfg::SubtoolUi,
     pub panels: dock_area::PanelsUi,

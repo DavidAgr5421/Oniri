@@ -90,7 +90,7 @@ pub enum StrokeIntent {
 
 /// Cel creado para el trazo en curso. Solo entra en el historial si el trazo cambia píxeles;
 /// si no, se retira sin dejar rastro.
-pub(super) struct PendingCel {
+pub(crate) struct PendingCel {
     pub(super) id: u32,
     frame: i32,
     /// Estado previo de la capa.
@@ -103,9 +103,17 @@ impl Layer {
     fn add_pending_cel(&mut self, frame: i32, w: u32, h: u32, copy_of: Option<u32>, length: CelLength) -> PendingCel {
         let (next_cel, exposure) = (self.next_cel, self.exposure.clone());
         let copy = copy_of.and_then(|c| self.cels.get(&c)).map(|c| c.to_hot().into_owned());
+        let copy_vec = copy_of.and_then(|c| self.cels.get(&c)).and_then(|c| c.vector().cloned());
         let id = self.create_cel(w, h);
         if let (Some(s), Some(c)) = (copy, self.cels.get_mut(&id)) {
             c.set_surf(s);
+        }
+        if let Some(c) = self.cels.get_mut(&id) {
+            if let Some(v) = copy_vec {
+                c.set_vector(Some(v));
+            } else if self.vector && c.vector().is_none() {
+                c.set_vector(Some(super::vector::VectorDrawing::default()));
+            }
         }
         match length {
             CelLength::UntilNext => {
@@ -388,7 +396,11 @@ impl Layer {
             k += 1;
             name = k.to_string();
         }
-        self.cels.insert(id, Cel::new(name, TiledSurface::new(w, h)));
+        let mut cel = Cel::new(name, TiledSurface::new(w, h));
+        if self.vector {
+            cel.set_vector(Some(super::vector::VectorDrawing::default()));
+        }
+        self.cels.insert(id, cel);
         id
     }
 

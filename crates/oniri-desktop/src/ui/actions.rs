@@ -49,6 +49,27 @@ impl OniriApp {
         self.viewport.zoom_stepped(up, c, c);
     }
 
+    /// Borra todo el contenido del cel, capa o máscara activa y limpia la selección vectorial.
+    pub(crate) fn clear_active_cel(&mut self) {
+        match self.doc.clear_active() {
+            Ok(()) => {
+                self.ui.vector.selected_stroke = None;
+                self.ui.vector.selected_point = None;
+                self.status_msg = if self.doc.editing_mask() {
+                    "Máscara borrada"
+                } else if self.doc.active_layer().is_some_and(|l| l.animated) {
+                    "Cel borrado"
+                } else {
+                    "Capa borrada"
+                }
+                .into();
+            }
+            Err(e) => {
+                self.status_msg = e.into();
+            }
+        }
+    }
+
     pub(crate) fn run_key_action(&mut self, a: Action) {
         use Action as A;
         match a {
@@ -63,11 +84,7 @@ impl OniriApp {
 
             A::Undo => { self.doc.undo(); }
             A::Redo => { self.doc.redo(); }
-            A::ClearCel => {
-                if let Err(e) = self.doc.clear_active() {
-                    self.status_msg = e.into();
-                }
-            }
+            A::ClearCel => { self.clear_active_cel(); }
             A::FillColor => {
                 if self.doc.editing_mask() {
                     let _ = self.doc.fill_mask(false);
@@ -101,8 +118,10 @@ impl OniriApp {
             }
 
             A::ToolBrush => { self.select_tool(RailTool::Brush); }
+            A::ToolVectorBrush => { self.select_tool(RailTool::VectorBrush); }
             A::ToolEraser => { self.select_tool(RailTool::Eraser); }
             A::ToolPen => { self.select_tool(RailTool::Pen); }
+            A::ToolPencil => { self.select_tool(RailTool::Pencil); }
             A::ToolDecoration => { self.select_tool(RailTool::Decoration); }
             A::ToolEyedropper => { self.tool_mode = ToolMode::Eyedropper; }
             A::ToolFill => { self.tool_mode = ToolMode::Fill; }
@@ -115,6 +134,8 @@ impl OniriApp {
             A::ToolLiquify => { self.tool_mode = ToolMode::Liquify; }
             A::ToolBlend => { self.tool_mode = ToolMode::Blend; }
             A::ToolText => { self.tool_mode = ToolMode::Text; }
+            A::ToolVector => { self.select_tool(RailTool::Vector); }
+            A::ToolBone => { self.select_tool(RailTool::Bone); }
             A::ToolRotate => { self.tool_mode = ToolMode::Rotate; }
             A::ToolHand => { self.tool_mode = ToolMode::Pan; }
 
