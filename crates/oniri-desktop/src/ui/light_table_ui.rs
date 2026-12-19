@@ -82,9 +82,18 @@ impl OniriApp {
 
     fn light_table_body(&mut self, ui: &mut egui::Ui) {
         let mut on = self.doc.light_table_enabled;
-        if ui.checkbox(&mut on, "Mesa de luz visible").on_hover_text(self.tip("Muestra u oculta las referencias", crate::shortcuts::Action::ToggleLightTable)).changed() {
-            self.doc.lt_toggle();
-        }
+        widgets::card_frame(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                if ui.checkbox(&mut on, "Mesa de luz visible").on_hover_text(self.tip("Muestra u oculta las referencias", crate::shortcuts::Action::ToggleLightTable)).changed() {
+                    self.doc.lt_toggle();
+                }
+                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                    let (lbl, col) = if on { ("ACTIVA", pal::ACCENT_LAVENDER()) } else { ("INACTIVA", pal::TEXT_DIM()) };
+                    widgets::status_dot_pill(ui, lbl, col, false);
+                });
+            });
+        });
         let Some(li) = self.doc.lt_layer() else {
             widgets::hint(ui, "Elige una pista de animación: cada una tiene su propia mesa de luz.");
             return;
@@ -99,10 +108,14 @@ impl OniriApp {
         if cur.is_none() {
             self.ui.light.add_general = true;
         }
-        ui.horizontal(|ui| {
-            ui.add_enabled_ui(cur.is_some(), |ui| ui.radio_value(&mut self.ui.light.add_general, false, "Este cel"));
-            ui.radio_value(&mut self.ui.light.add_general, true, "General");
-        });
+        let sel = if self.ui.light.add_general { 1 } else { 0 };
+        if let Some(pick) = widgets::segmented_tabs(ui, &["Este cel", "General"], sel) {
+            if pick == 0 && cur.is_some() {
+                self.ui.light.add_general = false;
+            } else if pick == 1 {
+                self.ui.light.add_general = true;
+            }
+        }
         let general = self.ui.light.add_general;
         // Cada tabla tiene su propio tope.
         let full = if general { full_general } else { full_cel };

@@ -295,11 +295,11 @@ impl OniriApp {
                             changed |= ui.selectable_value(&mut l.blend, m, m.name()).changed();
                         }
                     });
-                // Slider de opacidad pintado a mano (64 px).
-                let (rect, resp) = ui.allocate_exact_size(egui::vec2(64.0, 16.0), egui::Sense::click_and_drag());
+                // Slider de opacidad estilo barra rellena CSP (74 px).
+                let (rect, resp) = ui.allocate_exact_size(egui::vec2(74.0, 18.0), egui::Sense::click_and_drag());
                 if resp.dragged() || resp.clicked() {
                     if let Some(pp) = resp.interact_pointer_pos() {
-                        let t = ((pp.x - rect.min.x - 5.5) / (rect.width() - 11.0)).clamp(0.0, 1.0);
+                        let t = ((pp.x - rect.min.x) / rect.width().max(1.0)).clamp(0.0, 1.0);
                         if (t - l.opacity).abs() > f32::EPSILON {
                             l.opacity = t;
                             changed = true;
@@ -307,13 +307,19 @@ impl OniriApp {
                     }
                 }
                 let p = ui.painter();
-                let track = egui::Rect::from_center_size(rect.center(), egui::vec2(rect.width(), 4.0));
-                p.rect_filled(track, 2.0, pal::BORDER());
-                let tx = rect.min.x + 5.5 + l.opacity.clamp(0.0, 1.0) * (rect.width() - 11.0);
-                p.rect_filled(egui::Rect::from_min_max(track.min, egui::pos2(tx, track.max.y)), 2.0, pal::ACTIVE_BORDER());
-                p.circle_filled(egui::pos2(tx, rect.center().y), 5.5, pal::TEXT());
-                p.circle_stroke(egui::pos2(tx, rect.center().y), 5.5, egui::Stroke::new(1.0_f32, pal::ACTIVE_BORDER()));
-                ui.label(egui::RichText::new(format!("{:.0}%", l.opacity * 100.0)).monospace().size(10.0).color(pal::TEXT_DIM()));
+                let track = rect.shrink2(egui::vec2(0.0, 2.0));
+                let hot = resp.hovered() || resp.dragged();
+                p.rect_filled(track, 3.0, pal::BG_INPUT());
+                let fill_w = (l.opacity.clamp(0.0, 1.0) * track.width()).max(0.0);
+                p.rect_filled(egui::Rect::from_min_size(track.min, egui::vec2(fill_w, track.height())), 3.0, if hot { pal::ACTIVE_BORDER() } else { pal::ACTIVE_BORDER().gamma_multiply(0.75) });
+                p.rect_stroke(track, 3.0, egui::Stroke::new(1.0_f32, if hot { pal::ACTIVE_BORDER() } else { pal::BORDER() }), egui::StrokeKind::Inside);
+                p.text(
+                    track.center(),
+                    egui::Align2::CENTER_CENTER,
+                    format!("{:.0}%", l.opacity * 100.0),
+                    egui::FontId::monospace(9.5),
+                    pal::TEXT(),
+                );
             });
         });
         if changed {
@@ -502,17 +508,28 @@ impl OniriApp {
                 }
                 p.line_segment([row.left_bottom(), row.right_bottom()], egui::Stroke::new(1.0_f32, pal::BG_DEEP()));
                 if let Some(c) = l.color_tag {
-                    p.rect_filled(egui::Rect::from_min_size(row.min, egui::vec2(3.0, row.height())), 0.0, egui::Color32::from_rgb(c[0], c[1], c[2]));
+                    p.rect_filled(egui::Rect::from_min_size(row.min, egui::vec2(3.5, row.height())), 0.0, egui::Color32::from_rgb(c[0], c[1], c[2]));
+                } else if active {
+                    // Indicador lateral izquierdo en la capa activa.
+                    p.rect_filled(egui::Rect::from_min_size(row.min, egui::vec2(3.0, row.height())), 0.0, pal::ACTIVE_BORDER());
                 }
-                // Guías verticales de anidación.
-                for d in 0..doc.depth(i) {
+                // Guías de anidación estilo Krita (líneas verticales + conector en L).
+                let depth = doc.depth(i);
+                for d in 0..depth {
                     let x = row.min.x + 36.0 + d as f32 * INDENT;
-                    p.line_segment([egui::pos2(x, row.min.y), egui::pos2(x, row.max.y)], egui::Stroke::new(1.0_f32, pal::BORDER().gamma_multiply(0.6)));
+                    let col = pal::BORDER().gamma_multiply(0.7);
+                    p.line_segment([egui::pos2(x, row.min.y), egui::pos2(x, row.max.y)], egui::Stroke::new(1.0_f32, col));
+                    if d + 1 == depth {
+                        p.line_segment([egui::pos2(x, row.center().y), egui::pos2(x + 8.0, row.center().y)], egui::Stroke::new(1.0_f32, col));
+                    }
                 }
 
-                // Ojo
+                // Ojo con fondo al pasar el cursor.
                 let eye = egui::Rect::from_center_size(row.left_center() + egui::vec2(16.0, 0.0), egui::vec2(22.0, 22.0));
                 let eye_resp = ui.interact(eye, ui.id().with(("layer_eye", l.id)), egui::Sense::click());
+                if eye_resp.hovered() {
+                    p.rect_filled(eye, 4.0, pal::BG_HOVER());
+                }
                 theme::paint_icon(
                     &p,
                     egui::Rect::from_center_size(eye.center(), egui::vec2(15.0, 15.0)),
@@ -585,15 +602,15 @@ impl OniriApp {
                     egui::StrokeKind::Inside,
                 );
                 if l.text.is_some() {
-                    // Insignia "T": capa de texto editable.
-                    let b = egui::Rect::from_min_size(thumb.right_bottom() - egui::vec2(11.0, 11.0), egui::vec2(11.0, 11.0));
+                    // Insignia "TXT": capa de texto editable.
+                    let b = egui::Rect::from_min_size(thumb.right_bottom() - egui::vec2(19.0, 11.0), egui::vec2(19.0, 11.0));
                     p.rect_filled(b, 2.0, pal::ACTIVE_BORDER());
-                    p.text(b.center(), egui::Align2::CENTER_CENTER, "T", egui::FontId::proportional(9.0), egui::Color32::WHITE);
+                    p.text(b.center(), egui::Align2::CENTER_CENTER, "TXT", egui::FontId::monospace(7.5), egui::Color32::WHITE);
                 } else if l.vector {
-                    // Insignia "V": capa vectorial editable.
-                    let b = egui::Rect::from_min_size(thumb.right_bottom() - egui::vec2(11.0, 11.0), egui::vec2(11.0, 11.0));
-                    p.rect_filled(b, 2.0, pal::ACCENT_LAVENDER());
-                    p.text(b.center(), egui::Align2::CENTER_CENTER, "V", egui::FontId::proportional(9.0), egui::Color32::WHITE);
+                    // Insignia "VEC": capa vectorial editable.
+                    let b = egui::Rect::from_min_size(thumb.right_bottom() - egui::vec2(20.0, 11.0), egui::vec2(20.0, 11.0));
+                    p.rect_filled(b, 2.0, egui::Color32::from_rgb(38, 130, 148));
+                    p.text(b.center(), egui::Align2::CENTER_CENTER, "VEC", egui::FontId::monospace(7.5), egui::Color32::WHITE);
                 }
 
                 // Miniatura de la máscara (a la derecha de la de la capa).
@@ -634,9 +651,13 @@ impl OniriApp {
                     mask_hot = ui.rect_contains_pointer(mr);
                 }
 
-                // Marca de recorte 4x22
+                // Marca de recorte CSP (barra vertical + flecha descendente).
                 if l.clip_below {
-                    p.rect_filled(egui::Rect::from_min_size(egui::pos2(right_x + 3.0, thumb.min.y), egui::vec2(4.0, 22.0)), 1.0, pal::CLIP_MARK());
+                    let bx = right_x + 3.0;
+                    p.rect_filled(egui::Rect::from_min_size(egui::pos2(bx, thumb.min.y), egui::vec2(3.5, 22.0)), 1.5, pal::CLIP_MARK());
+                    let ay = thumb.max.y - 2.0;
+                    p.line_segment([egui::pos2(bx - 1.0, ay - 3.0), egui::pos2(bx + 1.75, ay)], egui::Stroke::new(1.2_f32, pal::CLIP_MARK()));
+                    p.line_segment([egui::pos2(bx + 4.5, ay - 3.0), egui::pos2(bx + 1.75, ay)], egui::Stroke::new(1.2_f32, pal::CLIP_MARK()));
                 }
                 let name_x = right_x + if l.clip_below { 12.0 } else { 8.0 };
 
@@ -701,6 +722,13 @@ impl OniriApp {
                         egui::FontId::proportional(9.5),
                         pal::TEXT_DIM().gamma_multiply(dim),
                     );
+                    // Micro barra de opacidad cuando la capa es semitransparente.
+                    if l.paper.is_none() && l.opacity < 0.995 {
+                        let mw = (name_w * 0.55).clamp(24.0, 56.0);
+                        let mb = egui::Rect::from_min_size(egui::pos2(name_x, row.max.y - 3.5), egui::vec2(mw, 1.8));
+                        p.rect_filled(mb, 1.0, pal::BG_INPUT());
+                        p.rect_filled(egui::Rect::from_min_size(mb.min, egui::vec2(mw * l.opacity.clamp(0.0, 1.0), 1.8)), 1.0, pal::ACTIVE_BORDER().gamma_multiply(0.8));
+                    }
                 }
 
                 // Interacción de la fila

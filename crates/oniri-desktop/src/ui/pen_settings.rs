@@ -317,7 +317,7 @@ impl OniriApp {
                         if ui.button("Cancelar").clicked() {
                             result = Some(false);
                         }
-                        if ui.button("Aceptar").clicked() {
+                        if super::widgets::primary_button(ui, "Aceptar").clicked() {
                             result = Some(true);
                         }
                     });
@@ -428,7 +428,7 @@ impl OniriApp {
         if d.proposal.is_some() {
             note(ui, "Propuesta en azul sobre la curva.");
             ui.horizontal(|ui| {
-                if ui.button("Aplicar").clicked() {
+                if super::widgets::primary_button(ui, "Aplicar").clicked() {
                     if let Some(c) = d.proposal.take() {
                         self.pen_settings.curve = c;
                     }

@@ -46,11 +46,11 @@ pub(super) fn subtool_list(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
 pub(super) fn row_background(p: &egui::Painter, rect: Rect, active: bool, hovered: bool) {
     if active {
         p.rect_filled(rect, 0.0, pal::ACTIVE_FILL());
-        p.rect_filled(Rect::from_min_size(rect.min, Vec2::new(2.0, rect.height())), 0.0, pal::ACTIVE_BORDER());
+        p.rect_filled(Rect::from_min_size(rect.min, Vec2::new(3.0, rect.height())), 1.0, pal::ACCENT_LAVENDER());
     } else if hovered {
         p.rect_filled(rect, 0.0, pal::BG_HOVER());
     }
-    p.rect_filled(Rect::from_min_max(Pos2::new(rect.left(), rect.bottom() - 1.0), rect.max), 0.0, pal::BORDER());
+    p.rect_filled(Rect::from_min_max(Pos2::new(rect.left(), rect.bottom() - 1.0), rect.max), 0.0, pal::BORDER().gamma_multiply(0.7));
 }
 
 /// Fila de subherramienta con icono opcional; la seleccionada lleva la tuerca.

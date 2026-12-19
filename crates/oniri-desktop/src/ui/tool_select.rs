@@ -740,7 +740,8 @@ impl OniriApp {
         ui.menu_button("Quitar polvo…", |ui| {
             ui.label(egui::RichText::new("Elimina manchas aisladas menores que:").size(11.0).color(pal::TEXT_DIM()));
             ui.add(egui::Slider::new(&mut self.ui.select.dust_menu, 1..=200).suffix(" px"));
-            if ui.button("Aplicar").clicked() {
+            ui.add_space(4.0);
+            if super::widgets::primary_button(ui, "Aplicar").clicked() {
                 match self.doc.remove_dust(self.ui.select.dust_menu.max(1) as u32) {
                     Ok(0) => self.status_msg = "No se encontró polvo".into(),
                     Ok(n) => self.status_msg = format!("Quitar polvo: {n} manchas eliminadas"),

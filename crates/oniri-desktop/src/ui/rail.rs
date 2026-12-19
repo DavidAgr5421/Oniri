@@ -32,6 +32,7 @@ pub(crate) enum Glyph {
     Vector,
     Bone,
     Rotate,
+    FlipH,
     Gradient,
     Ruler,
     Liquify,
@@ -176,6 +177,13 @@ pub(crate) fn paint_glyph(p: &Painter, rect: Rect, g: Glyph, col: Color32) {
         Glyph::Rotate => {
             line(&arc(0.0, 0.0, 0.85, -60.0, 220.0));
             line(&[(-0.55, -0.85), (-0.35, -0.6), (-0.1, -0.95)]);
+        }
+        Glyph::FlipH => {
+            // Dos triángulos reflejados respecto al eje vertical central.
+            let dash = [pt(0.0, -0.95), pt(0.0, 0.95)];
+            p.extend(Shape::dashed_line(&dash, Stroke::new(1.1, col.gamma_multiply(0.75)), 2.2, 2.0));
+            line(&[(-0.22, -0.6), (-0.88, 0.55), (-0.22, 0.55), (-0.22, -0.6)]);
+            p.add(Shape::convex_polygon(vec![pt(0.22, -0.6), pt(0.88, 0.55), pt(0.22, 0.55)], col.gamma_multiply(0.85), Stroke::NONE));
         }
         Glyph::Undo | Glyph::Redo => {
             let s = if g == Glyph::Undo { 1.0 } else { -1.0 };
@@ -370,6 +378,9 @@ fn rail_button(ui: &mut egui::Ui, icon: ToolIcon, active: bool, enabled: bool, t
         if active {
             p.rect_filled(rect, r, pal::ACTIVE_FILL());
             p.rect_stroke(rect, r, Stroke::new(1.0, pal::ACTIVE_BORDER()), egui::StrokeKind::Inside);
+            // Barra de acento lateral izquierda estilo CSP/Figma.
+            let bar = Rect::from_min_size(pos2(rect.left() - 1.0, rect.top() + 4.0), vec2(3.0, rect.height() - 8.0));
+            p.rect_filled(bar, CornerRadius::same(2), pal::ACCENT_LAVENDER());
         } else if hovered {
             p.rect_filled(rect, r, pal::BG_HOVER());
         }
@@ -555,14 +566,21 @@ impl OniriApp {
             // El secundario se pinta primero; el principal queda encima.
             for (rect, col, act) in [(sec, self.secondary_color, sec_active && !transparent), (prim, self.brush_color, !sec_active && !transparent)] {
                 p.rect_filled(rect, rad, to_c(col));
-                let stroke = if act { Stroke::new(2.0, pal::ACTIVE_BORDER()) } else { Stroke::new(1.0, pal::BORDER()) };
-                p.rect_stroke(rect, rad, stroke, egui::StrokeKind::Inside);
+                if act {
+                    p.rect_stroke(rect.shrink(1.0), rad, Stroke::new(1.0, pal::BG_DEEP()), egui::StrokeKind::Inside);
+                    p.rect_stroke(rect, rad, Stroke::new(2.0, pal::ACTIVE_BORDER()), egui::StrokeKind::Inside);
+                } else {
+                    p.rect_stroke(rect, rad, Stroke::new(1.0, pal::BORDER()), egui::StrokeKind::Inside);
+                }
             }
             let sc = if r_swap.hovered() { pal::TEXT() } else { pal::TEXT_DIM() };
             paint_glyph(p, swap, Glyph::Swap, sc);
             paint_checker(p, clear, 3.0);
+            if transparent {
+                p.line_segment([clear.left_bottom() + vec2(1.5, -1.5), clear.right_top() + vec2(-1.5, 1.5)], Stroke::new(1.8, pal::DANGER()));
+            }
             let stroke = if transparent { Stroke::new(2.0, pal::ACTIVE_BORDER()) } else { Stroke::new(1.0, pal::BORDER()) };
-            p.rect_stroke(clear, CornerRadius::ZERO, stroke, egui::StrokeKind::Outside);
+            p.rect_stroke(clear, CornerRadius::same(2), stroke, egui::StrokeKind::Outside);
         }
         if r_clear.clicked() {
             self.transparent_ink = !self.transparent_ink;

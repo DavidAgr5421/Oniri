@@ -303,7 +303,11 @@ impl OniriApp {
             for (f, k) in layer.motion.range(first.saturating_sub(1)..=last.saturating_add(1)) {
                 let selected = tl.ksel.contains(layer.id, *f);
                 let c = pos2(cx(*f), cy);
-                let outline = if selected { Stroke::new(1.5_f32, Color32::WHITE) } else { Stroke::new(1.0_f32, Color32::from_black_alpha(160)) };
+                if selected {
+                    // Halo exterior suave para destacar la clave seleccionada.
+                    diamond(p, c, R + 3.2, Color32::TRANSPARENT, Stroke::new(1.2_f32, pal::ACCENT_LAVENDER().gamma_multiply(0.7)));
+                }
+                let outline = if selected { Stroke::new(1.5_f32, Color32::WHITE) } else { Stroke::new(1.0_f32, Color32::from_black_alpha(180)) };
                 diamond(p, c, if selected { R + 1.0 } else { R }, ease_col(k.ease), outline);
             }
         }

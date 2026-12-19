@@ -69,19 +69,21 @@ impl OniriApp {
             .collapsible(false)
             .default_size(vec2(560.0, 520.0))
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    for (tab, label) in [
-                        (AppearanceTab::Theme, "Tema"),
-                        (AppearanceTab::Colors, "Colores"),
-                        (AppearanceTab::Typography, "Tipografía"),
-                        (AppearanceTab::Layout, "Disposición"),
-                    ] {
-                        if ui.selectable_label(self.ui.appearance.tab == tab, label).clicked() {
-                            self.ui.appearance.tab = tab;
-                        }
-                    }
-                });
-                ui.separator();
+                let a_idx = match self.ui.appearance.tab {
+                    AppearanceTab::Theme => 0,
+                    AppearanceTab::Colors => 1,
+                    AppearanceTab::Typography => 2,
+                    AppearanceTab::Layout => 3,
+                };
+                if let Some(pick) = super::widgets::segmented_tabs(ui, &["Tema", "Colores", "Tipografía", "Disposición"], a_idx) {
+                    self.ui.appearance.tab = match pick {
+                        0 => AppearanceTab::Theme,
+                        1 => AppearanceTab::Colors,
+                        2 => AppearanceTab::Typography,
+                        _ => AppearanceTab::Layout,
+                    };
+                }
+                ui.add_space(4.0);
                 egui::TopBottomPanel::bottom("appearance_footer").show_inside(ui, |ui| {
                     ui.add_space(4.0);
                     close = self.appearance_footer(ui);

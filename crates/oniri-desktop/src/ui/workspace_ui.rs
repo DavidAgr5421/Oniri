@@ -225,7 +225,7 @@ impl OniriApp {
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     let valid = !name.trim().is_empty();
-                    if ui.add_enabled(valid, egui::Button::new("Crear")).clicked() || (enter && valid) {
+                    if ui.add_enabled_ui(valid, |ui| super::widgets::primary_button(ui, "Crear")).inner.clicked() || (enter && valid) {
                         let made = self.ui.panels.ws.create(name);
                         self.status_msg = format!("Espacio de trabajo «{made}» creado");
                         open = false;

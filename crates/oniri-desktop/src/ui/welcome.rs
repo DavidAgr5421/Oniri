@@ -445,13 +445,31 @@ fn paint_hero_banner(ui: &mut egui::Ui, width: f32) -> (bool, bool) {
             p.rect_filled(Rect::from_center_size(pos2(x, film.top() + 8.0), vec2(12.0, 6.0)), 1.5, accent.gamma_multiply(0.28));
             p.rect_filled(Rect::from_center_size(pos2(x, film.bottom() - 8.0), vec2(12.0, 6.0)), 1.5, accent.gamma_multiply(0.28));
         }
-        // Fotogramas fantasma estilo papel cebolla.
-        let centers = [(-38.0, 0.22), (-14.0, 0.42), (10.0, 0.65), (34.0, 0.95)];
-        for (dx, alpha) in centers {
+        // Fotogramas fantasma estilo papel cebolla + arco guía de trayectoria.
+        let centers = [(-42.0, 0.20, 18.0), (-16.0, 0.40, 20.0), (10.0, 0.65, 22.0), (36.0, 0.96, 23.0)];
+        for (dx, alpha, rad) in centers {
             let col = if dx > 20.0 { pal::HIGHLIGHT() } else { accent };
-            p.circle_stroke(pos2(art_cx + dx, art_cy), 22.0, Stroke::new(2.0_f32, col.gamma_multiply(alpha)));
+            p.circle_stroke(pos2(art_cx + dx, art_cy - 2.0), rad, Stroke::new(2.0_f32, col.gamma_multiply(alpha)));
         }
-        p.line_segment([pos2(art_cx - 56.0, art_cy + 26.0), pos2(art_cx + 56.0, art_cy + 26.0)], Stroke::new(1.0_f32, accent.gamma_multiply(0.35)));
+        let arc_pts: Vec<egui::Pos2> = (0..=16)
+            .map(|i| {
+                let t = i as f32 / 16.0;
+                let x = art_cx - 60.0 + t * 120.0;
+                let y = art_cy + 26.0 - (t * std::f32::consts::PI).sin() * 12.0;
+                pos2(x, y)
+            })
+            .collect();
+        p.extend(egui::Shape::dashed_line(&arc_pts, Stroke::new(1.0_f32, accent.gamma_multiply(0.45)), 3.0, 2.5));
+        p.line_segment([pos2(art_cx - 72.0, art_cy + 28.0), pos2(art_cx + 72.0, art_cy + 28.0)], Stroke::new(1.0_f32, pal::BORDER().gamma_multiply(0.8)));
+        // Pequeños nodos de clave en la línea de tiempo inferior.
+        for dx in [-42.0_f32, -16.0, 10.0, 36.0] {
+            let dc = pos2(art_cx + dx, art_cy + 28.0);
+            p.add(egui::Shape::convex_polygon(
+                vec![dc + vec2(0.0, -3.5), dc + vec2(3.5, 0.0), dc + vec2(0.0, 3.5), dc + vec2(-3.5, 0.0)],
+                if dx > 20.0 { pal::HIGHLIGHT() } else { accent },
+                Stroke::NONE,
+            ));
+        }
     }
 
     // Texto y botones del banner superpuestos de forma exacta y sin solapar el arte.
@@ -517,14 +535,36 @@ fn template_card(ui: &mut egui::Ui, item: &TemplateItem, width: f32) -> (bool, b
 
     let prev_rect = Rect::from_min_max(pos2(rect.left() + 8.0, rect.top() + 8.0), pos2(rect.right() - 8.0, rect.top() + 8.0 + preview_h));
     paint_template_preview(p, prev_rect, item.preview, hovered);
+    p.rect_stroke(prev_rect, 6.0, Stroke::new(1.0_f32, if hovered { accent.gamma_multiply(0.55) } else { pal::BORDER().gamma_multiply(0.5) }), StrokeKind::Inside);
+    // Marco seguro punteado sutil en plantillas de animación.
+    if item.category == TemplateFilter::Animation {
+        let safe = prev_rect.shrink2(vec2(18.0, 14.0));
+        let pts = [safe.left_top(), safe.right_top(), safe.right_bottom(), safe.left_bottom(), safe.left_top()];
+        p.extend(egui::Shape::dashed_line(&pts, Stroke::new(0.8_f32, accent.gamma_multiply(if hovered { 0.45 } else { 0.22 })), 3.0, 3.0));
+    }
+
+    // Etiqueta de categoría arriba a la izquierda de la vista previa.
+    let (cat_lbl, cat_col) = match item.category {
+        TemplateFilter::Animation => ("Animación", pal::ACCENT_LAVENDER()),
+        TemplateFilter::Illustration => ("Ilustración", pal::ACCENT_BLUE()),
+        TemplateFilter::ComicManga => ("Cómic/Manga", Color32::from_rgb(248, 173, 118)),
+        TemplateFilter::Webtoon => ("Webtoon", Color32::from_rgb(134, 239, 172)),
+        TemplateFilter::All => ("Proyecto", pal::TEXT_DIM()),
+    };
+    let cg = p.layout_no_wrap(cat_lbl.to_string(), FontId::proportional(9.0), cat_col);
+    let crect = Rect::from_min_size(pos2(prev_rect.left() + 6.0, prev_rect.top() + 6.0), vec2(cg.size().x + 10.0, 15.0));
+    p.rect_filled(crect, 4.0, Color32::from_rgba_unmultiplied(18, 15, 28, 215));
+    p.rect_stroke(crect, 4.0, Stroke::new(0.8_f32, cat_col.gamma_multiply(0.45)), StrokeKind::Inside);
+    p.galley(crect.center() - cg.size() * 0.5, cg, cat_col);
 
     // Insignia compacta en la esquina inferior derecha de la vista previa.
-    let badge_g = p.layout_no_wrap(item.badge.to_string(), FontId::proportional(9.5), pal::TEXT());
+    let badge_g = p.layout_no_wrap(item.badge.to_string(), FontId::monospace(9.0), pal::TEXT());
     let badge_rect = Rect::from_min_size(
         pos2(prev_rect.right() - badge_g.size().x - 14.0, prev_rect.bottom() - 21.0),
         vec2(badge_g.size().x + 10.0, 16.0),
     );
-    p.rect_filled(badge_rect, 4.0, Color32::from_rgba_unmultiplied(18, 15, 28, 215));
+    p.rect_filled(badge_rect, 4.0, Color32::from_rgba_unmultiplied(18, 15, 28, 220));
+    p.rect_stroke(badge_rect, 4.0, Stroke::new(0.8_f32, pal::BORDER().gamma_multiply(0.7)), StrokeKind::Inside);
     p.galley(badge_rect.center() - badge_g.size() * 0.5, badge_g, pal::TEXT());
 
     p.with_clip_rect(rect.shrink(10.0)).text(
@@ -593,8 +633,14 @@ fn empty_recent_state(ui: &mut egui::Ui, width: f32) -> (bool, bool) {
     (open_clicked, anim_clicked)
 }
 
-fn spotlight_card(ui: &mut egui::Ui, title: &str, shortcut: &str, desc: &str, btn: Option<&str>, width: f32) -> bool {
+fn spotlight_card(ui: &mut egui::Ui, title: &str, shortcut: &str, desc: &str, btn: Option<&str>, width: f32, id: u8) -> bool {
     let mut clicked = false;
+    let accent = match id {
+        0 => Color32::from_rgb(100, 215, 225),
+        1 => pal::ACCENT_LAVENDER(),
+        2 => Color32::from_rgb(251, 191, 36),
+        _ => Color32::from_rgb(110, 210, 140),
+    };
     egui::Frame::new()
         .fill(pal::BG_PANEL())
         .stroke(Stroke::new(1.0_f32, pal::BORDER()))
@@ -602,26 +648,33 @@ fn spotlight_card(ui: &mut egui::Ui, title: &str, shortcut: &str, desc: &str, bt
         .inner_margin(egui::Margin::same(16))
         .show(ui, |ui| {
             ui.set_width((width - 34.0).max(160.0));
-            ui.set_min_height(112.0);
+            ui.set_min_height(118.0);
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new(title).size(14.0).strong().color(pal::TEXT()));
+                // Insignia geométrica pintada por función (sin emojis Unicode).
+                let (badge, _) = ui.allocate_exact_size(vec2(26.0, 26.0), Sense::hover());
+                let bp = ui.painter();
+                bp.rect_filled(badge, 6.0, accent.gamma_multiply(0.16));
+                bp.rect_stroke(badge, 6.0, Stroke::new(1.0_f32, accent.gamma_multiply(0.55)), StrokeKind::Inside);
+                let g = match id {
+                    0 => super::rail::Glyph::VectorBrush,
+                    1 => super::rail::Glyph::Bone,
+                    2 => super::rail::Glyph::Gradient,
+                    _ => super::rail::Glyph::Decoration,
+                };
+                super::rail::paint_glyph(bp, badge.shrink(5.0), g, accent);
+                ui.add_space(6.0);
+                ui.label(egui::RichText::new(title).size(13.5).strong().color(pal::TEXT()));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if !shortcut.is_empty() {
-                        egui::Frame::new()
-                            .fill(pal::BG_INPUT())
-                            .corner_radius(4.0)
-                            .inner_margin(egui::Margin::symmetric(6, 2))
-                            .show(ui, |ui| {
-                                ui.label(egui::RichText::new(shortcut).monospace().size(10.0).color(pal::ACCENT_LAVENDER()));
-                            });
+                        super::widgets::keycap(ui, shortcut);
                     }
                 });
             });
-            ui.add_space(6.0);
+            ui.add_space(8.0);
             ui.label(egui::RichText::new(desc).size(11.5).color(pal::TEXT_DIM()));
             if let Some(label) = btn {
                 ui.add_space(10.0);
-                if ui.button(label).clicked() {
+                if super::widgets::primary_button(ui, label).clicked() {
                     clicked = true;
                 }
             }
@@ -708,10 +761,12 @@ impl OniriApp {
 
         let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("file").to_lowercase();
         let ext_label = format!(".{ext}");
-        let eg = p.layout_no_wrap(ext_label, FontId::monospace(9.5), pal::TEXT());
+        let ext_col = if ext == "oniri" { pal::ACCENT_LAVENDER() } else if ext == "clip" { Color32::from_rgb(100, 215, 225) } else { pal::TEXT_DIM() };
+        let eg = p.layout_no_wrap(ext_label, FontId::monospace(9.5), ext_col);
         let eb = Rect::from_min_size(pos2(prev_rect.right() - eg.size().x - 14.0, prev_rect.bottom() - 21.0), vec2(eg.size().x + 10.0, 16.0));
-        p.rect_filled(eb, 4.0, Color32::from_rgba_unmultiplied(18, 15, 28, 220));
-        p.galley(eb.center() - eg.size() * 0.5, eg, pal::TEXT());
+        p.rect_filled(eb, 4.0, Color32::from_rgba_unmultiplied(18, 15, 28, 225));
+        p.rect_stroke(eb, 4.0, Stroke::new(0.8_f32, ext_col.gamma_multiply(0.55)), StrokeKind::Inside);
+        p.galley(eb.center() - eg.size() * 0.5, eg, ext_col);
 
         // Botón quitar («×» pintado con líneas).
         let x_rect = Rect::from_min_size(pos2(prev_rect.right() - 22.0, prev_rect.top() + 6.0), vec2(16.0, 16.0));
@@ -812,6 +867,18 @@ impl OniriApp {
                     if ui.add(back_btn).clicked() {
                         action = Some(WelcomeAction::GoToCanvas);
                     }
+                    ui.add_space(6.0);
+                    // Resumen compacto de versión y espacio activo.
+                    super::widgets::card_frame(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            super::widgets::status_dot_pill(ui, &format!("v{CURRENT_VERSION}"), pal::ACCENT_LAVENDER(), false);
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.label(egui::RichText::new(&self.ui.panels.ws.active).size(10.0).color(pal::TEXT_DIM()));
+                            });
+                        });
+                    });
+                    ui.add_space(4.0);
                     ui.separator();
 
                     ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
@@ -1098,7 +1165,7 @@ impl OniriApp {
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = CARD_GAP;
                                     for &(t, sc, desc, btn, id) in row {
-                                        if spotlight_card(ui, t, sc, desc, btn, card_w) {
+                                        if spotlight_card(ui, t, sc, desc, btn, card_w, id) {
                                             action = match id {
                                                 0 => Some(WelcomeAction::GoToCanvas),
                                                 2 => Some(WelcomeAction::OpenShading),

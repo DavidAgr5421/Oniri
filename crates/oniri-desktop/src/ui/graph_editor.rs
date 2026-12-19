@@ -178,10 +178,15 @@ fn bezier_handle_widget(ui: &mut egui::Ui, ctrl: &mut [f32; 4], drag_slot: &mut 
     }
     p.add(egui::Shape::line(curve, Stroke::new(2.0_f32, Color32::from_rgb(80, 210, 230))));
 
-    p.line_segment([p0, p1], Stroke::new(1.0_f32, pal::HIGHLIGHT().gamma_multiply(0.75)));
-    p.line_segment([p3, p2], Stroke::new(1.0_f32, pal::ACCENT_LAVENDER().gamma_multiply(0.75)));
-    p.circle_filled(p1, 5.0, pal::HIGHLIGHT());
-    p.circle_filled(p2, 5.0, pal::ACCENT_LAVENDER());
+    p.line_segment([p0, p1], Stroke::new(1.0_f32, pal::HIGHLIGHT().gamma_multiply(0.8)));
+    p.line_segment([p3, p2], Stroke::new(1.0_f32, pal::ACCENT_LAVENDER().gamma_multiply(0.8)));
+    // Doble aro en los tiradores Bézier para máximo contraste.
+    for (pt, col) in [(p1, pal::HIGHLIGHT()), (p2, pal::ACCENT_LAVENDER())] {
+        p.circle_filled(pt, 5.5, col);
+        p.circle_stroke(pt, 5.5, Stroke::new(1.2_f32, pal::BG_DEEP()));
+    }
+    p.text(inner.left_bottom() + vec2(0.0, 9.0), Align2::LEFT_CENTER, "Entrada", FontId::proportional(8.5), pal::HIGHLIGHT().gamma_multiply(0.85));
+    p.text(inner.right_top() + vec2(0.0, -7.0), Align2::RIGHT_CENTER, "Salida", FontId::proportional(8.5), pal::ACCENT_LAVENDER().gamma_multiply(0.85));
 
     let mut changed = false;
     if resp.drag_started() {
@@ -232,19 +237,17 @@ impl OniriApp {
             .default_size([560.0, 340.0])
             .min_size([400.0, 260.0])
             .show(ctx, |ui| {
-                // Barra superior: destino + botones de clave.
+                // Barra superior: destino (segmented tabs) + botones de clave.
                 ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("Destino:").color(pal::TEXT_DIM()));
-                    if ui.selectable_label(!graph.target_camera, "Capa activa").clicked() {
-                        graph.target_camera = false;
-                        graph.selected_frame = None;
-                    }
-                    if ui.selectable_label(graph.target_camera, "Cámara 2D").clicked() {
-                        graph.target_camera = true;
-                        graph.selected_frame = None;
-                    }
+                    let t_sel = if graph.target_camera { 1 } else { 0 };
+                    ui.allocate_ui(vec2(200.0, 26.0), |ui| {
+                        if let Some(pick) = super::widgets::segmented_tabs(ui, &["Capa activa", "Cámara 2D"], t_sel) {
+                            graph.target_camera = pick == 1;
+                            graph.selected_frame = None;
+                        }
+                    });
                     ui.separator();
-                    if ui.button("+ Clave en cabezal").clicked() {
+                    if super::widgets::primary_button(ui, "+ Clave en cabezal").clicked() {
                         let f = self.doc.frame;
                         if graph.target_camera {
                             let _ = self.doc.camera_add_key(f);
@@ -267,12 +270,12 @@ impl OniriApp {
                     }
                 });
 
-                // Selector de canal escalar (estilo CSP).
+                // Selector de canal escalar con puntos de color (estilo Blender/CSP).
                 ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
                     for ch in Channel::ALL {
                         let active = graph.channel == ch;
-                        let text = egui::RichText::new(ch.name()).color(if active { ch.color() } else { pal::TEXT_DIM() });
-                        if ui.selectable_label(active, text).clicked() {
+                        if super::widgets::status_dot_pill(ui, ch.name(), if active { ch.color() } else { ch.color().gamma_multiply(0.45) }, true).clicked() {
                             graph.channel = ch;
                         }
                     }
@@ -355,14 +358,48 @@ impl OniriApp {
                     ff += step;
                 }
 
-                // Cabezal vertical.
+                // Eje de referencia 0 si está dentro del rango vertical.
+                if (v_min..=v_max).contains(&0.0) {
+                    let y0 = v_to_y(0.0);
+                    p.line_segment([pos2(inner.left(), y0), pos2(inner.right(), y0)], Stroke::new(1.0_f32, pal::TEXT_DIM().gamma_multiply(0.55)));
+                }
+
+                // Cabezal vertical + valor vivo en la curva activa.
                 let head_x = f_to_x(self.doc.frame as f32);
                 if inner.x_range().contains(head_x) {
                     p.line_segment([pos2(head_x, inner.top()), pos2(head_x, inner.bottom())], Stroke::new(1.3_f32, pal::HIGHLIGHT().gamma_multiply(0.8)));
                 }
 
-                // Curva del canal activo.
+                // Curvas fantasma de los demás canales para contexto rítmico.
                 let samples = (inner.width().round() as usize / 2).clamp(32, 260);
+                if !map_snapshot.is_empty() {
+                    for ghost_ch in Channel::ALL {
+                        if ghost_ch == ch {
+                            continue;
+                        }
+                        let mut gpts = Vec::with_capacity(samples + 1);
+                        let (mut gmin, mut gmax) = (f32::MAX, f32::MIN);
+                        for k in map_snapshot.values() {
+                            let gv = ghost_ch.read_key(k);
+                            gmin = gmin.min(gv);
+                            gmax = gmax.max(gv);
+                        }
+                        if (gmax - gmin).abs() < 1e-3 {
+                            continue;
+                        }
+                        for s in 0..=samples {
+                            let t = s as f32 / samples as f32;
+                            let fr = f_min as f32 + t * (f_max - f_min) as f32;
+                            let gv = eval_channel_at(&map_snapshot, ghost_ch, fr);
+                            let norm = (gv - gmin) / (gmax - gmin);
+                            let gy = inner.bottom() - (0.12 + norm * 0.76) * inner.height();
+                            gpts.push(pos2(f_to_x(fr), gy));
+                        }
+                        p.add(egui::Shape::line(gpts, Stroke::new(1.0_f32, ghost_ch.color().gamma_multiply(0.20))));
+                    }
+                }
+
+                // Curva del canal activo.
                 let mut curve = Vec::with_capacity(samples + 1);
                 for s in 0..=samples {
                     let t = s as f32 / samples as f32;
@@ -370,12 +407,39 @@ impl OniriApp {
                     let val = eval_channel_at(&map_snapshot, ch, fr);
                     curve.push(pos2(f_to_x(fr), v_to_y(val).clamp(inner.top(), inner.bottom())));
                 }
-                p.add(egui::Shape::line(curve, Stroke::new(2.0_f32, ch.color())));
+                p.add(egui::Shape::line(curve, Stroke::new(2.2_f32, ch.color())));
 
-                // Puntos de clave.
+                // Punto y píldora de valor vivo en el cabezal.
+                if inner.x_range().contains(head_x) && !map_snapshot.is_empty() {
+                    let hv = eval_channel_at(&map_snapshot, ch, self.doc.frame as f32);
+                    let hy = v_to_y(hv).clamp(inner.top(), inner.bottom());
+                    p.circle_filled(pos2(head_x, hy), 3.6, pal::HIGHLIGHT());
+                    let vg = p.layout_no_wrap(format!("{hv:.1}"), FontId::monospace(9.0), pal::BG_DEEP());
+                    let vb = Rect::from_min_size(
+                        pos2((head_x + 6.0).min(inner.right() - vg.size().x - 8.0), (hy - 18.0).max(inner.top())),
+                        vg.size() + vec2(6.0, 3.0),
+                    );
+                    p.rect_filled(vb, 3.0, pal::HIGHLIGHT());
+                    p.galley(vb.center() - vg.size() * 0.5, vg, pal::BG_DEEP());
+                }
+
+                if map_snapshot.is_empty() {
+                    p.text(
+                        inner.center(),
+                        Align2::CENTER_CENTER,
+                        "Sin claves — pulsa «+ Clave en cabezal» o F8",
+                        FontId::proportional(11.5),
+                        pal::TEXT_DIM(),
+                    );
+                }
+
+                // Puntos de clave con halo doble al estar seleccionados.
                 for (&kf, k) in &map_snapshot {
                     let pt = pos2(f_to_x(kf as f32), v_to_y(ch.read_key(k)).clamp(inner.top(), inner.bottom()));
                     let sel = graph.selected_frame == Some(kf);
+                    if sel {
+                        p.circle_stroke(pt, 8.2, Stroke::new(1.3_f32, ch.color().gamma_multiply(0.55)));
+                    }
                     p.circle_filled(pt, if sel { 5.5 } else { 4.2 }, ch.color());
                     p.circle_stroke(pt, if sel { 5.5 } else { 4.2 }, Stroke::new(if sel { 1.8_f32 } else { 1.0_f32 }, Color32::WHITE));
                 }
@@ -482,6 +546,23 @@ impl OniriApp {
                                     .color(pal::TEXT_DIM()),
                             );
                         }
+                        // Accesos rápidos de un clic a las curvas más usadas.
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = vec2(3.0, 3.0);
+                            for (lbl, preset) in [
+                                ("Lineal", Ease::Linear),
+                                ("Suave", Ease::Smooth),
+                                ("Entrada", Ease::QuadIn),
+                                ("Salida", Ease::QuadOut),
+                                ("Rebote", Ease::BounceOut),
+                                ("Mantener", Ease::Hold),
+                            ] {
+                                if ui.selectable_label(ease == preset, egui::RichText::new(lbl).size(10.0)).clicked() {
+                                    ease = preset;
+                                    changed = true;
+                                }
+                            }
+                        });
                     });
                     if let Ease::CubicBezier(ref mut c) = ease {
                         if bezier_handle_widget(ui, c, &mut graph.drag_bezier) {

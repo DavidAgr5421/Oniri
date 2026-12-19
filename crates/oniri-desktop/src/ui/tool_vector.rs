@@ -348,15 +348,40 @@ impl OniriApp {
     pub(super) fn vector_properties(&mut self, ui: &mut Ui) {
         let is_vec = self.doc.active_is_vector();
         if !is_vec {
-            widgets::hint(ui, "La capa activa es raster. Crea una capa vectorial desde el panel de Capas o el menú Capa.");
-            if ui.button("Nueva capa vectorial").clicked() {
-                self.doc.add_vector_layer("Capa vectorial", false);
-            }
-            if ui.button("Nueva animación vectorial").clicked() {
-                self.doc.add_vector_layer("Animación vectorial", true);
-            }
+            widgets::card_frame(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    widgets::pill_badge(ui, "RASTER", pal::TEXT_DIM(), pal::BG_INPUT());
+                    ui.label(egui::RichText::new("Capa actual no vectorial").size(11.0).strong());
+                });
+                ui.add_space(4.0);
+                widgets::hint(ui, "Crea una capa vectorial o usa «Pincel vectorial» (Mayús+B) para crearla automáticamente.");
+                ui.add_space(6.0);
+                if widgets::primary_button(ui, "Nueva capa vectorial").clicked() {
+                    self.doc.add_vector_layer("Capa vectorial", false);
+                }
+                ui.add_space(4.0);
+                if widgets::wide_button(ui, "Nueva animación vectorial").clicked() {
+                    self.doc.add_vector_layer("Animación vectorial", true);
+                }
+            });
             return;
         }
+
+        // Tarjeta de resumen estilo Rive/Moho.
+        let stroke_count = self.doc.active_vector_drawing().map_or(0, |d| d.strokes.len());
+        widgets::card_frame(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                widgets::pill_badge(ui, "VECTOR", Color32::from_rgb(100, 215, 225), pal::BG_INPUT());
+                ui.label(egui::RichText::new(format!("{stroke_count} trazo(s)")).size(11.0).color(pal::TEXT()));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let mode_txt = if self.doc.active_layer().is_some_and(|l| l.animated) { "Animada" } else { "Estática" };
+                    ui.label(egui::RichText::new(mode_txt).size(10.0).color(pal::TEXT_DIM()));
+                });
+            });
+        });
+        ui.add_space(2.0);
 
         let subtool = self.ui.vector.subtool;
         match subtool {
@@ -503,22 +528,28 @@ impl OniriApp {
         if !show_vec {
             return;
         }
-        widgets::separator(ui);
-        ui.label(egui::RichText::new(if is_eraser { "Borrador vectorial" } else { "Pincel vectorial" }).size(11.0).strong().color(pal::ACCENT_LAVENDER()));
-        if is_eraser {
-            widgets::select(ui, "Modo", "vec_erase_mode", self.ui.vector.eraser_mode.name(), |ui| {
-                for m in VectorEraserMode::ALL {
-                    ui.selectable_value(&mut self.ui.vector.eraser_mode, m, m.name());
-                }
+        widgets::card_frame(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                widgets::pill_badge(ui, "VECTOR", Color32::from_rgb(100, 215, 225), pal::BG_INPUT());
+                ui.label(egui::RichText::new(if is_eraser { "Borrador vectorial" } else { "Pincel vectorial" }).size(11.0).strong().color(pal::TEXT()));
             });
-            widgets::check(ui, &mut self.ui.vector.eraser_refer_all_layers, "Referir otras capas vectoriales");
-        } else {
-            widgets::num_slider(ui, "Ajuste de curva", &mut self.ui.vector.fit_tolerance, 0.4..=8.0, " px", 1);
-            widgets::check(ui, &mut self.ui.vector.vector_magnet, "Imán vectorial (unir extremos)");
-            if self.ui.vector.vector_magnet {
-                widgets::num_slider(ui, "Radio de imán", &mut self.ui.vector.magnet_radius, 4.0..=40.0, " px", 0);
+            ui.add_space(4.0);
+            if is_eraser {
+                widgets::select(ui, "Modo", "vec_erase_mode", self.ui.vector.eraser_mode.name(), |ui| {
+                    for m in VectorEraserMode::ALL {
+                        ui.selectable_value(&mut self.ui.vector.eraser_mode, m, m.name());
+                    }
+                });
+                widgets::check(ui, &mut self.ui.vector.eraser_refer_all_layers, "Referir otras capas vectoriales");
+            } else {
+                widgets::num_slider(ui, "Ajuste de curva", &mut self.ui.vector.fit_tolerance, 0.4..=8.0, " px", 1);
+                widgets::check(ui, &mut self.ui.vector.vector_magnet, "Imán vectorial (unir extremos)");
+                if self.ui.vector.vector_magnet {
+                    widgets::num_slider(ui, "Radio de imán", &mut self.ui.vector.magnet_radius, 4.0..=40.0, " px", 0);
+                }
             }
-        }
+        });
     }
 
     pub(crate) fn vector_input(&mut self, ctx: &egui::Context, response: &egui::Response, cv: CanvasView) {

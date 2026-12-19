@@ -170,35 +170,52 @@ impl OniriApp {
             ui.spacing_mut().item_spacing.x = 3.0;
             let cur = self.doc.frame;
             let range = self.frame_range();
-            let sq = vec2(26.0, 26.0);
-            if glyph_btn(ui, sq, "Inicio de reproducción", false, G::First).clicked() {
-                self.set_frame(range.start);
-            }
-            if glyph_btn(ui, sq, "Frame anterior", false, G::Prev).clicked() {
-                self.set_frame(cur - 1);
-            }
-            let (pi, pt) = if self.is_playing { (Icon::Pause, "Pausa") } else { (Icon::Play, "Reproducir") };
-            if glyph_btn(ui, vec2(32.0, 26.0), pt, false, G::Icon(pi)).clicked() {
-                self.toggle_play();
-            }
-            if glyph_btn(ui, sq, "Frame siguiente", false, G::Next).clicked() {
-                self.set_frame(cur + 1);
-            }
-            if glyph_btn(ui, sq, "Fin de reproducción", false, G::Last).clicked() {
-                self.set_frame(range.end);
-            }
-            let tip = if self.loop_playback { "Bucle activado" } else { "Bucle desactivado: se detiene al final" };
-            if glyph_btn(ui, sq, tip, self.loop_playback, G::Loop).clicked() {
-                self.loop_playback = !self.loop_playback;
-            }
+            // Cápsula de transporte agrupada estilo Procreate Dreams / Blender.
+            let t_start = ui.cursor().min;
+            egui::Frame::new()
+                .fill(pal::BG_INPUT())
+                .stroke(Stroke::new(1.0_f32, pal::BORDER().gamma_multiply(0.85)))
+                .corner_radius(egui::CornerRadius::same(6))
+                .inner_margin(egui::Margin::symmetric(2, 1))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 1.0;
+                        let sq_t = vec2(24.0, 24.0);
+                        if glyph_btn(ui, sq_t, "Inicio de reproducción", false, G::First).clicked() {
+                            self.set_frame(range.start);
+                        }
+                        if glyph_btn(ui, sq_t, "Frame anterior", false, G::Prev).clicked() {
+                            self.set_frame(cur - 1);
+                        }
+                        let (pi, pt) = if self.is_playing { (Icon::Pause, "Pausa") } else { (Icon::Play, "Reproducir") };
+                        if glyph_btn(ui, vec2(30.0, 24.0), pt, self.is_playing, G::Icon(pi)).clicked() {
+                            self.toggle_play();
+                        }
+                        if glyph_btn(ui, sq_t, "Frame siguiente", false, G::Next).clicked() {
+                            self.set_frame(cur + 1);
+                        }
+                        if glyph_btn(ui, sq_t, "Fin de reproducción", false, G::Last).clicked() {
+                            self.set_frame(range.end);
+                        }
+                        let tip = if self.loop_playback { "Bucle activado" } else { "Bucle desactivado: se detiene al final" };
+                        if glyph_btn(ui, sq_t, tip, self.loop_playback, G::Loop).clicked() {
+                            self.loop_playback = !self.loop_playback;
+                        }
+                    });
+                });
+            let _ = t_start;
             ui.add_space(6.0);
 
-            let galley = ui.painter().layout_no_wrap(format!("{} / {}", cur, range.end), FontId::monospace(12.0), pal::HIGHLIGHT());
-            let w = (galley.size().x + 16.0).max(65.0);
-            let (r, _) = ui.allocate_exact_size(vec2(w, 24.0), Sense::hover());
-            ui.painter().rect_filled(r, 3.0, pal::BG_INPUT());
+            let galley = ui.painter().layout_no_wrap(format!("{} / {}", cur, range.end), FontId::monospace(11.5), pal::HIGHLIGHT());
+            let w = (galley.size().x + 16.0).max(66.0);
+            let (r, cresp) = ui.allocate_exact_size(vec2(w, 24.0), Sense::hover());
+            ui.painter().rect_filled(r, 4.0, pal::BG_INPUT());
+            ui.painter().rect_stroke(r, 4.0, Stroke::new(1.0_f32, pal::BORDER().gamma_multiply(0.85)), egui::StrokeKind::Inside);
             ui.painter().galley(r.center() - galley.size() * 0.5, galley, pal::HIGHLIGHT());
+            let secs = (cur - range.start).max(0) as f32 / self.fps.max(1) as f32;
+            cresp.on_hover_text(format!("Tiempo aprox.: {:02}:{:05.2} ({} fps)", (secs / 60.0) as u32, secs % 60.0, self.fps));
 
+            let sq = vec2(26.0, 26.0);
             vsep(ui);
             let onion_btn = glyph_btn(ui, sq, "Papel cebolla (clic derecho: ajustes)", self.doc.onion.enabled, G::Icon(Icon::Onion));
             if onion_btn.clicked() {
@@ -221,6 +238,10 @@ impl OniriApp {
                 .clicked()
             {
                 self.ui.motion.active = !self.ui.motion.active;
+            }
+            if self.ui.motion.auto_key {
+                let (dr, _) = ui.allocate_exact_size(vec2(8.0, 14.0), Sense::hover());
+                ui.painter().circle_filled(dr.center(), 3.2, pal::DANGER());
             }
             let auto_label = egui::RichText::new("Auto").color(if self.ui.motion.auto_key { pal::DANGER() } else { pal::TEXT_DIM() });
             if ui

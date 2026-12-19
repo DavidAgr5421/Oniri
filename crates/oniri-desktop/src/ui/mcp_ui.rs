@@ -56,29 +56,35 @@ impl OniriApp {
                     } else {
                         ("APAGADO", pal::TEXT_DIM())
                     };
-                    ui.label(egui::RichText::new(badge.0).strong().color(badge.1));
-                    if active {
-                        if ui.button(if self.ui.mcp.bridge.paused { "Reanudar" } else { "Pausar" }).clicked() {
-                            self.ui.mcp.bridge.paused = !self.ui.mcp.bridge.paused;
+                    super::widgets::status_dot_pill(ui, badge.0, badge.1, false);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if active {
+                            if ui.button("Detener").clicked() {
+                                self.ui.mcp.bridge.stop_bridge();
+                            }
+                            if ui.button(if self.ui.mcp.bridge.paused { "Reanudar" } else { "Pausar" }).clicked() {
+                                self.ui.mcp.bridge.paused = !self.ui.mcp.bridge.paused;
+                            }
+                        } else if super::widgets::primary_button(ui, "Iniciar puente MCP").clicked() {
+                            if let Err(e) = self.ui.mcp.bridge.start_bridge() {
+                                self.ui.mcp.bridge.push_log(format!("Error: {e}"));
+                            }
                         }
-                        if ui.button("Detener").clicked() {
-                            self.ui.mcp.bridge.stop_bridge();
-                        }
-                    } else if ui.button("Iniciar puente MCP").clicked() {
-                        if let Err(e) = self.ui.mcp.bridge.start_bridge() {
-                            self.ui.mcp.bridge.push_log(format!("Error: {e}"));
-                        }
-                    }
+                    });
                 });
 
-                ui.add_space(4.0);
-                ui.checkbox(&mut self.ui.mcp.bridge.allow_edit_existing, "Permitir editar capas existentes")
-                    .on_hover_text("Desactivado por seguridad: la IA crea sus propias capas sin tocar tu arte.");
-                ui.label(
-                    egui::RichText::new("Aviso: si conectas un modelo remoto, las imágenes enviadas por `oniri_render` salen del equipo.")
-                        .size(10.5)
-                        .color(pal::TEXT_DIM()),
-                );
+                ui.add_space(6.0);
+                super::widgets::card_frame(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.checkbox(&mut self.ui.mcp.bridge.allow_edit_existing, "Permitir editar capas existentes")
+                        .on_hover_text("Desactivado por seguridad: la IA crea sus propias capas sin tocar tu arte.");
+                    ui.add_space(2.0);
+                    ui.label(
+                        egui::RichText::new("Aviso: si conectas un modelo remoto, las imágenes enviadas por `oniri_render` salen del equipo.")
+                            .size(10.5)
+                            .color(pal::TEXT_DIM()),
+                    );
+                });
 
                 ui.separator();
                 let exe = std::env::current_exe()
@@ -91,6 +97,7 @@ impl OniriApp {
                 ui.add(egui::TextEdit::multiline(&mut cfg).font(egui::TextStyle::Monospace).desired_rows(8).desired_width(f32::INFINITY));
                 if ui.small_button("Copiar JSON").clicked() {
                     ui.ctx().copy_text(cfg);
+                    self.status_msg = "Configuración MCP copiada al portapapeles".into();
                 }
 
                 ui.separator();
@@ -100,7 +107,14 @@ impl OniriApp {
                         ui.label(egui::RichText::new("Sin actividad todavía.").size(10.5).color(pal::TEXT_DIM()));
                     } else {
                         for line in self.ui.mcp.bridge.log.iter().rev() {
-                            ui.label(egui::RichText::new(line).monospace().size(10.5));
+                            let col = if line.starts_with("OK") {
+                                egui::Color32::from_rgb(110, 210, 140)
+                            } else if line.starts_with("ERR") || line.starts_with("Error") {
+                                pal::DANGER()
+                            } else {
+                                pal::TEXT_DIM()
+                            };
+                            ui.label(egui::RichText::new(line).monospace().size(10.5).color(col));
                         }
                     }
                 });

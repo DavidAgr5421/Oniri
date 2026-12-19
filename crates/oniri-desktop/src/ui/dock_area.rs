@@ -436,7 +436,15 @@ impl OniriApp {
         if hot {
             ui.ctx().set_cursor_icon(if across { CursorIcon::ResizeHorizontal } else { CursorIcon::ResizeVertical });
         }
-        ui.painter().rect_filled(rect, 0.0, if hot { pal::ACTIVE_BORDER() } else { pal::BG_DEEP() });
+        ui.painter().rect_filled(rect, 0.0, if hot { pal::ACTIVE_BORDER().gamma_multiply(0.85) } else { pal::BG_DEEP() });
+        if hot {
+            // Tres puntos de agarre discretos centrados en el divisor activo.
+            let c = rect.center();
+            for off in [-6.0_f32, 0.0, 6.0] {
+                let pt = if across { c + vec2(0.0, off) } else { c + vec2(off, 0.0) };
+                ui.painter().circle_filled(pt, 1.1, pal::TEXT());
+            }
+        }
         let (Some(a), Some(b), true) = (before, after, resp.dragged()) else { return };
         let delta = resp.drag_delta();
         let min = if across { 120.0 } else { GROUP_MIN_H };
@@ -573,9 +581,11 @@ impl OniriApp {
             let painter = ui.painter().with_clip_rect(r.intersect(ui.clip_rect()));
             if on {
                 painter.rect_filled(r, 0.0, pal::BG_DOCK());
-                painter.rect_filled(Rect::from_min_size(r.min, vec2(r.width(), 2.0)), 0.0, pal::ACTIVE_BORDER());
+                painter.rect_filled(Rect::from_min_size(r.min, vec2(r.width(), 2.5)), 0.0, pal::ACTIVE_BORDER());
+                painter.hline(r.x_range(), r.bottom() - 0.5, Stroke::new(1.0_f32, pal::BG_DOCK()));
             } else if resp.hovered() {
-                painter.rect_filled(r, 0.0, pal::BG_HOVER());
+                painter.rect_filled(r, 0.0, pal::BG_HOVER().gamma_multiply(0.85));
+                painter.rect_filled(Rect::from_min_size(pos2(r.left() + 6.0, r.top()), vec2((r.width() - 12.0).max(0.0), 1.5)), 0.0, pal::BORDER());
             }
             let color = if on { pal::TEXT() } else { pal::TEXT_DIM() };
             theme::paint_icon(&painter, Rect::from_center_size(pos2(r.left() + 13.0, r.center().y + 1.0), Vec2::splat(12.0)), panel_icon(p), color);
@@ -790,12 +800,20 @@ impl OniriApp {
                 match mark {
                     Mark::Line(r) => {
                         painter.rect_filled(r, 2.0, accent);
+                        painter.circle_filled(r.center_top(), 3.0, accent);
+                        painter.circle_filled(r.center_bottom(), 3.0, accent);
                     }
                     Mark::Area(r) => {
-                        painter.rect(r.shrink(2.0), 4.0, accent.gamma_multiply(0.22), Stroke::new(2.0_f32, accent), StrokeKind::Inside);
+                        painter.rect(r.shrink(2.0), 6.0, accent.gamma_multiply(0.18), Stroke::new(2.0_f32, accent), StrokeKind::Inside);
                     }
                     Mark::Ghost(at) if !floating => {
-                        painter.rect_stroke(Rect::from_min_size(at, vec2(220.0, 160.0)), 4.0, Stroke::new(1.0_f32, accent.gamma_multiply(0.7)), StrokeKind::Inside);
+                        painter.rect(
+                            Rect::from_min_size(at, vec2(220.0, 160.0)),
+                            6.0,
+                            accent.gamma_multiply(0.08),
+                            Stroke::new(1.2_f32, accent.gamma_multiply(0.75)),
+                            StrokeKind::Inside,
+                        );
                     }
                     Mark::Ghost(_) => {}
                 }

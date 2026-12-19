@@ -86,7 +86,7 @@ impl OniriApp {
                 ui.label(egui::RichText::new("Se aplica dentro de la selección").color(pal::TEXT_DIM()).size(11.0));
             }
             ui.horizontal(|ui| {
-                apply = ui.button("Aplicar").clicked();
+                apply = super::widgets::primary_button(ui, "Aplicar").clicked();
                 cancel = ui.button("Cancelar").clicked();
             });
         });

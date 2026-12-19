@@ -237,7 +237,7 @@ impl OniriApp {
                     ui.collapsing("Teclas fijas", |ui| {
                         for (k, what) in FIXED_KEYS {
                             ui.horizontal(|ui| {
-                                ui.label(RichText::new(*k).monospace().color(pal::ACCENT_LAVENDER()));
+                                super::widgets::keycap(ui, k);
                                 ui.label(RichText::new(*what).size(11.0).color(pal::TEXT_DIM()));
                             });
                         }

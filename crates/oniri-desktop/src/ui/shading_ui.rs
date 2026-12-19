@@ -33,7 +33,7 @@ impl Default for ShadingUi {
 }
 
 fn light_compass(ui: &mut egui::Ui, angle_deg: &mut f32) {
-    let size = 96.0;
+    let size = 100.0;
     let (rect, resp) = ui.allocate_exact_size(vec2(size, size), Sense::click_and_drag());
     let c = rect.center();
     let r = size * 0.42;
@@ -45,14 +45,20 @@ fn light_compass(ui: &mut egui::Ui, angle_deg: &mut f32) {
             }
         }
     }
-    let p = ui.painter();
-    p.circle_filled(c, r, pal::BG_INPUT());
-    p.circle_stroke(c, r, Stroke::new(1.2_f32, pal::BORDER()));
     let rad = angle_deg.to_radians();
+    let p = ui.painter();
+    // Esfera 3D sombreada estilo CSP: base oscura + brillo desplazado hacia la luz.
+    p.circle_filled(c, r, Color32::from_rgb(38, 34, 54));
+    let lit = pos2(c.x + rad.cos() * r * 0.34, c.y + rad.sin() * r * 0.34);
+    p.circle_filled(lit, r * 0.62, pal::ACCENT_LAVENDER().gamma_multiply(0.22));
+    p.circle_filled(lit + vec2(rad.cos() * 4.0, rad.sin() * 4.0), r * 0.30, pal::HIGHLIGHT().gamma_multiply(0.35));
+    p.circle_stroke(c, r, Stroke::new(1.2_f32, pal::BORDER()));
     let tip = pos2(c.x + rad.cos() * (r - 6.0), c.y + rad.sin() * (r - 6.0));
     p.line_segment([c, tip], Stroke::new(2.0_f32, pal::HIGHLIGHT()));
     p.circle_filled(tip, 6.0, pal::HIGHLIGHT());
-    p.circle_filled(c, 3.0, pal::TEXT_DIM());
+    p.circle_stroke(tip, 6.0, Stroke::new(1.2_f32, pal::BG_DEEP()));
+    p.circle_filled(c, 2.8, pal::TEXT_DIM());
+    resp.on_hover_text("Arrastra para girar la dirección de la luz");
 }
 
 impl OniriApp {
@@ -66,26 +72,39 @@ impl OniriApp {
             .resizable(false)
             .default_width(310.0)
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.selectable_value(&mut self.ui.shading.tab, ShadingTab::Assist, "Sombreado automático");
-                    ui.selectable_value(&mut self.ui.shading.tab, ShadingTab::Separate, "Separar línea de sombra");
-                });
-                ui.separator();
+                let t_idx = if self.ui.shading.tab == ShadingTab::Separate { 1 } else { 0 };
+                if let Some(pick) = widgets::segmented_tabs(ui, &["Sombreado automático", "Separar línea"], t_idx) {
+                    self.ui.shading.tab = if pick == 1 { ShadingTab::Separate } else { ShadingTab::Assist };
+                }
+                ui.add_space(6.0);
 
                 match self.ui.shading.tab {
                     ShadingTab::Assist => {
-                        ui.horizontal(|ui| {
-                            light_compass(ui, &mut self.ui.shading.config.light_angle_deg);
-                            ui.vertical(|ui| {
-                                ui.label(egui::RichText::new("Dirección de la luz").size(11.0).color(pal::TEXT_DIM()));
-                                ui.label(format!("{:.0}°", self.ui.shading.config.light_angle_deg));
-                                ui.add_space(4.0);
-                                ui.horizontal(|ui| {
-                                    ui.selectable_value(&mut self.ui.shading.config.style, ShadingStyle::Cel, "Cel");
-                                    ui.selectable_value(&mut self.ui.shading.config.style, ShadingStyle::Smooth, "Suave");
+                        widgets::card_frame(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                light_compass(ui, &mut self.ui.shading.config.light_angle_deg);
+                                ui.vertical(|ui| {
+                                    ui.label(egui::RichText::new("Dirección de la luz").size(11.0).color(pal::TEXT_DIM()));
+                                    widgets::info_chip(ui, &format!("{:.0}°", self.ui.shading.config.light_angle_deg), pal::HIGHLIGHT());
+                                    ui.add_space(4.0);
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing = vec2(3.0, 3.0);
+                                        for (lbl, deg) in [("NO", -135.0_f32), ("NE", -45.0), ("SE", 45.0), ("SO", 135.0)] {
+                                            if ui.small_button(lbl).on_hover_text(format!("{deg:.0}°")).clicked() {
+                                                self.ui.shading.config.light_angle_deg = deg;
+                                            }
+                                        }
+                                    });
+                                    ui.add_space(4.0);
+                                    let st_idx = if self.ui.shading.config.style == ShadingStyle::Smooth { 1 } else { 0 };
+                                    if let Some(pick) = widgets::segmented_tabs(ui, &["Cel", "Suave"], st_idx) {
+                                        self.ui.shading.config.style = if pick == 1 { ShadingStyle::Smooth } else { ShadingStyle::Cel };
+                                    }
                                 });
                             });
                         });
+                        ui.add_space(4.0);
                         widgets::num_slider(ui, "Profundidad", &mut self.ui.shading.config.depth, 4.0..=160.0, " px", 0);
                         let mut op = self.ui.shading.config.shadow_opacity * 100.0;
                         widgets::num_slider(ui, "Opacidad sombra", &mut op, 5.0..=100.0, " %", 0);
@@ -122,7 +141,7 @@ impl OniriApp {
                             self.ui.shading.config.shadow_line_width = lw.max(1) as u32;
                         }
                         ui.add_space(6.0);
-                        if ui.button("Aplicar sombreado").clicked() {
+                        if widgets::primary_button(ui, "Aplicar sombreado").clicked() {
                             match self.doc.apply_shading_assist(&self.ui.shading.config) {
                                 Ok((_, Some(_))) => self.ui.shading.status = Some("Capas «Sombra» y «Línea de sombra» creadas.".into()),
                                 Ok((_, None)) => self.ui.shading.status = Some("Capa «Sombra» creada.".into()),

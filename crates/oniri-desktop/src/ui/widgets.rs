@@ -28,10 +28,150 @@ pub(super) fn separator(ui: &mut Ui) {
     ui.add_space(1.0);
 }
 
-/// Separador seguido del título de la sección.
+/// Separador seguido del título de la sección (micro-encabezado estilo estudio con indicador lateral).
 pub(super) fn section(ui: &mut Ui, title: &str) {
     separator(ui);
-    ui.label(egui::RichText::new(title).size(FONT).strong().color(pal::TEXT()));
+    ui.add_space(2.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 5.0;
+        let (pip, _) = ui.allocate_exact_size(vec2(2.5, 11.0), Sense::hover());
+        ui.painter().rect_filled(pip, 1.0, pal::ACTIVE_BORDER().gamma_multiply(0.85));
+        ui.label(
+            egui::RichText::new(title.to_uppercase())
+                .size(10.0)
+                .strong()
+                .color(pal::TEXT_DIM())
+                .extra_letter_spacing(0.7),
+        );
+    });
+    ui.add_space(1.0);
+}
+
+/// Etiqueta micro redondeada (p. ej. `VEC`, `RASTER`, `TXT`, `F1`).
+pub(super) fn pill_badge(ui: &mut Ui, text: &str, fg: Color32, bg: Color32) -> Response {
+    let galley = ui.painter().layout_no_wrap(text.to_owned(), FontId::proportional(9.5), fg);
+    let size = galley.size() + vec2(10.0, 4.0);
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::hover());
+    let p = ui.painter();
+    p.rect_filled(rect, 4.0, bg);
+    p.rect_stroke(rect, 4.0, Stroke::new(1.0_f32, fg.gamma_multiply(0.32)), StrokeKind::Inside);
+    p.galley(rect.center() - galley.size() * 0.5, galley, fg);
+    resp
+}
+
+/// Píldora interactiva con punto de estado pintado (sin glifos Unicode).
+pub(super) fn status_dot_pill(ui: &mut Ui, text: &str, dot_color: Color32, clickable: bool) -> Response {
+    let fg = pal::TEXT();
+    let galley = ui.painter().layout_no_wrap(text.to_owned(), FontId::proportional(10.5), fg);
+    let size = vec2(galley.size().x + 22.0, 18.0);
+    let sense = if clickable { Sense::click() } else { Sense::hover() };
+    let (rect, resp) = ui.allocate_exact_size(size, sense);
+    let hovered = clickable && resp.hovered();
+    let bg = if hovered { pal::BG_HOVER() } else { pal::BG_INPUT() };
+    let border = if hovered { dot_color } else { dot_color.gamma_multiply(0.45) };
+    let p = ui.painter();
+    p.rect_filled(rect, 9.0, bg);
+    p.rect_stroke(rect, 9.0, Stroke::new(1.0_f32, border), StrokeKind::Inside);
+    p.circle_filled(pos2(rect.left() + 8.5, rect.center().y), 3.0, dot_color);
+    p.galley(pos2(rect.left() + 15.0, rect.center().y - galley.size().y * 0.5), galley, fg);
+    resp
+}
+
+/// Botón primario con acento de estudio (confirmaciones y acciones principales).
+pub(super) fn primary_button(ui: &mut Ui, text: &str) -> Response {
+    let enabled = ui.is_enabled();
+    let galley = ui.painter().layout_no_wrap(text.to_owned(), font(), pal::TEXT());
+    let size = vec2((galley.size().x + 20.0).max(76.0), 25.0);
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let (fill, border, fg) = if !enabled {
+        (pal::BG_WIDGET(), pal::BORDER(), pal::TEXT_DIM().gamma_multiply(0.5))
+    } else if resp.is_pointer_button_down_on() {
+        (pal::ACCENT_PURPLE().gamma_multiply(0.55), pal::ACCENT_LAVENDER(), pal::TEXT())
+    } else if resp.hovered() {
+        (pal::ACTIVE_BORDER().gamma_multiply(0.45), pal::ACCENT_LAVENDER(), pal::TEXT())
+    } else {
+        (pal::ACTIVE_FILL(), pal::ACTIVE_BORDER(), pal::TEXT())
+    };
+    let p = ui.painter();
+    p.rect_filled(rect, 4.0, fill);
+    p.rect_stroke(rect, 4.0, Stroke::new(1.1_f32, border), StrokeKind::Inside);
+    let galley = p.layout_no_wrap(text.to_owned(), font(), fg);
+    p.galley(rect.center() - galley.size() * 0.5, galley, fg);
+    resp
+}
+
+/// Contenedor de tarjeta sutil para agrupar resúmenes, avisos y parámetros.
+pub(super) fn card_frame<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> egui::InnerResponse<R> {
+    egui::Frame::new()
+        .fill(pal::BG_WIDGET())
+        .stroke(Stroke::new(1.0_f32, pal::BORDER()))
+        .corner_radius(egui::CornerRadius::same(6))
+        .inner_margin(egui::Margin::same(8))
+        .show(ui, add)
+}
+
+/// Pestañas segmentadas dentro de un riel hundido `BG_INPUT` con píldora elevada activa.
+pub(super) fn segmented_tabs(ui: &mut Ui, items: &[&str], selected: usize) -> Option<usize> {
+    let mut out = None;
+    let total_w = ui.available_width().max(60.0);
+    let n = items.len().max(1);
+    egui::Frame::new()
+        .fill(pal::BG_INPUT())
+        .stroke(Stroke::new(1.0_f32, pal::BORDER()))
+        .corner_radius(egui::CornerRadius::same(5))
+        .inner_margin(egui::Margin::same(2))
+        .show(ui, |ui| {
+            let inner_w = (total_w - 6.0).max(40.0);
+            let share = ((inner_w - 2.0 * (n - 1) as f32) / n as f32).floor().max(24.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing = vec2(2.0, 0.0);
+                for (i, name) in items.iter().enumerate() {
+                    let (rect, resp) = ui.allocate_exact_size(vec2(share, 20.0), Sense::click());
+                    let active = i == selected;
+                    let p = ui.painter();
+                    if active {
+                        p.rect_filled(rect, 4.0, pal::ACTIVE_FILL());
+                        p.rect_stroke(rect, 4.0, Stroke::new(1.0_f32, pal::ACTIVE_BORDER().gamma_multiply(0.85)), StrokeKind::Inside);
+                    } else if resp.hovered() {
+                        p.rect_filled(rect, 4.0, pal::BG_HOVER());
+                    }
+                    let fg = if active || resp.hovered() { pal::TEXT() } else { pal::TEXT_DIM() };
+                    let galley = p.layout_no_wrap((*name).to_owned(), FontId::proportional(11.0), fg);
+                    let clip = p.with_clip_rect(rect.shrink2(vec2(3.0, 0.0)));
+                    clip.galley(rect.center() - galley.size() * 0.5, galley, fg);
+                    if resp.clicked() {
+                        out = Some(i);
+                    }
+                }
+            });
+        });
+    out
+}
+
+/// Insignia tipo tecla física (keycap) para mostrar atajos de teclado.
+pub(super) fn keycap(ui: &mut Ui, text: &str) -> Response {
+    let galley = ui.painter().layout_no_wrap(text.to_owned(), FontId::monospace(10.0), pal::TEXT());
+    let size = vec2((galley.size().x + 12.0).max(22.0), 19.0);
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::hover());
+    let p = ui.painter();
+    p.rect_filled(rect, 4.0, pal::BG_INPUT());
+    // Borde inferior ligeramente más grueso para efecto de tecla física.
+    p.rect_filled(Rect::from_min_max(pos2(rect.left() + 1.0, rect.bottom() - 2.5), rect.max - vec2(1.0, 0.5)), 2.0, pal::BORDER());
+    p.rect_stroke(rect, 4.0, Stroke::new(1.0_f32, pal::BORDER()), StrokeKind::Inside);
+    p.galley(pos2(rect.center().x - galley.size().x * 0.5, rect.center().y - galley.size().y * 0.5 - 0.5), galley, pal::TEXT());
+    resp
+}
+
+/// Píldora compacta de telemetría (no interactiva, `BG_INPUT` + borde fino).
+pub(super) fn info_chip(ui: &mut Ui, text: &str, fg: Color32) -> Response {
+    let galley = ui.painter().layout_no_wrap(text.to_owned(), FontId::monospace(10.5), fg);
+    let size = vec2(galley.size().x + 12.0, 18.0);
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::hover());
+    let p = ui.painter();
+    p.rect_filled(rect, 4.0, pal::BG_INPUT());
+    p.rect_stroke(rect, 4.0, Stroke::new(1.0_f32, pal::BORDER().gamma_multiply(0.8)), StrokeKind::Inside);
+    p.galley(rect.center() - galley.size() * 0.5, galley, fg);
+    resp
 }
 
 /// Texto de ayuda atenuado.
@@ -116,11 +256,16 @@ pub(super) fn bar(ui: &mut Ui, width: f32, v: &mut f32, range: RangeInclusive<f3
     let x = track.left() + to_unit(*v, lo, hi, log) * track.width();
     let hot = resp.hovered() || resp.dragged();
     let p = ui.painter();
-    p.rect_filled(track, 2.0, pal::BG_INPUT());
-    p.rect_filled(Rect::from_min_max(track.min, pos2(x, track.max.y)), 2.0, pal::ACTIVE_BORDER().gamma_multiply(0.75));
-    p.rect_stroke(track, 2.0, Stroke::new(1.0_f32, if hot { pal::ACTIVE_BORDER() } else { pal::BORDER() }), StrokeKind::Inside);
-    let hx = x.clamp(track.left() + 1.0, track.right() - 1.0);
-    p.rect_filled(Rect::from_center_size(pos2(hx, track.center().y), vec2(2.0, track.height() + 4.0)), 0.0, pal::TEXT());
+    p.rect_filled(track, 3.0, pal::BG_INPUT());
+    let fill_col = if hot { pal::ACTIVE_BORDER() } else { pal::ACTIVE_BORDER().gamma_multiply(0.75) };
+    p.rect_filled(Rect::from_min_max(track.min, pos2(x, track.max.y)), 3.0, fill_col);
+    p.rect_stroke(track, 3.0, Stroke::new(1.0_f32, if hot { pal::ACTIVE_BORDER() } else { pal::BORDER() }), StrokeKind::Inside);
+    let hx = x.clamp(track.left() + 2.0, track.right() - 2.0);
+    let hw = if hot { 5.0 } else { 3.5 };
+    let hh = if hot { track.height() + 5.0 } else { track.height() + 3.0 };
+    let thumb = Rect::from_center_size(pos2(hx, track.center().y), vec2(hw, hh));
+    p.rect_filled(thumb, 2.0, pal::TEXT());
+    p.rect_stroke(thumb, 2.0, Stroke::new(1.0_f32, pal::BG_DEEP().gamma_multiply(0.7)), StrokeKind::Outside);
     resp
 }
 

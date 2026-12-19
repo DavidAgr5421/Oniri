@@ -193,6 +193,28 @@ impl OniriApp {
         let w = ui.available_width();
 
         let is_vec_brush = self.tool_mode == ToolMode::VectorBrush;
+        // Franja compacta de modo de dibujo (RASTER vs VECTORIAL).
+        let (mode_lbl, mode_fg, mode_bg) = if is_vec_brush {
+            ("VECTORIAL", Color32::from_rgb(100, 215, 225), pal::BG_INPUT())
+        } else if self.tool_mode == ToolMode::Eraser {
+            if self.doc.active_is_vector() {
+                ("GOMA VEC.", Color32::from_rgb(100, 215, 225), pal::BG_INPUT())
+            } else {
+                ("GOMA", pal::TEXT_DIM(), pal::BG_INPUT())
+            }
+        } else {
+            ("RASTER", pal::ACCENT_LAVENDER(), pal::BG_INPUT())
+        };
+        let (hdr_r, _) = ui.allocate_exact_size(Vec2::new(w, 22.0), Sense::hover());
+        ui.painter().rect_filled(hdr_r, 0.0, pal::BG_SECTION_HEADER());
+        ui.painter().hline(hdr_r.x_range(), hdr_r.bottom() - 0.5, Stroke::new(1.0_f32, pal::BORDER().gamma_multiply(0.7)));
+        ui.allocate_new_ui(UiBuilder::new().max_rect(hdr_r.shrink2(Vec2::new(6.0, 2.0))).layout(Layout::left_to_right(Align::Center)), |ui| {
+            widgets::pill_badge(ui, mode_lbl, mode_fg, mode_bg);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.label(egui::RichText::new(self.brush_settings.preset.group().name()).size(9.5).color(pal::TEXT_DIM()));
+            });
+        });
+
         // Pestañas de grupo: solo las de la herramienta en uso (o todas las no-goma en Pincel vectorial).
         let family = Family::of(self.brush_settings.preset);
         let tabs: &[usize] = if is_vec_brush { &[0, 1, 2, 3, 4, 5, 7] } else { tabs_of(family) };
@@ -499,14 +521,28 @@ impl OniriApp {
         let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), PREVIEW_H as f32), Sense::hover());
         if let Some(t) = &dock.preview_tex {
             let p = ui.painter();
-            p.rect_filled(rect, 0.0, Color32::WHITE);
+            let rad = CornerRadius::same(5);
+            p.rect_filled(rect, rad, Color32::WHITE);
             p.image(
                 t.id(),
-                rect,
+                rect.shrink(1.0),
                 Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
                 Color32::WHITE,
             );
-            p.rect_stroke(rect, 1.0, Stroke::new(1.0_f32, pal::BORDER()), StrokeKind::Inside);
+            // Línea base sutil de guía + píldoras de tamaño/opacidad en la esquina superior derecha.
+            p.line_segment(
+                [Pos2::new(rect.left() + 8.0, rect.center().y), Pos2::new(rect.right() - 8.0, rect.center().y)],
+                Stroke::new(0.7_f32, Color32::from_rgba_unmultiplied(120, 115, 145, 55)),
+            );
+            let meta = format!("{:.0} px · {:.0}%", self.brush_settings.size, self.brush_settings.opacity * 100.0);
+            let mg = p.layout_no_wrap(meta, FontId::monospace(9.0), Color32::from_rgb(240, 238, 250));
+            let mb = Rect::from_min_size(
+                Pos2::new(rect.right() - mg.size().x - 12.0, rect.top() + 4.0),
+                Vec2::new(mg.size().x + 8.0, 14.0),
+            );
+            p.rect_filled(mb, 3.0, Color32::from_rgba_unmultiplied(24, 20, 38, 195));
+            p.galley(mb.center() - mg.size() * 0.5, mg, Color32::from_rgb(240, 238, 250));
+            p.rect_stroke(rect, rad, Stroke::new(1.0_f32, pal::BORDER()), StrokeKind::Inside);
         }
     }
 
@@ -546,8 +582,20 @@ impl OniriApp {
         widgets::check(ui, &mut s.delay_enabled, "Retraso de línea (círculo)")
             .on_hover_text("Círculo de zona muerta estilo Krita: el trazo espera hasta salir del radio");
         if s.delay_enabled {
-            widgets::num_slider(ui, "Radio de retraso", &mut s.delay_radius, 5.0..=200.0, " px", 0);
-            s.delay_radius = s.delay_radius.clamp(5.0, 200.0);
+            ui.horizontal(|ui| {
+                // Mini vista previa proporcional del círculo de zona muerta estilo Krita.
+                let (dr, _) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::hover());
+                let dp = ui.painter();
+                dp.rect_filled(dr, 4.0, pal::BG_INPUT());
+                dp.rect_stroke(dr, 4.0, Stroke::new(1.0_f32, pal::BORDER()), StrokeKind::Inside);
+                let rr = ((s.delay_radius / 200.0).sqrt() * 10.0).clamp(2.5, 10.0);
+                dp.circle_stroke(dr.center(), rr, Stroke::new(1.2_f32, pal::ACCENT_LAVENDER()));
+                dp.circle_filled(dr.center(), 1.5, pal::HIGHLIGHT());
+                ui.vertical(|ui| {
+                    widgets::num_slider(ui, "Radio retraso", &mut s.delay_radius, 5.0..=200.0, " px", 0);
+                    s.delay_radius = s.delay_radius.clamp(5.0, 200.0);
+                });
+            });
             widgets::check(ui, &mut s.finish_line, "Completar línea al soltar")
                 .on_hover_text("Al levantar el lápiz, completa el trazo hasta la posición del cursor");
         }
@@ -618,20 +666,23 @@ fn cell_colors(active: bool, hovered: bool) -> (Color32, Color32) {
     }
 }
 
-/// Tamaños rápidos: casillas compactas que reparten el ancho.
+/// Tamaños rápidos estilo CSP: puntos proporcionales + etiqueta de diámetro.
 fn quick_sizes(ui: &mut Ui, size: &mut f32) {
     ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing = Vec2::new(1.0, 0.0);
+        ui.spacing_mut().item_spacing = Vec2::new(2.0, 0.0);
         let n = QUICK_SIZES.len() as f32;
-        let cw = ((ui.available_width() - (n - 1.0)) / n).floor().max(14.0);
+        let cw = ((ui.available_width() - 2.0 * (n - 1.0)) / n).floor().max(16.0);
         for q in QUICK_SIZES {
-            let (r, resp) = ui.allocate_exact_size(Vec2::new(cw, 18.0), Sense::click());
+            let (r, resp) = ui.allocate_exact_size(Vec2::new(cw, 26.0), Sense::click());
             let active = (*size - q).abs() < 0.5;
             let (bg, border) = cell_colors(active, resp.hovered());
             let p = ui.painter();
-            p.rect(r, 1.0, bg, Stroke::new(1.0_f32, border), StrokeKind::Inside);
-            p.text(r.center(), egui::Align2::CENTER_CENTER, format!("{}", q as i32), FontId::monospace(9.0), if active { pal::TEXT() } else { pal::TEXT_DIM() });
-            if resp.clicked() {
+            p.rect(r, 3.0, bg, Stroke::new(1.0_f32, if active { pal::ACCENT_LAVENDER() } else { border }), StrokeKind::Inside);
+            let dot_r = ((q / 70.0).sqrt() * 5.2).clamp(1.2, 5.2);
+            let dc = Pos2::new(r.center().x, r.top() + 8.5);
+            p.circle_filled(dc, dot_r, if active { pal::ACCENT_LAVENDER() } else { pal::TEXT() });
+            p.text(Pos2::new(r.center().x, r.bottom() - 6.5), egui::Align2::CENTER_CENTER, format!("{}", q as i32), FontId::monospace(8.5), if active { pal::TEXT() } else { pal::TEXT_DIM() });
+            if resp.on_hover_text(format!("{} px", q as i32)).clicked() {
                 *size = q;
             }
         }

@@ -147,10 +147,19 @@ fn px_slider(ui: &mut Ui, label: &str, v: &mut f32, lo: f32, hi: f32) {
     kept_slider(ui, label, v, lo..=hi, " px", 1);
 }
 
-/// Sección plegable separada por una línea.
+/// Sección plegable separada por una línea con encabezado estilo estudio.
 fn fold(ui: &mut Ui, id: &str, title: &str, add: impl FnOnce(&mut Ui)) {
     widgets::separator(ui);
-    egui::CollapsingHeader::new(egui::RichText::new(title).size(11.5).strong()).id_salt(id).default_open(false).show(ui, add);
+    egui::CollapsingHeader::new(
+        egui::RichText::new(title.to_uppercase())
+            .size(10.0)
+            .strong()
+            .color(pal::TEXT_DIM())
+            .extra_letter_spacing(0.7),
+    )
+    .id_salt(id)
+    .default_open(false)
+    .show(ui, add);
 }
 
 impl OniriApp {

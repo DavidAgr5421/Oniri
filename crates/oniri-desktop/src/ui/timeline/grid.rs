@@ -321,6 +321,8 @@ impl OniriApp {
                 tp.hline(row.x_range(), row.max.y - 0.5, Stroke::new(1.0_f32, pal::BORDER().gamma_multiply(0.6)));
                 if sel {
                     tp.rect_filled(Rect::from_min_size(row.min, vec2(3.0, ROW_H)), 0.0, pal::ACTIVE_BORDER());
+                } else if let Some(tag) = layer.color_tag {
+                    tp.rect_filled(Rect::from_min_size(row.min, vec2(3.0, ROW_H)), 0.0, Color32::from_rgb(tag[0], tag[1], tag[2]));
                 }
                 if ui.interact(row.intersect(track_rows), base.with(("row", layer.id)), Sense::click()).clicked() {
                     select = Some(idx);
@@ -366,8 +368,16 @@ impl OniriApp {
 
                 let name_rect = Rect::from_min_max(pos2(row.min.x + 38.0, row.min.y), pos2(if onion_btn.min.x > row.min.x + 60.0 { onion_btn.min.x } else { badge.min.x } - 6.0, row.min.y + CEL_H));
                 if name_rect.width() > 4.0 {
+                    let prefix_x = if layer.vector && name_rect.width() > 36.0 {
+                        let vb = Rect::from_center_size(pos2(name_rect.min.x + 6.0, cy), vec2(12.0, 12.0));
+                        tp.rect_filled(vb, 2.0, Color32::from_rgb(38, 130, 148));
+                        tp.text(vb.center(), Align2::CENTER_CENTER, "V", FontId::monospace(8.0), Color32::WHITE);
+                        16.0
+                    } else {
+                        0.0
+                    };
                     tp.with_clip_rect(name_rect.intersect(track_rows)).text(
-                        pos2(name_rect.min.x, cy),
+                        pos2(name_rect.min.x + prefix_x, cy),
                         Align2::LEFT_CENTER,
                         &layer.name,
                         FontId::proportional(11.0),
@@ -392,6 +402,11 @@ impl OniriApp {
                 gp.rect_filled(pre, 0.0, pal::ACCENT_PURPLE().gamma_multiply(0.10));
             }
             for f in first..=last {
+                // Sombreado sutil de compás cada 4 fotogramas para lectura rítmica rápida.
+                if f > 0 && ((f - 1) / 4) % 2 == 1 {
+                    let stripe = Rect::from_min_size(pos2(x_of(f), rows_rect.min.y), vec2(cw, rows_rect.height()));
+                    gp.rect_filled(stripe, 0.0, Color32::from_white_alpha(4));
+                }
                 let x = x_of(f) + cw - 0.5;
                 gp.vline(x, rows_rect.y_range(), if f % 5 == 0 { strong } else { thin });
             }
@@ -426,6 +441,10 @@ impl OniriApp {
                     }
                     let (fill, border) = if act { (pal::CEL_ACTIVE(), pal::CEL_ACTIVE_BORDER()) } else { (pal::CEL(), pal::CEL_BORDER()) };
                     gp.rect(b, 3.0, fill, Stroke::new(1.0_f32, border), StrokeKind::Inside);
+                    if act {
+                        // Reflejo superior fino en el cel activo.
+                        gp.hline((b.left() + 2.0)..=(b.right() - 2.0), b.top() + 1.0, Stroke::new(1.0_f32, pal::ACCENT_LAVENDER().gamma_multiply(0.55)));
+                    }
                     let bp = gp.with_clip_rect(b.shrink(1.0).intersect(rows_rect));
                     let cy = b.center().y;
                     // Marcas de los frames sostenidos.
@@ -436,7 +455,16 @@ impl OniriApp {
                     }
                     let mut label_end = b.min.x + 4.0;
                     if b.width() >= 14.0 {
-                        bp.circle_filled(pos2(b.min.x + 7.0, cy), 3.0, pal::CEL_DOT());
+                        // Estilo Animate: punto relleno si tiene contenido, aro hueco si está vacío.
+                        let has_content = layer.cel(span.cel).is_some_and(|c| {
+                            c.vector().is_some_and(|v| !v.strokes.is_empty())
+                                || c.to_hot().allocated_tiles() > 0
+                        });
+                        if has_content {
+                            bp.circle_filled(pos2(b.min.x + 7.0, cy), 3.0, pal::CEL_DOT());
+                        } else {
+                            bp.circle_stroke(pos2(b.min.x + 7.0, cy), 2.8, Stroke::new(1.2_f32, pal::CEL_DOT()));
+                        }
                         label_end = b.min.x + 14.0;
                         if b.width() >= 34.0 {
                             let name = layer.cel(span.cel).map_or("?", |c| c.name.as_str());
@@ -536,9 +564,9 @@ impl OniriApp {
             pp.line_segment([pos2(px, ruler.min.y + 8.0), pos2(px, grid.max.y)], Stroke::new(2.0_f32, pal::PLAYHEAD()));
             let t = ruler.min.y;
             pp.add(egui::Shape::convex_polygon(
-                vec![pos2(px - 5.0, t + 1.0), pos2(px + 5.0, t + 1.0), pos2(px + 5.0, t + 7.0), pos2(px, t + 12.0), pos2(px - 5.0, t + 7.0)],
+                vec![pos2(px - 6.0, t + 1.0), pos2(px + 6.0, t + 1.0), pos2(px + 6.0, t + 8.0), pos2(px, t + 14.0), pos2(px - 6.0, t + 8.0)],
                 pal::PLAYHEAD(),
-                Stroke::NONE,
+                Stroke::new(1.0_f32, pal::BG_DEEP().gamma_multiply(0.75)),
             ));
         }
 

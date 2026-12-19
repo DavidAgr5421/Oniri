@@ -244,12 +244,22 @@ pub fn paint_onigiri(painter: &Painter, rect: Rect) {
     paint_onigiri_with(painter, rect, ACCENT_LAVENDER(), 0.95);
 }
 
-/// The app-icon look: logo on a rounded deep-indigo tile.
+/// The app-icon look: layered twilight indigo tile with subtle onion-skin echo and crisp rim.
 pub fn paint_logo_badge(painter: &Painter, rect: Rect) {
     let side = rect.width().min(rect.height());
     let tile = Rect::from_center_size(rect.center(), Vec2::splat(side));
-    painter.rect_filled(tile, CornerRadius::same((side * 0.22).min(255.0) as u8), LOGO_BG());
-    paint_onigiri_with(painter, tile, ACCENT_LAVENDER(), 0.68);
+    let rad = CornerRadius::same((side * 0.22).min(255.0) as u8);
+    let p = painter.with_clip_rect(tile);
+    p.rect_filled(tile, rad, Color32::from_rgb(20, 14, 38));
+    // Resplandores sutiles violeta (izquierda-arriba) y azul-cian (derecha-abajo).
+    p.circle_filled(tile.center() + Vec2::new(-side * 0.16, -side * 0.18), side * 0.56, Color32::from_rgba_unmultiplied(155, 120, 250, 42));
+    p.circle_filled(tile.center() + Vec2::new(side * 0.22, side * 0.24), side * 0.44, Color32::from_rgba_unmultiplied(105, 200, 248, 28));
+    p.rect_stroke(tile, rad, Stroke::new((side * 0.025).max(1.0), Color32::from_rgba_unmultiplied(196, 181, 253, 85)), egui::StrokeKind::Inside);
+    // Eco fantasma estilo papel cebolla desplazado a la izquierda.
+    let ghost = tile.translate(Vec2::new(-side * 0.08, -side * 0.02));
+    paint_onigiri_with(&p, ghost, Color32::from_rgba_unmultiplied(196, 181, 253, 62), 0.64);
+    // Marca principal nítida en lavanda luminosa.
+    paint_onigiri_with(&p, tile.translate(Vec2::new(side * 0.02, 0.0)), Color32::from_rgb(236, 230, 255), 0.66);
 }
 
 // ---------------------------------------------------------------------------
@@ -290,8 +300,19 @@ fn rgb(c: Color32) -> [f32; 3] {
     [c.r() as f32 / 255.0, c.g() as f32 / 255.0, c.b() as f32 / 255.0]
 }
 
-/// Rasterize the app icon (logo on a rounded indigo tile) into `size` x `size` RGBA.
+const WINDOW_ICON_PNG: &[u8] = include_bytes!("../assets/oniri_window_icon.png");
+
+/// Rasterize the app icon (embeds the high-resolution artwork with procedural SDF fallback).
 pub fn onigiri_icon(size: u32) -> egui::IconData {
+    let size = size.max(1);
+    if let Ok(img) = image::load_from_memory(WINDOW_ICON_PNG) {
+        let resized = if img.width() == size && img.height() == size {
+            img.to_rgba8()
+        } else {
+            image::imageops::resize(&img.to_rgba8(), size, size, image::imageops::FilterType::Lanczos3)
+        };
+        return egui::IconData { rgba: resized.into_raw(), width: size, height: size };
+    }
     const GLYPH: f32 = 0.70; // glyph width as a fraction of the icon
     let size = size.max(1);
     let (body, nori) = logo_paths();

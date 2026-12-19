@@ -105,20 +105,37 @@ impl OniriApp {
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .default_width(300.0)
             .show(ctx, |ui| {
                 ui.vertical_centered(|ui| {
                     ui.add_space(6.0);
-                    let (r, _) = ui.allocate_exact_size(Vec2::splat(96.0), Sense::hover());
+                    let (r, _) = ui.allocate_exact_size(Vec2::splat(88.0), Sense::hover());
                     theme::paint_logo_badge(ui.painter(), r);
                     ui.add_space(8.0);
-                    ui.label(egui::RichText::new("Oniri").size(22.0).strong().color(pal::ACCENT_LAVENDER()));
-                    ui.label(egui::RichText::new(format!("Versión {}", env!("CARGO_PKG_VERSION"))).size(11.0).color(pal::TEXT_DIM()));
+                    ui.label(egui::RichText::new("Oniri Studio").size(20.0).strong().color(pal::ACCENT_LAVENDER()));
+                    ui.add_space(2.0);
+                    super::widgets::pill_badge(
+                        ui,
+                        &format!("v{}", env!("CARGO_PKG_VERSION")),
+                        pal::ACCENT_LAVENDER(),
+                        pal::ACTIVE_FILL(),
+                    );
                     ui.add_space(6.0);
-                    ui.label("Estudio nativo de ilustración y animación 2D");
+                    ui.label(egui::RichText::new("Estudio nativo de ilustración y animación 2D").size(12.0).color(pal::TEXT_DIM()));
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        ui.add_space(34.0);
+                        super::widgets::pill_badge(ui, "Rust", pal::TEXT(), pal::BG_INPUT());
+                        super::widgets::pill_badge(ui, "egui", pal::ACCENT_BLUE(), pal::BG_INPUT());
+                        super::widgets::pill_badge(ui, "wgpu", pal::HIGHLIGHT(), pal::BG_INPUT());
+                    });
                     ui.add_space(10.0);
-                    if ui.button("Cerrar").clicked() {
+                    super::widgets::separator(ui);
+                    ui.add_space(8.0);
+                    if super::widgets::primary_button(ui, "Cerrar").clicked() {
                         cerrar = true;
                     }
+                    ui.add_space(4.0);
                 });
             });
         if cerrar {
@@ -397,26 +414,47 @@ impl OniriApp {
                     self.viewport.zoom = 1.0;
                     self.viewport.pan = egui::Vec2::ZERO;
                 }
+                if cmd_button(ui, ToolIcon::Local(Glyph::FlipH), self.viewport.flip_x, true, &self.tip("Voltear vista horizontal", Action::FlipH)).clicked() {
+                    self.viewport.flip_x = !self.viewport.flip_x;
+                }
+                cmd_separator(ui);
+                if cmd_button(ui, ToolIcon::Theme(Icon::Onion), self.doc.onion.enabled, true, &self.tip("Papel cebolla", Action::ToggleOnion)).clicked() {
+                    self.doc.onion.enabled = !self.doc.onion.enabled;
+                    self.doc.mark_all_dirty();
+                }
+                if cmd_button(ui, ToolIcon::Theme(Icon::Reference), self.doc.light_table_enabled, true, &self.tip("Mesa de luz", Action::ToggleLightTable)).clicked() {
+                    self.doc.lt_toggle();
+                }
                 cmd_separator(ui);
                 if cmd_button(ui, ToolIcon::Local(Glyph::Metrics), self.show_metrics, true, &self.tip("Métricas", Action::ToggleMetrics)).clicked() {
                     self.show_metrics = !self.show_metrics;
                 }
                 if self.ui.mcp.bridge.enabled {
-                    let lbl = if self.ui.mcp.bridge.paused { "IA (Pausa)" } else { "IA (MCP)" };
-                    if ui.small_button(egui::RichText::new(lbl).color(pal::ACCENT_LAVENDER())).clicked() {
+                    ui.add_space(4.0);
+                    let (lbl, col) = if self.ui.mcp.bridge.paused {
+                        ("IA en pausa", pal::HIGHLIGHT())
+                    } else {
+                        ("IA (MCP)", Color32::from_rgb(110, 210, 140))
+                    };
+                    if super::widgets::status_dot_pill(ui, lbl, col, true).on_hover_text("Abrir panel del puente IA (MCP)").clicked() {
                         self.ui.mcp.open = true;
                     }
                 }
                 if self.ui.updater.has_available_update() {
                     if let Some(v) = self.ui.updater.latest.as_ref().map(|r| r.version.clone()) {
-                        if ui.small_button(egui::RichText::new(format!("Actualización v{v}")).color(pal::HIGHLIGHT())).clicked() {
+                        ui.add_space(4.0);
+                        if super::widgets::status_dot_pill(ui, &format!("Actualización v{v}"), pal::HIGHLIGHT(), true)
+                            .on_hover_text("Abrir actualizador")
+                            .clicked()
+                        {
                             self.ui.updater.open = true;
                         }
                     }
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    // Zoom: el porcentaje abre la lista de pasos (derecha a izquierda: va primero).
-                    let zoom_text = egui::RichText::new(format!("{:.0}%", self.viewport.zoom * 100.0)).size(11.0).color(pal::TEXT_DIM());
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    // Zoom en píldora interactiva (derecha a izquierda: va primero).
+                    let zoom_text = egui::RichText::new(format!("{:.0}%", self.viewport.zoom * 100.0)).monospace().size(10.5).color(pal::TEXT());
                     ui.menu_button(zoom_text, |ui| {
                         if ui.button("Ajustar a pantalla").clicked() {
                             self.viewport_initialized = false;
@@ -432,47 +470,65 @@ impl OniriApp {
                             }
                         }
                     });
-                    ui.label(
-                        egui::RichText::new(format!("{}×{}  ·  {} fps  ·", self.doc.width, self.doc.height, self.fps))
-                            .size(11.0)
-                            .color(pal::TEXT_DIM()),
-                    );
+                    super::widgets::info_chip(ui, &format!("{} fps", self.fps), pal::TEXT_DIM());
+                    super::widgets::info_chip(ui, &format!("{}×{}", self.doc.width, self.doc.height), pal::TEXT_DIM());
                 });
             });
         });
     }
 
     pub(crate) fn status_bar(&mut self, ctx: &egui::Context) {
-        let frame = egui::Frame::new().fill(pal::BG_DEEP()).inner_margin(egui::Margin::symmetric(8, 0));
-        let h = (20.0 * self.bar_scale()).round();
+        let frame = egui::Frame::new()
+            .fill(pal::BG_DEEP())
+            .inner_margin(egui::Margin::symmetric(8, 0))
+            .stroke(egui::Stroke::new(1.0_f32, pal::BORDER().gamma_multiply(0.6)));
+        let h = (22.0 * self.bar_scale()).round();
         egui::TopBottomPanel::bottom("status_bar").exact_height(h).frame(frame).show(ctx, |ui| {
             ui.horizontal_centered(|ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
                 let (g, _) = ui.allocate_exact_size(vec2(12.0, 12.0), Sense::hover());
                 theme::paint_onigiri_with(ui.painter(), g, pal::TEXT_DIM(), 1.0);
                 ui.label(egui::RichText::new(&self.status_msg).size(10.5).color(pal::TEXT_DIM()));
                 if self.doc.editing_mask() {
-                    ui.label(egui::RichText::new("  ·  Editando máscara").size(10.5).strong().color(pal::ACCENT_LAVENDER()));
+                    super::widgets::pill_badge(ui, "MÁSCARA", pal::ACCENT_LAVENDER(), pal::ACTIVE_FILL());
+                }
+                if self.doc.active_is_vector() {
+                    super::widgets::pill_badge(ui, "VECTOR", Color32::from_rgb(100, 215, 225), pal::BG_INPUT());
+                }
+                if self.doc.camera.enabled && self.doc.camera.preview {
+                    super::widgets::pill_badge(ui, "CÁMARA", pal::HIGHLIGHT(), pal::BG_INPUT());
+                }
+                if self.transparent_ink {
+                    super::widgets::pill_badge(ui, "TRANSPARENTE", pal::DANGER(), pal::BG_INPUT());
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0;
                     let (lb, hb) = self.doc.memory_bytes();
                     let (cel_hot, cel_packed) = self.doc.cel_memory();
-                    let cels = if cel_packed > 0 {
-                        format!(" (cels {:.0} MB calientes + {:.0} MB comprimidos)", cel_hot as f32 / 1048576.0, cel_packed as f32 / 1048576.0)
+                    let mem = if cel_packed > 0 {
+                        format!(
+                            "capas {:.1} MB ({:.0}+{:.0}) · hist {:.1} MB · RAM {:.0} MB",
+                            lb as f32 / 1048576.0,
+                            cel_hot as f32 / 1048576.0,
+                            cel_packed as f32 / 1048576.0,
+                            hb as f32 / 1048576.0,
+                            self.metrics.ram_mb()
+                        )
                     } else {
-                        String::new()
-                    };
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "{}  ·  {:.0} px  ·  capas {:.1} MB{cels}  ·  historial {:.1} MB  ·  RAM {:.0} MB",
-                            self.brush_settings.preset.name(),
-                            self.brush_settings.size,
+                        format!(
+                            "capas {:.1} MB · hist {:.1} MB · RAM {:.0} MB",
                             lb as f32 / 1048576.0,
                             hb as f32 / 1048576.0,
                             self.metrics.ram_mb()
-                        ))
-                        .size(10.5)
-                        .color(pal::ACCENT_BLUE()),
+                        )
+                    };
+                    super::widgets::info_chip(ui, &mem, pal::ACCENT_BLUE());
+                    super::widgets::info_chip(
+                        ui,
+                        &format!("{:.0} px", self.brush_settings.size),
+                        pal::TEXT(),
                     );
+                    ui.label(egui::RichText::new(self.brush_settings.preset.name()).size(10.5).color(pal::TEXT_DIM()));
                 });
             });
         });

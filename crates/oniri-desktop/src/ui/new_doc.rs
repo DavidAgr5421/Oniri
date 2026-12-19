@@ -728,12 +728,16 @@ impl Dialog {
         let (w, h) = self.spec.canvas_px();
         let px = w as u64 * h as u64;
         let layer = px as f64 * 4.0 / 1048576.0;
-        ui.label(format!("Lienzo: {w} × {h} px  ({:.1} MP)", px as f64 / 1e6));
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(5.0, 4.0);
+            super::widgets::info_chip(ui, &format!("{w} × {h} px"), pal::TEXT());
+            super::widgets::info_chip(ui, &format!("{:.0} ppp", self.spec.dpi), pal::TEXT_DIM());
+            super::widgets::info_chip(ui, &format!("{:.1} MP", px as f64 / 1e6), pal::TEXT_DIM());
+            super::widgets::info_chip(ui, &format!("~{:.0} MB base", layer * 2.0), pal::ACCENT_BLUE());
+        });
         ui.label(
             egui::RichText::new(format!(
-                "Memoria base aprox. {:.0} MB (composición + textura en GPU). Cada capa o cel pintado por \
-                 completo suma hasta {layer:.0} MB, más el historial.",
-                layer * 2.0
+                "Composición + textura en GPU. Cada capa o cel pintado por completo suma hasta {layer:.0} MB, más el historial."
             ))
             .small()
             .color(pal::TEXT_DIM()),
@@ -810,7 +814,7 @@ impl OniriApp {
             d.summary(ui, &plan);
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                create = ui.add_enabled(plan.is_ok(), egui::Button::new("Crear")).clicked();
+                create = ui.add_enabled_ui(plan.is_ok(), |ui| super::widgets::primary_button(ui, "Crear")).inner.clicked();
                 cancel = ui.button("Cancelar").clicked();
             });
         });

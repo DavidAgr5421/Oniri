@@ -79,34 +79,62 @@ impl OniriApp {
     }
 
     pub(super) fn bone_properties(&mut self, ui: &mut Ui) {
-        if ui.button("Nuevo esqueleto").clicked() {
-            let n = self.doc.armatures.len() + 1;
-            self.doc.add_armature(format!("Esqueleto {n}"));
-            self.ui.bone.selected_bone = None;
-        }
         if self.doc.armatures.is_empty() {
-            widgets::hint(ui, "Crea un esqueleto y arrastra en el lienzo con «Añadir hueso» para armar tu rig 2D.");
+            widgets::card_frame(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    widgets::pill_badge(ui, "RIG 2D", pal::ACCENT_LAVENDER(), pal::BG_INPUT());
+                    ui.label(egui::RichText::new("Sin esqueletos").size(11.0).strong());
+                });
+                ui.add_space(4.0);
+                widgets::hint(ui, "Crea un esqueleto y arrastra en el lienzo con «Añadir hueso» para armar tu rig 2D.");
+                ui.add_space(6.0);
+                if widgets::primary_button(ui, "Nuevo esqueleto").clicked() {
+                    let n = self.doc.armatures.len() + 1;
+                    self.doc.add_armature(format!("Esqueleto {n}"));
+                    self.ui.bone.selected_bone = None;
+                }
+            });
             return;
         }
         let active_idx = self.doc.active_armature.unwrap_or(0).min(self.doc.armatures.len() - 1);
         self.doc.active_armature = Some(active_idx);
         let cur_name = self.doc.armatures[active_idx].name.clone();
-        widgets::select(ui, "Esqueleto", "arm_sel", &cur_name, |ui| {
-            for (i, a) in self.doc.armatures.iter().enumerate() {
-                ui.selectable_value(&mut self.doc.active_armature, Some(i), &a.name);
+        let bone_count = self.doc.armatures[active_idx].bones.len();
+        widgets::card_frame(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                widgets::pill_badge(ui, "RIG 2D", pal::ACCENT_LAVENDER(), pal::BG_INPUT());
+                ui.label(egui::RichText::new(format!("{bone_count} hueso(s)")).size(11.0).color(pal::TEXT()));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.small_button("+ Nuevo").clicked() {
+                        let n = self.doc.armatures.len() + 1;
+                        self.doc.add_armature(format!("Esqueleto {n}"));
+                        self.ui.bone.selected_bone = None;
+                    }
+                });
+            });
+            ui.add_space(4.0);
+            widgets::select(ui, "Esqueleto", "arm_sel", &cur_name, |ui| {
+                for (i, a) in self.doc.armatures.iter().enumerate() {
+                    ui.selectable_value(&mut self.doc.active_armature, Some(i), &a.name);
+                }
+            });
+            let mut vis = self.doc.armatures[active_idx].visible;
+            if widgets::check(ui, &mut vis, "Visible").changed() {
+                self.doc.mutate_armature(active_idx, |a| a.visible = vis);
+            }
+            if ui.small_button("Eliminar esqueleto").clicked() {
+                self.doc.delete_armature(active_idx);
+                self.ui.bone.selected_bone = None;
             }
         });
-        let mut vis = self.doc.armatures[active_idx].visible;
-        if widgets::check(ui, &mut vis, "Visible").changed() {
-            self.doc.mutate_armature(active_idx, |a| a.visible = vis);
-        }
-        if ui.button("Eliminar esqueleto").clicked() {
-            self.doc.delete_armature(active_idx);
-            self.ui.bone.selected_bone = None;
+        if self.doc.armatures.is_empty() {
             return;
         }
+        let active_idx = self.doc.active_armature.unwrap_or(0).min(self.doc.armatures.len() - 1);
 
-        widgets::separator(ui);
+        widgets::section(ui, "Cinemática y pose");
         match self.ui.bone.subtool {
             BoneSubtool::Pose => {
                 widgets::check(ui, &mut self.ui.bone.use_ik, "Usar IK al arrastrar punta");

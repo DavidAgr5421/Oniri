@@ -204,7 +204,7 @@ impl OniriApp {
             }
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                accept = ui.add_enabled(ok, egui::Button::new("Aceptar")).clicked();
+                accept = ui.add_enabled_ui(ok, |ui| super::widgets::primary_button(ui, "Aceptar")).inner.clicked();
                 cancel = ui.button("Cancelar").clicked();
             });
         });
@@ -270,7 +270,7 @@ impl OniriApp {
             }
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                accept = ui.add_enabled(ok, egui::Button::new("Aceptar")).clicked();
+                accept = ui.add_enabled_ui(ok, |ui| super::widgets::primary_button(ui, "Aceptar")).inner.clicked();
                 cancel = ui.button("Cancelar").clicked();
             });
         });

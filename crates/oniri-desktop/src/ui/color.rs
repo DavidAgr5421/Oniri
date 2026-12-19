@@ -410,6 +410,8 @@ fn circle_tab(cx: &mut Cx, ui: &mut egui::Ui) {
     let p = ui.painter();
     if let Some((_, t)) = &cx.st.ring_tex {
         p.image(t.id(), rect, uv, Color32::WHITE);
+        p.circle_stroke(center, r_out - 0.5, Stroke::new(1.0_f32, pal::BORDER().gamma_multiply(0.8)));
+        p.circle_stroke(center, r_in + 0.5, Stroke::new(1.0_f32, pal::BORDER().gamma_multiply(0.6)));
     }
     if let Some((_, t)) = &cx.st.sq_tex {
         p.image(t.id(), sq, uv, Color32::WHITE);
@@ -474,22 +476,18 @@ fn swatches_tab(cx: &mut Cx, ui: &mut egui::Ui) {
 }
 
 fn tab_row(st: &mut ColorUi, ui: &mut egui::Ui) {
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 2.0;
-        let w = (ui.available_width() - 4.0) / 3.0;
-        for (tab, name) in [(Tab::Circle, "Círculo"), (Tab::Rgb, "RGB"), (Tab::Swatches, "Muestras")] {
-            let active = st.tab == tab;
-            let color = if active { pal::HIGHLIGHT() } else { pal::TEXT_DIM() };
-            let btn = egui::Button::new(egui::RichText::new(name).size(10.5).color(color))
-                .fill(if active { pal::BG_WIDGET() } else { Color32::TRANSPARENT })
-                .stroke(Stroke::NONE)
-                .corner_radius(CornerRadius::same(4))
-                .min_size(Vec2::new(w, 20.0));
-            if ui.add(btn).clicked() {
-                st.tab = tab;
-            }
-        }
-    });
+    let idx = match st.tab {
+        Tab::Circle => 0,
+        Tab::Rgb => 1,
+        Tab::Swatches => 2,
+    };
+    if let Some(pick) = super::widgets::segmented_tabs(ui, &["Círculo", "RGB", "Muestras"], idx) {
+        st.tab = match pick {
+            0 => Tab::Circle,
+            1 => Tab::Rgb,
+            _ => Tab::Swatches,
+        };
+    }
 }
 
 /// Devuelve `true` si se pidió intercambiar colores (clic en el chip secundario).
@@ -538,12 +536,56 @@ fn chips_and_hex(cx: &mut Cx, secondary: [f32; 3], ui: &mut egui::Ui) -> bool {
             }
             cx.st.hex = to_hex(*cx.col);
         }
+        // Botón compacto para copiar el código hexadecimal.
+        if ui.small_button("Copiar").on_hover_text("Copiar código #HEX al portapapeles").clicked() {
+            ui.ctx().copy_text(to_hex(*cx.col));
+        }
     });
     swap
 }
 
+/// Tira de 7 tonos (3 sombras → color activo → 3 luces) estilo CSP/Procreate para sombreado rápido.
+fn value_strip(cx: &mut Cx, ui: &mut egui::Ui) {
+    let (h, s, v) = (cx.st.h, cx.st.s, cx.st.v);
+    let steps = [-0.42_f32, -0.28, -0.14, 0.0, 0.14, 0.28, 0.42];
+    let avail = ui.available_width().max(80.0);
+    let sw = ((avail - 2.0 * (steps.len() - 1) as f32) / steps.len() as f32).floor().max(12.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(2.0, 0.0);
+        for d in steps {
+            let nv = (v + d).clamp(0.04, 1.0);
+            let ns = if d < 0.0 { (s + (-d) * 0.25).clamp(0.0, 1.0) } else { (s - d * 0.35).clamp(0.0, 1.0) };
+            let col = if d == 0.0 { *cx.col } else { hsv_to_rgb(h, ns, nv) };
+            let (rect, resp) = ui.allocate_exact_size(Vec2::new(sw, 14.0), Sense::click());
+            let p = ui.painter();
+            p.rect_filled(rect, CornerRadius::same(2), c32(col));
+            let stroke = if d == 0.0 {
+                Stroke::new(1.5_f32, pal::TEXT())
+            } else if resp.hovered() {
+                Stroke::new(1.2_f32, pal::ACCENT_LAVENDER())
+            } else {
+                Stroke::new(0.8_f32, pal::BORDER().gamma_multiply(0.8))
+            };
+            p.rect_stroke(rect, CornerRadius::same(2), stroke, StrokeKind::Inside);
+            if resp.on_hover_text(to_hex(col)).clicked() && d != 0.0 {
+                cx.pick(col);
+            }
+        }
+    });
+}
+
 fn recents(cx: &mut Cx, ui: &mut egui::Ui) {
-    ui.label(egui::RichText::new("RECIENTES").size(10.0).color(pal::TEXT_DIM()).extra_letter_spacing(1.0));
+    ui.horizontal(|ui| {
+        ui.label(egui::RichText::new("RECIENTES").size(10.0).strong().color(pal::TEXT_DIM()).extra_letter_spacing(0.8));
+        if !cx.recent.is_empty() {
+            super::widgets::pill_badge(ui, &format!("{}", cx.recent.len()), pal::TEXT_DIM(), pal::BG_INPUT());
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.small_button("Limpiar").clicked() {
+                    cx.recent.clear();
+                }
+            });
+        }
+    });
     if cx.recent.is_empty() {
         ui.label(egui::RichText::new("Sin colores recientes").size(10.5).color(pal::TEXT_DIM()));
         return;
@@ -580,6 +622,7 @@ impl OniriApp {
             ui.add_space(BODY_MIN_H - used);
         }
         let swap = chips_and_hex(&mut cx, *secondary_color, ui);
+        value_strip(&mut cx, ui);
         recents(&mut cx, ui);
         if swap {
             cx.st.dirty = false;

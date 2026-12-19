@@ -111,31 +111,46 @@ impl OniriApp {
             .resizable(false)
             .default_width(390.0)
             .show(ctx, |ui| {
-                ui.label(egui::RichText::new(format!("Versión instalada: v{CURRENT_VERSION}")).strong());
-                if let Some(msg) = &self.ui.updater.status {
-                    ui.label(egui::RichText::new(msg).size(11.5).color(pal::ACCENT_LAVENDER()));
-                }
+                super::widgets::card_frame(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        super::widgets::pill_badge(ui, &format!("v{CURRENT_VERSION}"), pal::TEXT(), pal::BG_INPUT());
+                        if let Some(rel) = &self.ui.updater.latest {
+                            if is_newer(CURRENT_VERSION, &rel.version) {
+                                ui.label(egui::RichText::new("->").color(pal::TEXT_DIM()));
+                                super::widgets::pill_badge(ui, &format!("v{}", rel.version), pal::HIGHLIGHT(), pal::ACTIVE_FILL());
+                            }
+                        }
+                    });
+                    if let Some(msg) = &self.ui.updater.status {
+                        ui.add_space(4.0);
+                        ui.label(egui::RichText::new(msg).size(11.5).color(pal::ACCENT_LAVENDER()));
+                    }
+                });
+                ui.add_space(6.0);
 
                 if let Some(rel) = self.ui.updater.latest.clone() {
                     let newer = is_newer(CURRENT_VERSION, &rel.version);
-                    ui.separator();
                     ui.label(egui::RichText::new(format!("Última versión: {} ({})", rel.title, rel.tag)).strong());
                     if !rel.notes.is_empty() {
-                        egui::ScrollArea::vertical().id_salt("upd_notes").max_height(140.0).show(ui, |ui| {
-                            ui.label(egui::RichText::new(&rel.notes).size(11.0).color(pal::TEXT_DIM()));
+                        super::widgets::card_frame(ui, |ui| {
+                            egui::ScrollArea::vertical().id_salt("upd_notes").max_height(140.0).show(ui, |ui| {
+                                ui.label(egui::RichText::new(&rel.notes).size(11.0).color(pal::TEXT_DIM()));
+                            });
                         });
                     }
+                    ui.add_space(4.0);
                     ui.horizontal(|ui| {
                         if newer {
                             if let Some(dl_path) = self.ui.updater.downloaded_path.clone() {
-                                if ui.button("Ejecutar instalador").clicked() {
+                                if super::widgets::primary_button(ui, "Ejecutar instalador").clicked() {
                                     if let Err(e) = launch_installer(&dl_path) {
                                         self.ui.updater.status = Some(e);
                                     }
                                 }
                             } else if let (Some(name), Some(url)) = (rel.asset_name.clone(), rel.asset_url.clone()) {
                                 let label = if self.ui.updater.downloading { "Descargando…" } else { "Descargar instalador" };
-                                if ui.add_enabled(!self.ui.updater.downloading, egui::Button::new(label)).clicked() {
+                                if ui.add_enabled_ui(!self.ui.updater.downloading, |ui| super::widgets::primary_button(ui, label)).inner.clicked() {
                                     let (tx, rx) = mpsc::channel();
                                     self.ui.updater.rx = Some(rx);
                                     self.ui.updater.downloading = true;
