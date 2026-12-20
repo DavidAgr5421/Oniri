@@ -1346,11 +1346,27 @@ impl eframe::App for OniriApp {
         self.metrics.end_frame();
     }
 
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        pen::inject_raw_input(ctx, raw_input);
+    }
+
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        pen::shutdown();
         self.ui.tools.remember(&self.brush_settings);
         self.save_tool_memory();
         self.save_workspaces();
     }
+}
+
+/// Project file passed on the command line (file manager "open with", `.desktop` `%f`).
+/// Accepts a plain path or a `file://` URI; flags are ignored.
+fn startup_file(args: &[String]) -> Option<std::path::PathBuf> {
+    args.iter().skip(1).filter(|a| !a.starts_with('-')).find_map(|a| {
+        let raw = a.strip_prefix("file://").unwrap_or(a);
+        let p = std::path::PathBuf::from(raw);
+        let ext_ok = p.extension().and_then(|e| e.to_str()).is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "oniri" | "clip"));
+        (ext_ok && p.is_file()).then_some(p)
+    })
 }
 
 /// `--import-clip <archivo.clip> [salida.json]`: importa sin abrir ventana y escribe el informe
@@ -1465,13 +1481,18 @@ fn main() -> eframe::Result<()> {
         stroke_open: false,
         shot_requested_at: None,
     });
-    // Backend gráfico: GL por defecto (≈150 MB en reposo frente a ≈350 MB de Vulkan/DX12,
-    // y >250 FPS). Se puede forzar con `--gpu dx12|vulkan|gl` o la variable WGPU_BACKEND.
+    // Backend gráfico: Vulkan en Linux (el backend EGL de wgpu-hal 24 bloquea `eglSwapBuffers`
+    // sin timeout cuando el compositor Wayland deja de enviar callbacks de frame en otro
+    // escritorio, lo que provoca el aviso "is not responding") y GL en el resto de plataformas.
+    // Se puede forzar con `--gpu vulkan|gl|dx12` o la variable WGPU_BACKEND.
     if let Some(i) = args.iter().position(|a| a == "--gpu") {
         if let Some(b) = args.get(i + 1) {
             std::env::set_var("WGPU_BACKEND", b);
         }
     } else if std::env::var_os("WGPU_BACKEND").is_none() {
+        #[cfg(target_os = "linux")]
+        std::env::set_var("WGPU_BACKEND", "vulkan");
+        #[cfg(not(target_os = "linux"))]
         std::env::set_var("WGPU_BACKEND", "gl");
     }
     let uncapped = bench.is_some() || args.iter().any(|a| a == "--no-vsync");
@@ -1480,6 +1501,8 @@ fn main() -> eframe::Result<()> {
     let appearance = if bench.is_some() { appearance::Appearance::default() } else { appearance::Appearance::load() };
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("Oniri")
+        // Wayland app_id / X11 WM_CLASS: lets the desktop match the window to oniri.desktop.
+        .with_app_id("oniri")
         // Barra de título integrada: la ventana nace sin la barra del sistema.
         .with_decorations(!(appearance.layout.custom_title_bar && bench.is_none()))
         .with_icon(Arc::new(theme::onigiri_icon(64)))
@@ -1502,6 +1525,7 @@ fn main() -> eframe::Result<()> {
     // El benchmark usa los ajustes de fábrica, como la apariencia.
     let pen_settings = if bench.is_some() { pen::PenSettings::default() } else { pen::PenSettings::load() };
     let controls = if bench.is_some() { shortcuts::Controls::default() } else { shortcuts::Controls::load() };
+    let open_file = if bench.is_some() { None } else { startup_file(&args) };
 
     eframe::run_native(
         "Oniri",
@@ -1512,11 +1536,15 @@ fn main() -> eframe::Result<()> {
             app.pen_settings = pen_settings;
             app.controls = controls;
             if app.bench.is_none() {
+                pen::start(cc);
                 app.load_tool_memory(ui::ToolMemory::default_path());
                 app.load_workspaces(workspace::profiles::Workspaces::config_path());
                 app.load_anim_prefs(document::AnimPrefs::default_path());
                 app.init_welcome();
                 app.init_updater(updater::UpdaterPrefs::default_path());
+                if let Some(p) = open_file {
+                    app.io_open_path(p);
+                }
             }
             if let Some(e) = font_err {
                 app.status_msg = e;
@@ -1529,6 +1557,22 @@ fn main() -> eframe::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn startup_file_accepts_paths_and_uris_and_skips_flags() {
+        let dir = std::env::temp_dir().join(format!("oniri_startup_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("a.oniri");
+        std::fs::write(&p, b"x").unwrap();
+        let s = |v: &str| v.to_string();
+        let exe = s("oniri");
+        assert_eq!(startup_file(&[exe.clone(), p.to_string_lossy().into()]), Some(p.clone()));
+        assert_eq!(startup_file(&[exe.clone(), format!("file://{}", p.display())]), Some(p.clone()));
+        assert_eq!(startup_file(&[exe.clone(), s("--gpu"), p.to_string_lossy().into()]), Some(p.clone()));
+        assert_eq!(startup_file(&[exe.clone(), s("missing.oniri")]), None);
+        assert_eq!(startup_file(&[exe, s("notes.txt")]), None);
+        std::fs::remove_dir_all(&dir).ok();
+    }
 
     #[test]
     fn stroke_erase_truth_table() {

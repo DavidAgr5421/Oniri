@@ -25,6 +25,8 @@ use std::path::Path;
 
 #[cfg(windows)]
 mod win;
+#[cfg(target_os = "linux")]
+mod wayland;
 
 /// Capacidad fija del búfer de muestras (más de 2 s de un lápiz a 240 Hz).
 pub const CAPACITY: usize = 512;
@@ -135,7 +137,7 @@ thread_local! {
     static QUEUE: RefCell<Ring> = RefCell::new(Ring::new());
 }
 
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
 fn push(e: PenEntry) {
     QUEUE.with(|q| {
         if let Ok(mut q) = q.try_borrow_mut() {
@@ -150,6 +152,28 @@ pub fn install(options: &mut eframe::NativeOptions) {
     win::install(options);
     #[cfg(not(windows))]
     let _ = options;
+}
+
+/// Arranca el lector nativo de tableta una vez creada la ventana (Wayland `zwp_tablet_v2` en Linux).
+pub fn start(cc: &eframe::CreationContext) {
+    #[cfg(target_os = "linux")]
+    wayland::start(cc);
+    #[cfg(not(target_os = "linux"))]
+    let _ = cc;
+}
+
+/// Detiene el lector nativo de tableta antes de cerrar la ventana.
+pub fn shutdown() {
+    #[cfg(target_os = "linux")]
+    wayland::shutdown();
+}
+
+/// Inyecta las muestras nativas del lápiz en `egui::RawInput` antes de procesar el frame.
+pub fn inject_raw_input(ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+    #[cfg(target_os = "linux")]
+    wayland::inject_raw_input(ctx, raw_input);
+    #[cfg(not(target_os = "linux"))]
+    let _ = (ctx, raw_input);
 }
 
 /// Mueve las muestras pendientes (orden cronológico) al final de `out`. Llamar desde el hilo de

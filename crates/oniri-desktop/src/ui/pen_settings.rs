@@ -346,8 +346,10 @@ impl OniriApp {
         if sample.is_none() {
             if cfg!(windows) {
                 note(ui, "Acerca el lápiz a la tableta (con Windows Ink activado en su controlador). Con ratón la presión es siempre del 100 % y la curva no le afecta.");
+            } else if cfg!(target_os = "linux") {
+                note(ui, "Acerca el lápiz a la tableta (Wayland tablet-v2). Con ratón la presión es siempre del 100 % y la curva no le afecta.");
             } else {
-                note(ui, "La lectura completa del lápiz solo está disponible en Windows. Con ratón la presión es siempre del 100 %.");
+                note(ui, "La lectura completa del lápiz no está disponible en esta plataforma. Con ratón la presión es siempre del 100 %.");
             }
         }
         let value_color = |c: egui::Color32| if fresh { c } else { pal::TEXT_DIM().gamma_multiply(0.6) };

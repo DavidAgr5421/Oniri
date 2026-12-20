@@ -121,7 +121,7 @@ impl OniriApp {
     }
 
     /// Abre un `.oniri` o lanza la importación de un `.clip` desde una ruta dada.
-    pub(super) fn io_open_path(&mut self, path: PathBuf) {
+    pub(crate) fn io_open_path(&mut self, path: PathBuf) {
         if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("clip")) {
             self.io_open_clip(Some(path));
             return;

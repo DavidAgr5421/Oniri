@@ -361,7 +361,9 @@ impl OniriApp {
                 self.ui.select.segs = self.doc.selection_outline();
                 self.ui.select.segs_rev = Some(rev);
             }
-            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            if ctx.input(|i| i.focused) {
+                ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            }
             let segs = std::mem::take(&mut self.ui.select.segs);
             let n = segs.len() / 4;
             if n > 200_000 {
