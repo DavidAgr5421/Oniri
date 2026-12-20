@@ -1,4 +1,4 @@
-name: Release Oniri (Windows)
+name: Release Oniri
 
 on:
   push:
@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Versión a publicar (ej. 0.2.0)'
+        description: 'Versión a publicar (ej. 0.1.0)'
         required: true
         type: string
 
@@ -15,29 +15,38 @@ permissions:
   contents: write
 
 jobs:
+  resolve-version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+      tag: ${{ steps.ver.outputs.tag }}
+    steps:
+      - name: Resolve version
+        id: ver
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            v="${{ inputs.version }}"
+          else
+            v="${{ github.ref_name }}"
+          fi
+          v="${v#v}"
+          v="${v#V}"
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          echo "tag=v$v" >> "$GITHUB_OUTPUT"
+          echo "Building Oniri version $v"
+
   build-windows:
+    needs: resolve-version
     runs-on: windows-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Resolve version
-        id: ver
-        shell: pwsh
-        run: |
-          if ("${{ github.event_name }}" -eq "workflow_dispatch") {
-            $v = "${{ inputs.version }}".TrimStart('v', 'V')
-          } else {
-            $v = "${{ github.ref_name }}".TrimStart('v', 'V')
-          }
-          "version=$v" >> $env:GITHUB_OUTPUT
-          "tag=v$v" >> $env:GITHUB_OUTPUT
-          Write-Host "Building Oniri version $v"
-
       - name: Sync Cargo.toml version
         shell: pwsh
         run: |
-          $v = "${{ steps.ver.outputs.version }}"
+          $v = "${{ needs.resolve-version.outputs.version }}"
           $toml = "crates/oniri-desktop/Cargo.toml"
           $content = Get-Content $toml -Raw
           $updated = $content -replace '(?m)^version\s*=\s*"[^"]+"', "version = `"$v`""
@@ -65,7 +74,7 @@ jobs:
       - name: Package portable ZIP and installer
         shell: pwsh
         run: |
-          $v = "${{ steps.ver.outputs.version }}"
+          $v = "${{ needs.resolve-version.outputs.version }}"
           New-Item -ItemType Directory -Force -Path "release-artifacts" | Out-Null
 
           $stage = "release-artifacts/portable"
@@ -80,19 +89,85 @@ jobs:
           & $iscc "/DAppVersion=$v" "installer\oniri.iss"
           Copy-Item "installer/Output/Oniri-Setup-$v.exe" "release-artifacts/" -Force
 
-          $sums = Get-ChildItem "release-artifacts" -File | Sort-Object Name | ForEach-Object {
-            $h = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower()
-            "$h  $($_.Name)"
-          }
-          $sums | Set-Content "release-artifacts/SHA256SUMS.txt"
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-windows
+          path: |
+            release-artifacts/Oniri-Setup-${{ needs.resolve-version.outputs.version }}.exe
+            release-artifacts/Oniri-${{ needs.resolve-version.outputs.version }}-windows-x64-portable.zip
+          if-no-files-found: error
+
+  build-linux:
+    needs: resolve-version
+    # Build on Ubuntu 22.04 so the binary targets GLIBC_2.35 and runs across Ubuntu 22.04+,
+    # Debian 12+, Linux Mint, Fedora, Arch, and other modern x86_64 distributions.
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Sync Cargo.toml version
+        shell: bash
+        run: |
+          v="${{ needs.resolve-version.outputs.version }}"
+          sed -i "s/^version = \"[^\"]*\"/version = \"$v\"/" crates/oniri-desktop/Cargo.toml
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential pkg-config \
+            libgtk-3-dev libglib2.0-dev \
+            libx11-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
+            libvulkan-dev
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run workspace tests
+        run: cargo test --workspace
+
+      - name: Build and package Linux tarball
+        run: bash scripts/build-release-linux.sh --version "${{ needs.resolve-version.outputs.version }}" --skip-tests
+
+      - name: Report shared library and glibc requirements
+        run: |
+          ldd target/release/oniri-desktop
+          objdump -p target/release/oniri-desktop | grep -E 'GLIBC_|GLIBCXX_' | sort -u || true
+
+      - name: Upload Linux artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-linux
+          path: release-artifacts/Oniri-${{ needs.resolve-version.outputs.version }}-linux-x64.tar.gz
+          if-no-files-found: error
+
+  publish-release:
+    needs: [resolve-version, build-windows, build-linux]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-artifacts
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd release-artifacts
+          ls -lh
+          sha256sum Oniri-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ steps.ver.outputs.tag }}
-          name: Oniri ${{ steps.ver.outputs.tag }}
+          tag_name: ${{ needs.resolve-version.outputs.tag }}
+          name: Oniri ${{ needs.resolve-version.outputs.tag }}
           generate_release_notes: true
-          files: |
-            release-artifacts/Oniri-Setup-${{ steps.ver.outputs.version }}.exe
-            release-artifacts/Oniri-${{ steps.ver.outputs.version }}-windows-x64-portable.zip
-            release-artifacts/SHA256SUMS.txt
+          files: release-artifacts/*

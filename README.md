@@ -68,9 +68,25 @@ Los artefactos se generan en `release-artifacts/` (junto con `SHA256SUMS.txt`).
 
 ## Instalación en Linux
 
-Actualmente no se publican binarios precompilados para Linux; la instalación se realiza compilando desde el código fuente.
+### Opción 1: Descargar una versión compilada (recomendado)
 
-### Requisitos del sistema
+Visita [GitHub Releases](https://github.com/DavidAgr5421/Oniri/releases) y descarga `Oniri-<versión>-linux-x64.tar.gz` (compilado en Ubuntu 22.04 para compatibilidad con `glibc >= 2.35` en Ubuntu, Debian 12+, Linux Mint, Fedora, Arch y derivadas):
+
+```bash
+tar -xzf Oniri-<versión>-linux-x64.tar.gz
+cd Oniri-<versión>-linux-x64
+./install.sh     # instala en ~/.local/bin/oniri, registra el menú y archivos .oniri
+```
+
+También puedes ejecutar `./oniri` directamente sin instalar. Para desinstalar: `./uninstall.sh`.
+
+#### Dependencias de ejecución
+
+Oniri usa **Vulkan** por defecto en Linux (con soporte opcional para OpenGL vía `--gpu gl`). Asegúrate de tener instalado el controlador Vulkan de tu GPU (por ejemplo `mesa-vulkan-drivers` en Debian/Ubuntu/Fedora o `vulkan-intel` / `vulkan-radeon` en Arch).
+
+### Opción 2: Compilar desde el código fuente
+
+#### Requisitos del sistema
 
 1. Instala [Rust](https://rustup.rs/):
 
@@ -112,34 +128,24 @@ Actualmente no se publican binarios precompilados para Linux; la instalación se
        vulkan-icd-loader vulkan-headers
      ```
 
-### Compilar y ejecutar
+#### Compilar e instalar
 
 ```bash
 git clone https://github.com/DavidAgr5421/Oniri.git
 cd Oniri
 cargo build --release -p oniri-desktop
-./target/release/oniri-desktop
+./packaging/linux/install.sh
 ```
 
-### Instalación local opcional (menú de aplicaciones)
+Para generar el paquete portátil `.tar.gz` en `release-artifacts/` (junto con `SHA256SUMS.txt`):
 
 ```bash
-install -Dm755 target/release/oniri-desktop ~/.local/bin/oniri
-mkdir -p ~/.local/share/applications
-cat > ~/.local/share/applications/oniri.desktop <<'EOF'
-[Desktop Entry]
-Type=Application
-Name=Oniri Studio
-Comment=Estudio nativo de ilustración y animación 2D
-Exec=oniri
-Terminal=false
-Categories=Graphics;2DGraphics;
-EOF
+./scripts/build-release-linux.sh
 ```
 
 ### Notas de compatibilidad en Linux
 
-El núcleo del estudio (lienzo GPU, pinceles, vectores, huesos, línea de tiempo, `.oniri` e importación `.clip`) es multiplataforma. Algunas integraciones específicas de sistema operativo están actualmente implementadas solo para Windows:
+El núcleo del estudio (lienzo GPU con Vulkan por defecto, pinceles, vectores, huesos, línea de tiempo, `.oniri`, apertura de archivos por CLI/asociación MIME e importación `.clip`) es multiplataforma. En Wayland se incluye soporte nativo de tableta vía `zwp_tablet_v2` (presión, inclinación, rotación, borrador, hover y botones laterales). Algunas integraciones específicas siguen implementadas solo para Windows:
 
 - Presión/inclinación de tableta vía Windows Ink / WinTab.
 - Comprobador y descargador de actualizaciones integrado (WinHTTP).

@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
+  <mime-type type="application/x-oniri">
+    <comment>Oniri project</comment>
+    <comment xml:lang="es">Proyecto de Oniri</comment>
+    <!-- .oniri files are ZIP archives; the glob has priority over the generic zip match. -->
+    <sub-class-of type="application/zip"/>
+    <icon name="application-x-oniri"/>
+    <glob pattern="*.oniri" weight="80"/>
+  </mime-type>
+</mime-info>

@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Oniri Studio
+Comment=Native 2D illustration and animation studio
+Exec=oniri %f
+Icon=oniri
+Terminal=false
+Categories=Graphics;2DGraphics;RasterGraphics;
+MimeType=application/x-oniri;
+StartupWMClass=oniri
