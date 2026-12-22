@@ -17,6 +17,7 @@ fn menu_item(ui: &mut egui::Ui, label: &str, shortcut: &str, enabled: bool) -> e
 pub(crate) enum PasteTarget {
     Auto,
     NewLayer,
+    CurrentCel,
     NewCel,
 }
 
@@ -91,8 +92,41 @@ impl OniriApp {
         self.edit_paste_with(PasteTarget::NewLayer);
     }
 
+    pub(crate) fn edit_paste_into_cel(&mut self) {
+        self.edit_paste_with(PasteTarget::CurrentCel);
+    }
+
     pub(crate) fn edit_paste_new_cel(&mut self) {
         self.edit_paste_with(PasteTarget::NewCel);
+    }
+
+    pub(crate) fn import_image_into_cel(&mut self, new_cel: bool) {
+        if !self.doc.active_layer().is_some_and(|l| l.animated && !l.vector && !l.folder) {
+            self.status_msg = "Selecciona una capa de animación raster".into();
+            return;
+        }
+        let Some(path) = rfd::FileDialog::new().add_filter("Imágenes", &["png", "jpg", "jpeg"]).pick_file() else {
+            return;
+        };
+        let img = match image::open(&path) {
+            Ok(i) => i,
+            Err(e) => {
+                self.status_msg = format!("Error al abrir la imagen: {e}");
+                return;
+            }
+        };
+        let rgba = img.to_rgba8();
+        let (w, h) = (rgba.width(), rgba.height());
+        if self.doc.is_transforming() {
+            self.tf_commit();
+        }
+        match self.doc.place_image_into_cel(rgba.into_raw(), w, h, new_cel) {
+            Ok(()) => {
+                self.begin_gizmo_with(XForm::default());
+                self.status_msg = "Imagen colocada en cel: ajústala y pulsa Enter".into();
+            }
+            Err(e) => self.status_msg = e.into(),
+        }
     }
 
     pub(crate) fn edit_paste_with(&mut self, target: PasteTarget) {
@@ -110,11 +144,12 @@ impl OniriApp {
         let to_anim = match target {
             PasteTarget::Auto => self.doc.active_layer().is_some_and(|l| l.animated && !l.vector && !l.folder),
             PasteTarget::NewLayer => false,
-            PasteTarget::NewCel => true,
+            PasteTarget::CurrentCel | PasteTarget::NewCel => true,
         };
         let res = match target {
             PasteTarget::Auto => self.doc.paste(),
             PasteTarget::NewLayer => self.doc.paste_as_new_layer(),
+            PasteTarget::CurrentCel => self.doc.paste_into_current_cel(),
             PasteTarget::NewCel => self.doc.paste_into_new_cel(),
         };
         match res {
@@ -180,13 +215,17 @@ impl OniriApp {
             self.edit_paste();
             ui.close_menu();
         }
-        if menu_item(ui, "Pegar como capa nueva", "", true).clicked() {
-            self.edit_paste_as_layer();
+        let anim_raster = self.doc.active_layer().is_some_and(|l| l.animated && !l.vector && !l.folder);
+        if menu_item(ui, "Pegar imagen en este cel", "", anim_raster).clicked() {
+            self.edit_paste_into_cel();
             ui.close_menu();
         }
-        let anim_raster = self.doc.active_layer().is_some_and(|l| l.animated && !l.vector && !l.folder);
-        if menu_item(ui, "Pegar en cel nuevo", "", anim_raster).clicked() {
+        if menu_item(ui, "Pegar imagen en cel nuevo", "", anim_raster).clicked() {
             self.edit_paste_new_cel();
+            ui.close_menu();
+        }
+        if menu_item(ui, "Pegar como capa nueva", "", true).clicked() {
+            self.edit_paste_as_layer();
             ui.close_menu();
         }
         ui.separator();

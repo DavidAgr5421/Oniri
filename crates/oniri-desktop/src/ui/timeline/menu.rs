@@ -21,6 +21,9 @@ enum Act {
     /// Interpolación vectorial del tramo actual y horneado a cel real.
     VecTween(Option<crate::document::Ease>),
     VecBake,
+    PasteImage,
+    PasteImageNewCel,
+    ImportImage,
 }
 
 impl OniriApp {
@@ -165,6 +168,7 @@ impl OniriApp {
         // Fin del bloque tal como se ve (un tramo abierto llega al menos hasta el frame pulsado).
         let end = span.map(|s| super::block_end(s, playback_end.max(frame)));
         let cels = layer.cel_list();
+        let is_vec = layer.vector;
         let is_vec_anim = layer.vector && layer.animated;
         let has_vec_tween = layer.vector_tween_at(frame).is_some();
         let cur_tween_ease = span.and_then(|s| layer.vector_tween.get(&s.start).copied());
@@ -199,6 +203,18 @@ impl OniriApp {
         }
         if ui.add_enabled(span.is_some(), egui::Button::new("Duplicar cel")).clicked() {
             act = Some(Act::Dup);
+        }
+        if !is_vec {
+            ui.separator();
+            if ui.button("Pegar imagen en este cel").clicked() {
+                act = Some(Act::PasteImage);
+            }
+            if ui.button("Pegar imagen en cel nuevo").clicked() {
+                act = Some(Act::PasteImageNewCel);
+            }
+            if ui.button("Importar imagen en este cel…").clicked() {
+                act = Some(Act::ImportImage);
+            }
         }
         ui.separator();
         ui.add_enabled_ui(!cels.is_empty(), |ui| {
@@ -268,6 +284,27 @@ impl OniriApp {
         match act {
             Act::AddLight(c) => return self.add_cel_to_light_table(idx, c),
             Act::RegisterOnion => return self.register_onion_in_light_table(idx),
+            Act::PasteImage => {
+                self.doc.active = idx;
+                self.doc.edit_mask = false;
+                self.set_frame(frame);
+                self.edit_paste_into_cel();
+                return;
+            }
+            Act::PasteImageNewCel => {
+                self.doc.active = idx;
+                self.doc.edit_mask = false;
+                self.set_frame(frame);
+                self.edit_paste_new_cel();
+                return;
+            }
+            Act::ImportImage => {
+                self.doc.active = idx;
+                self.doc.edit_mask = false;
+                self.set_frame(frame);
+                self.import_image_into_cel(false);
+                return;
+            }
             _ => {}
         }
         self.doc.active = idx;
@@ -288,7 +325,7 @@ impl OniriApp {
             Act::Delete(c) => self.doc.anim_delete_cel(c),
             Act::VecTween(ease) => span.map_or(Ok(()), |s| self.doc.set_vector_tween(idx, s.start, ease)),
             Act::VecBake => self.doc.bake_vector_inbetween(idx, frame).map(|_| ()),
-            Act::AddLight(_) | Act::RegisterOnion => Ok(()),
+            Act::AddLight(_) | Act::RegisterOnion | Act::PasteImage | Act::PasteImageNewCel | Act::ImportImage => Ok(()),
         };
         if let Err(m) = res {
             self.status_msg = m.to_string();

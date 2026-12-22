@@ -84,6 +84,7 @@ enum Act {
     CelRename(usize, u32, String),
     PasteToCel(usize),
     PasteNewCel(usize),
+    ImportImageToCel(usize),
     SetMotionParent(u32, Option<u32>),
 }
 
@@ -921,6 +922,10 @@ impl OniriApp {
                             acts.push(Act::PasteNewCel(i));
                             ui.close_menu();
                         }
+                        if ui.button("Importar imagen en este cel…").clicked() {
+                            acts.push(Act::ImportImageToCel(i));
+                            ui.close_menu();
+                        }
                     }
                     ui.separator();
                     ui.menu_button("Color de capa", |ui| {
@@ -1038,12 +1043,25 @@ impl OniriApp {
                             }
                             if !l.vector {
                                 if ui.button("Pegar imagen en este cel").clicked() {
-                                    acts.push(Act::SelectGoto(i, first));
+                                    if first.is_some() {
+                                        acts.push(Act::SelectGoto(i, first));
+                                    } else {
+                                        acts.push(Act::CelExpose(i, cid));
+                                    }
                                     acts.push(Act::PasteToCel(i));
                                     ui.close_menu();
                                 }
                                 if ui.button("Pegar imagen en cel nuevo").clicked() {
                                     acts.push(Act::PasteNewCel(i));
+                                    ui.close_menu();
+                                }
+                                if ui.button("Importar imagen en este cel…").clicked() {
+                                    if first.is_some() {
+                                        acts.push(Act::SelectGoto(i, first));
+                                    } else {
+                                        acts.push(Act::CelExpose(i, cid));
+                                    }
+                                    acts.push(Act::ImportImageToCel(i));
                                     ui.close_menu();
                                 }
                             }
@@ -1310,7 +1328,7 @@ impl OniriApp {
                     if i < self.doc.layers.len() {
                         self.doc.active = i;
                         self.doc.edit_mask = false;
-                        self.edit_paste();
+                        self.edit_paste_into_cel();
                         dirty = true;
                     }
                 }
@@ -1319,6 +1337,14 @@ impl OniriApp {
                         self.doc.active = i;
                         self.doc.edit_mask = false;
                         self.edit_paste_new_cel();
+                        dirty = true;
+                    }
+                }
+                Act::ImportImageToCel(i) => {
+                    if i < self.doc.layers.len() {
+                        self.doc.active = i;
+                        self.doc.edit_mask = false;
+                        self.import_image_into_cel(false);
                         dirty = true;
                     }
                 }

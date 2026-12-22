@@ -162,9 +162,27 @@ impl Document {
         }
     }
 
+    /// Pega el portapapeles en el cel actual de la carpeta de animación raster activa (o crea uno
+    /// si el frame está vacío).
+    pub fn paste_into_current_cel(&mut self) -> Result<(), &'static str> {
+        self.paste_into_animation(false)
+    }
+
     /// Pega el portapapeles creando siempre un cel nuevo en la carpeta de animación raster activa.
     pub fn paste_into_new_cel(&mut self) -> Result<(), &'static str> {
         self.paste_into_animation(true)
+    }
+
+    /// Coloca una imagen RGBA (p. ej. importada desde archivo) centrada en el cel activo (o en uno
+    /// nuevo si `force_new_cel` es `true`) sin modificar el portapapeles interno.
+    pub fn place_image_into_cel(&mut self, rgba: Vec<u8>, w: u32, h: u32, force_new_cel: bool) -> Result<(), &'static str> {
+        if w == 0 || h == 0 || rgba.len() != (w * h * 4) as usize {
+            return Err("Imagen inválida");
+        }
+        let ox = ((self.width as f32 - w as f32) * 0.5).floor();
+        let oy = ((self.height as f32 - h as f32) * 0.5).floor();
+        let clip = Floating { rgba, w, h, origin: [ox, oy], rev: self.revision };
+        self.place_floating_into_animation(clip, force_new_cel)
     }
 
     fn paste_into_animation(&mut self, force_new_cel: bool) -> Result<(), &'static str> {
@@ -172,6 +190,13 @@ impl Document {
             return Err("Hay una operación en curso");
         }
         let clip = self.clipboard.clone().ok_or("El portapapeles está vacío")?;
+        self.place_floating_into_animation(clip, force_new_cel)
+    }
+
+    fn place_floating_into_animation(&mut self, clip: Floating, force_new_cel: bool) -> Result<(), &'static str> {
+        if self.floating.is_some() || self.stroke.is_some() {
+            return Err("Hay una operación en curso");
+        }
         let (dw, dh) = (self.width, self.height);
         let (ox, oy) = (clip.origin[0].round() as i64, clip.origin[1].round() as i64);
         let region = [
@@ -184,7 +209,7 @@ impl Document {
             return Err("El contenido queda fuera del lienzo");
         }
         if !clip.rgba.chunks_exact(4).any(|p| p[3] > 0) {
-            return Err("El portapapeles no tiene píxeles visibles");
+            return Err("La imagen no tiene píxeles visibles");
         }
         if !self.layers.get(self.active).is_some_and(|l| l.animated && !l.vector && !l.folder) {
             return Err("La capa activa no es una carpeta de animación raster");
@@ -797,5 +822,41 @@ mod tests {
         assert!(d.layers[2].visible == false && d.layers[1].visible);
         d.show_only_active();
         assert!(d.layers.iter().all(|l| l.visible));
+    }
+
+    #[test]
+    fn paste_into_current_cel_requires_raster_animation_layer() {
+        let mut d = Document::new(64, 64);
+        let img = vec![255u8; 4 * 4 * 4];
+        d.set_clipboard_image(img, 4, 4);
+        // Capa estática normal: debe rechazar.
+        d.add_layer(false);
+        assert!(d.paste_into_current_cel().is_err());
+        // Capa vectorial animada: debe rechazar.
+        d.add_vector_layer("VecAnim", true);
+        assert!(d.paste_into_current_cel().is_err());
+        // Capa de animación raster: debe aceptar y dejar flotando.
+        d.add_layer(true);
+        d.paste_into_current_cel().unwrap();
+        assert!(d.is_transforming());
+        d.commit_transform(XForm::default(), ResampleMode::Nearest);
+        assert_eq!(px(&d, 32, 32), [255, 255, 255, 255]);
+    }
+
+    #[test]
+    fn place_image_into_cel_places_without_overwriting_clipboard() {
+        let mut d = Document::new(64, 64);
+        let orig_clip = vec![10, 20, 30, 255].repeat(4);
+        d.set_clipboard_image(orig_clip.clone(), 2, 2);
+        d.add_layer(true);
+        let img = vec![255, 0, 128, 255].repeat(16);
+        d.place_image_into_cel(img, 4, 4, false).unwrap();
+        assert!(d.is_transforming());
+        d.commit_transform(XForm::default(), ResampleMode::Nearest);
+        assert_eq!(px(&d, 32, 32), [255, 0, 128, 255]);
+        let clip_after = d.clipboard_image().unwrap();
+        assert_eq!(clip_after.w, 2);
+        assert_eq!(clip_after.h, 2);
+        assert_eq!(clip_after.rgba, orig_clip);
     }
 }

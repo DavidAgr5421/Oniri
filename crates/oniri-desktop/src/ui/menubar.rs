@@ -174,6 +174,11 @@ impl OniriApp {
                 }
                 ui.close_menu();
             }
+            let anim_raster = self.doc.active_layer().is_some_and(|l| l.animated && !l.vector && !l.folder);
+            if menu_item(ui, "Importar imagen en cel actual…", "", anim_raster).clicked() {
+                self.import_image_into_cel(false);
+                ui.close_menu();
+            }
             if menu_item(ui, "Exportar frame como PNG…", "", true).clicked() {
                 if let Some(path) = rfd::FileDialog::new()
                     .add_filter("PNG", &["png"])
