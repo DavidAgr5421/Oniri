@@ -100,7 +100,7 @@ pub(crate) struct PendingCel {
 
 impl Layer {
     /// Crea el cel automático en `frame` (vacío, o copia de `copy_of`).
-    fn add_pending_cel(&mut self, frame: i32, w: u32, h: u32, copy_of: Option<u32>, length: CelLength) -> PendingCel {
+    pub(super) fn add_pending_cel(&mut self, frame: i32, w: u32, h: u32, copy_of: Option<u32>, length: CelLength) -> PendingCel {
         let (next_cel, exposure) = (self.next_cel, self.exposure.clone());
         let copy = copy_of.and_then(|c| self.cels.get(&c)).map(|c| c.to_hot().into_owned());
         let copy_vec = copy_of.and_then(|c| self.cels.get(&c)).and_then(|c| c.vector().cloned());

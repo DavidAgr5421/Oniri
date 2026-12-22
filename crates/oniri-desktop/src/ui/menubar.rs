@@ -114,12 +114,19 @@ impl OniriApp {
                     ui.add_space(8.0);
                     ui.label(egui::RichText::new("Oniri Studio").size(20.0).strong().color(pal::ACCENT_LAVENDER()));
                     ui.add_space(2.0);
-                    super::widgets::pill_badge(
-                        ui,
-                        &format!("v{}", env!("CARGO_PKG_VERSION")),
-                        pal::ACCENT_LAVENDER(),
-                        pal::ACTIVE_FILL(),
-                    );
+                    ui.horizontal(|ui| {
+                        let pad = if crate::updater::is_dev_build() { 10.0 } else { 34.0 };
+                        ui.add_space(pad);
+                        super::widgets::pill_badge(
+                            ui,
+                            &crate::updater::display_version(),
+                            pal::ACCENT_LAVENDER(),
+                            pal::ACTIVE_FILL(),
+                        );
+                        if crate::updater::is_dev_build() {
+                            super::widgets::pill_badge(ui, "DEV", pal::HIGHLIGHT(), pal::BG_INPUT());
+                        }
+                    });
                     ui.add_space(6.0);
                     ui.label(egui::RichText::new("Estudio nativo de ilustración y animación 2D").size(12.0).color(pal::TEXT_DIM()));
                     ui.add_space(8.0);
@@ -191,12 +198,12 @@ impl OniriApp {
 
         ui.menu_button("Edición", |ui| {
             ui.set_min_width(240.0);
-            if menu_item(ui, "Deshacer", "Ctrl+Z", self.doc.can_undo()).clicked() {
-                self.doc.undo();
+            if menu_item(ui, "Deshacer", "Ctrl+Z", self.doc.can_undo() || self.doc.is_transforming()).clicked() {
+                self.edit_undo();
                 ui.close_menu();
             }
-            if menu_item(ui, "Rehacer", "Ctrl+Y", self.doc.can_redo()).clicked() {
-                self.doc.redo();
+            if menu_item(ui, "Rehacer", "Ctrl+Y", self.doc.can_redo() && !self.doc.is_transforming()).clicked() {
+                self.edit_redo();
                 ui.close_menu();
             }
             ui.separator();
@@ -222,6 +229,11 @@ impl OniriApp {
             }
             if menu_item(ui, "Preferencias de apariencia…", &self.sc(Action::Appearance), true).clicked() {
                 self.ui.appearance.open = true;
+                ui.close_menu();
+            }
+            if menu_item(ui, "Opciones de actualización…", "", true).clicked() {
+                self.ui.appearance.open = true;
+                self.ui.appearance.tab = super::appearance_ui::AppearanceTab::Updates;
                 ui.close_menu();
             }
         });
@@ -395,11 +407,11 @@ impl OniriApp {
         egui::TopBottomPanel::top("command_bar").exact_height(h).frame(frame).show(ctx, |ui| {
             ui.horizontal_centered(|ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
-                if cmd_button(ui, ToolIcon::Local(Glyph::Undo), false, self.doc.can_undo(), &self.tip("Deshacer", Action::Undo)).clicked() {
-                    self.doc.undo();
+                if cmd_button(ui, ToolIcon::Local(Glyph::Undo), false, self.doc.can_undo() || self.doc.is_transforming(), &self.tip("Deshacer", Action::Undo)).clicked() {
+                    self.edit_undo();
                 }
-                if cmd_button(ui, ToolIcon::Local(Glyph::Redo), false, self.doc.can_redo(), &self.tip("Rehacer", Action::Redo)).clicked() {
-                    self.doc.redo();
+                if cmd_button(ui, ToolIcon::Local(Glyph::Redo), false, self.doc.can_redo() && !self.doc.is_transforming(), &self.tip("Rehacer", Action::Redo)).clicked() {
+                    self.edit_redo();
                 }
                 cmd_separator(ui);
                 let clear_tip = self.tip("Borrar cel / capa", Action::ClearCel);
@@ -441,9 +453,9 @@ impl OniriApp {
                     }
                 }
                 if self.ui.updater.has_available_update() {
-                    if let Some(v) = self.ui.updater.latest.as_ref().map(|r| r.version.clone()) {
+                    if let Some(badge) = self.ui.updater.latest.as_ref().map(|r| r.badge_label()) {
                         ui.add_space(4.0);
-                        if super::widgets::status_dot_pill(ui, &format!("Actualización v{v}"), pal::HIGHLIGHT(), true)
+                        if super::widgets::status_dot_pill(ui, &format!("Actualización {badge}"), pal::HIGHLIGHT(), true)
                             .on_hover_text("Abrir actualizador")
                             .clicked()
                         {

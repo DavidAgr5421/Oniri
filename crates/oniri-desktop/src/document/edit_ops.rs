@@ -142,16 +142,32 @@ impl Document {
         self.clipboard = Some(Floating { rgba, w, h, origin: [ox, oy], rev: self.revision });
     }
 
-    /// Pega el portapapeles como una capa nueva (raster, no animada) llamada "Capa pegada"
-    /// encima de la activa, en la misma posición de la que se copió, y la deja levantada
-    /// (estado de transformación flotante, ver `lift_for_transform`).
+    /// Pega el portapapeles en el destino adecuado: si la capa activa es una carpeta de animación
+    /// raster, pega en su cel actual (o crea uno nuevo si el frame está vacío); en caso contrario,
+    /// crea una capa raster nueva llamada "Capa pegada" (dentro de la carpeta si está seleccionada)
+    /// y la deja levantada para transformación flotante (`lift_for_transform`).
     ///
     /// La UI debe, tras `Ok`: comprobar `is_transforming()` y abrir el gizmo de transformación;
     /// al confirmar llamar a `commit_transform(..)` (aunque sea identidad) y al cancelar a
-    /// `cancel_transform()` (la capa pegada se conserva en su posición original). Llamar de
-    /// nuevo a `lift_for_transform()` es inocuo (no hace nada si ya hay algo levantado).
-    /// Pasos de deshacer: capa añadida + (al confirmar) píxeles.
+    /// `cancel_transform()`. Llamar de nuevo a `lift_for_transform()` es inocuo.
     pub fn paste(&mut self) -> Result<(), &'static str> {
+        if self.floating.is_some() || self.stroke.is_some() {
+            return Err("Hay una operación en curso");
+        }
+        let active_is_raster_anim = self.layers.get(self.active).is_some_and(|l| l.animated && !l.vector && !l.folder);
+        if active_is_raster_anim {
+            self.paste_into_animation(false)
+        } else {
+            self.paste_as_new_layer()
+        }
+    }
+
+    /// Pega el portapapeles creando siempre un cel nuevo en la carpeta de animación raster activa.
+    pub fn paste_into_new_cel(&mut self) -> Result<(), &'static str> {
+        self.paste_into_animation(true)
+    }
+
+    fn paste_into_animation(&mut self, force_new_cel: bool) -> Result<(), &'static str> {
         if self.floating.is_some() || self.stroke.is_some() {
             return Err("Hay una operación en curso");
         }
@@ -167,6 +183,63 @@ impl Document {
         if region[2] <= region[0] || region[3] <= region[1] {
             return Err("El contenido queda fuera del lienzo");
         }
+        if !clip.rgba.chunks_exact(4).any(|p| p[3] > 0) {
+            return Err("El portapapeles no tiene píxeles visibles");
+        }
+        if !self.layers.get(self.active).is_some_and(|l| l.animated && !l.vector && !l.folder) {
+            return Err("La capa activa no es una carpeta de animación raster");
+        }
+        self.edit_mask = false;
+        if force_new_cel {
+            self.begin_new_cel_stroke()?;
+        } else {
+            self.begin_stroke_for(StrokeIntent::Paint)?;
+        }
+        let rev = self.next_floating_rev();
+        self.floating = Some(Floating {
+            rgba: clip.rgba,
+            w: clip.w,
+            h: clip.h,
+            origin: [ox as f32, oy as f32],
+            rev,
+        });
+        self.mark_all_dirty();
+        Ok(())
+    }
+
+    /// Pega el portapapeles como una capa nueva (raster, no animada) llamada "Capa pegada".
+    /// Si la capa activa es una carpeta normal, la inserta dentro como hija superior.
+    pub fn paste_as_new_layer(&mut self) -> Result<(), &'static str> {
+        if self.floating.is_some() || self.stroke.is_some() {
+            return Err("Hay una operación en curso");
+        }
+        let clip = self.clipboard.clone().ok_or("El portapapeles está vacío")?;
+        let (dw, dh) = (self.width, self.height);
+        let (ox, oy) = (clip.origin[0].round() as i64, clip.origin[1].round() as i64);
+        let region = [
+            ox.max(0).min(dw as i64) as u32,
+            oy.max(0).min(dh as i64) as u32,
+            (ox + clip.w as i64).max(0).min(dw as i64) as u32,
+            (oy + clip.h as i64).max(0).min(dh as i64) as u32,
+        ];
+        if region[2] <= region[0] || region[3] <= region[1] {
+            return Err("El contenido queda fuera del lienzo");
+        }
+        let (index, parent) = if self.layers.get(self.active).is_some_and(|l| l.folder) {
+            if self.is_locked(self.active) {
+                return Err("La carpeta está bloqueada");
+            }
+            if !self.is_shown(self.active) {
+                return Err("La carpeta está oculta");
+            }
+            let fid = self.layers[self.active].id;
+            self.layers[self.active].expanded = true;
+            // Se inserta en `self.active`: la carpeta pasa a `self.active + 1` y el hijo queda
+            // contiguo justo debajo de ella, preservando el invariante de `tree.rs`.
+            (self.active, Some(fid))
+        } else {
+            self.new_layer_slot()
+        };
         let mut surf = TiledSurface::new(dw, dh);
         surf.for_each_chunk_mut(region, true, &mut |d, stride, tx, ty, a| {
             for y in a[1]..a[3] {
@@ -186,7 +259,6 @@ impl Document {
         let id = self.alloc_id();
         let mut layer = Layer::new(id, "Capa pegada", false);
         layer.static_surf = Some(surf);
-        let (index, parent) = self.new_layer_slot();
         layer.parent = parent;
         self.layers.insert(index, layer);
         self.active = index;
@@ -199,12 +271,13 @@ impl Document {
         // La capa de lienzo solo recorta lo visible: el flotante lleva la imagen completa (aunque
         // se salga del lienzo) para que se pueda mover y escalar antes de confirmar.
         if r.is_ok() {
+            let rev = self.next_floating_rev();
             if let Some(f) = self.floating.as_mut() {
                 f.rgba = clip.rgba;
                 f.w = clip.w;
                 f.h = clip.h;
                 f.origin = [ox as f32, oy as f32];
-                f.rev = f.rev.wrapping_add(1);
+                f.rev = rev;
             }
         }
         r
@@ -406,6 +479,7 @@ mod tests {
     #[test]
     fn copy_paste_creates_layer_at_same_position() {
         let mut d = Document::new(64, 64);
+        d.layers[1].animated = false;
         paint(&mut d, [10, 10, 14, 14], RED);
         d.select_rect([8.0, 8.0, 20.0, 20.0], false, SelectMode::New);
         d.copy_selection().unwrap();
@@ -430,6 +504,7 @@ mod tests {
     #[test]
     fn oversized_paste_keeps_whole_image_after_scale_and_commit() {
         let mut d = Document::new(64, 64);
+        d.layers[1].animated = false;
         oversized_clip(&mut d, 100, 100, RED); // centrada: origen (-18, -18)
         let n = d.layers.len();
         d.paste().unwrap();
@@ -455,6 +530,7 @@ mod tests {
     #[test]
     fn oversized_paste_cancel_keeps_clipboard_whole() {
         let mut d = Document::new(64, 64);
+        d.layers[1].animated = false;
         oversized_clip(&mut d, 100, 100, RED);
         let n = d.layers.len();
         d.paste().unwrap();
@@ -465,6 +541,116 @@ mod tests {
         assert_eq!(px(&d, 0, 0), RED);
         assert_eq!(px(&d, 63, 63), RED);
         assert_eq!(d.clipboard_image().map(|c| (c.w, c.h)), Some((100, 100)));
+    }
+
+    #[test]
+    fn paste_into_empty_animation_cel_commits_and_undoes_in_one_step() {
+        let mut d = Document::new(64, 64);
+        assert!(d.layers[d.active].animated);
+        d.set_frame(3);
+        d.set_clipboard_image(RED.repeat(10 * 10), 10, 10);
+        let n = d.layers.len();
+        d.paste().unwrap();
+        assert_eq!(d.layers.len(), n);
+        assert!(d.is_transforming());
+        // Mientras está flotando, deshacer no muta el documento.
+        assert!(!d.undo());
+        d.commit_transform(XForm::default(), ResampleMode::Nearest);
+        assert!(!d.is_transforming());
+        assert_eq!(d.layers[d.active].cel_list().len(), 1);
+        assert_eq!(px(&d, 30, 30), RED);
+        // Un solo paso de deshacer elimina el cel y sus píxeles.
+        assert!(d.undo());
+        assert!(d.layers[d.active].cel_list().is_empty());
+        assert_eq!(px(&d, 30, 30)[3], 0);
+    }
+
+    #[test]
+    fn paste_into_empty_animation_cel_cancel_discards_pending_cel() {
+        let mut d = Document::new(64, 64);
+        d.set_frame(4);
+        d.set_clipboard_image(RED.repeat(8 * 8), 8, 8);
+        d.paste().unwrap();
+        assert!(d.is_transforming());
+        d.cancel_transform();
+        assert!(!d.is_transforming());
+        assert!(d.layers[d.active].cel_list().is_empty());
+        assert!(!d.can_undo());
+    }
+
+    #[test]
+    fn paste_into_existing_animation_cel_preserves_existing_drawing() {
+        let blue = [0, 0, 255, 255];
+        let mut d = Document::new(64, 64);
+        paint(&mut d, [2, 2, 6, 6], blue);
+        d.set_clipboard_image(RED.repeat(8 * 8), 8, 8);
+        d.paste().unwrap();
+        d.commit_transform(XForm::default(), ResampleMode::Nearest);
+        assert_eq!(d.layers[d.active].cel_list().len(), 1);
+        assert_eq!(px(&d, 3, 3), blue);
+        assert_eq!(px(&d, 32, 32), RED);
+        assert!(d.undo());
+        assert_eq!(px(&d, 3, 3), blue);
+        assert_eq!(px(&d, 32, 32)[3], 0);
+    }
+
+    #[test]
+    fn paste_into_new_cel_creates_separate_cel_on_occupied_frame() {
+        let blue = [0, 0, 255, 255];
+        let mut d = Document::new(64, 64);
+        paint(&mut d, [2, 2, 6, 6], blue);
+        d.set_frame(3);
+        d.set_clipboard_image(RED.repeat(8 * 8), 8, 8);
+        d.paste_into_new_cel().unwrap();
+        d.commit_transform(XForm::default(), ResampleMode::Nearest);
+        assert_eq!(d.layers[d.active].cel_list().len(), 2);
+        // Frame 1 conserva el dibujo original; frame 3 solo tiene la imagen pegada.
+        assert_eq!(d.layers[d.active].surface(1).unwrap().pixel(3, 3), blue);
+        assert_eq!(d.layers[d.active].surface(3).unwrap().pixel(3, 3)[3], 0);
+        assert_eq!(d.layers[d.active].surface(3).unwrap().pixel(32, 32), RED);
+        assert!(d.undo());
+        assert_eq!(d.layers[d.active].cel_list().len(), 1);
+    }
+
+    #[test]
+    fn paste_oversized_into_animation_cel_scales_and_commits() {
+        let mut d = Document::new(64, 64);
+        oversized_clip(&mut d, 100, 100, RED);
+        d.paste().unwrap();
+        let f = d.floating().unwrap();
+        assert_eq!((f.w, f.h, f.origin), (100, 100, [-18.0, -18.0]));
+        d.commit_transform(XForm { sx: 0.5, sy: 0.5, ..XForm::default() }, ResampleMode::Bilinear);
+        assert_eq!(px(&d, 32, 32), RED);
+        assert_eq!(px(&d, 2, 2)[3], 0);
+    }
+
+    #[test]
+    fn paste_into_regular_folder_places_layer_inside_folder() {
+        let mut d = Document::new(64, 64);
+        let fi = d.add_folder();
+        let fid = d.layers[fi].id;
+        d.layers[fi].expanded = false;
+        d.set_clipboard_image(RED.repeat(8 * 8), 8, 8);
+        d.paste().unwrap();
+        d.commit_transform(XForm::default(), ResampleMode::Nearest);
+        assert_eq!(d.layers[d.active].name, "Capa pegada");
+        assert_eq!(d.layers[d.active].parent, Some(fid));
+        let new_fi = d.index_of(fid).unwrap();
+        assert!(d.layers[new_fi].expanded);
+        assert!(d.subtree_range(new_fi).contains(&d.active));
+        assert_eq!(px(&d, 32, 32), RED);
+    }
+
+    #[test]
+    fn transform_commit_with_lock_alpha_preserves_resized_pixels() {
+        let mut d = Document::new(64, 64);
+        paint(&mut d, [10, 10, 20, 20], RED);
+        d.layers[d.active].lock_alpha = true;
+        d.lift_for_transform().unwrap();
+        d.commit_transform(XForm { dx: 20.0, sx: 1.5, sy: 1.5, ..XForm::default() }, ResampleMode::Nearest);
+        // El contenido se movió a x≈35: no debe ser recortado por el alfa vacío previo.
+        assert_eq!(px(&d, 35, 15), RED);
+        assert_eq!(px(&d, 15, 15)[3], 0);
     }
 
     #[test]

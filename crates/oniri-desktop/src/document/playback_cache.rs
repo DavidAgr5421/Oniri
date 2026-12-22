@@ -10,6 +10,7 @@ pub struct CacheKey {
     pub serial: u64,
     pub camera_preview: bool,
     pub onion_hash: u64,
+    pub visual_hash: u64,
     pub half_res: bool,
 }
 
@@ -161,7 +162,7 @@ mod tests {
     use super::*;
 
     fn key(frame: i32, serial: u64, half_res: bool) -> CacheKey {
-        CacheKey { frame, serial, camera_preview: false, onion_hash: 0, half_res }
+        CacheKey { frame, serial, camera_preview: false, onion_hash: 0, visual_hash: 0, half_res }
     }
 
     #[test]

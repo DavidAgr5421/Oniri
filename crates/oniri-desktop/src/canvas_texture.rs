@@ -122,7 +122,11 @@ impl CanvasTexture {
                 let Some(r) = t.upload_rect(dirty) else { continue };
                 let img = rect_image(composite, size[0], r);
                 texels += img.pixels.len();
-                tex.set_partial([(r[0] - t.tex[0]) as usize, (r[1] - t.tex[1]) as usize], img, OPTIONS);
+                if r == t.tex {
+                    tex.set(img, OPTIONS);
+                } else {
+                    tex.set_partial([(r[0] - t.tex[0]) as usize, (r[1] - t.tex[1]) as usize], img, OPTIONS);
+                }
             }
         }
         texels * 4

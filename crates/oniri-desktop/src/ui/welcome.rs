@@ -13,7 +13,6 @@ use super::new_doc::{builtin_presets, quick_animation_spec, quick_illustration_s
 use super::prelude::*;
 use super::session::PendingAction;
 use crate::document::DocKind;
-use crate::updater::CURRENT_VERSION;
 use egui::{pos2, vec2, Align2, Color32, CornerRadius, FontId, Painter, Rect, Sense, Stroke, StrokeKind, Vec2};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -874,7 +873,7 @@ impl OniriApp {
                     super::widgets::card_frame(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.horizontal(|ui| {
-                            super::widgets::status_dot_pill(ui, &format!("v{CURRENT_VERSION}"), pal::ACCENT_LAVENDER(), false);
+                            super::widgets::status_dot_pill(ui, &crate::updater::display_version(), pal::ACCENT_LAVENDER(), false);
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 ui.label(egui::RichText::new(&self.ui.panels.ws.active).size(10.0).color(pal::TEXT_DIM()));
                             });
@@ -891,7 +890,7 @@ impl OniriApp {
                             ui.add_space(8.0);
                             ui.vertical(|ui| {
                                 ui.label(egui::RichText::new("Oniri Studio").size(17.0).strong().color(pal::TEXT()));
-                                ui.label(egui::RichText::new(format!("v{CURRENT_VERSION} · Nativo")).size(10.5).color(pal::TEXT_DIM()));
+                                ui.label(egui::RichText::new(format!("{} · Nativo", crate::updater::display_version())).size(10.5).color(pal::TEXT_DIM()));
                             });
                         });
                         ui.add_space(16.0);

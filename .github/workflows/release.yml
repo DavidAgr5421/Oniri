@@ -7,9 +7,17 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Versión a publicar (ej. 0.1.0)'
+        description: 'Versión a publicar (ej. 0.2.0)'
         required: true
         type: string
+      channel:
+        description: 'Canal de compilación (stable o dev)'
+        required: false
+        default: stable
+        type: choice
+        options:
+          - stable
+          - dev
 
 permissions:
   contents: write
@@ -20,6 +28,8 @@ jobs:
     outputs:
       version: ${{ steps.ver.outputs.version }}
       tag: ${{ steps.ver.outputs.tag }}
+      channel: ${{ steps.ver.outputs.channel }}
+      prerelease: ${{ steps.ver.outputs.prerelease }}
     steps:
       - name: Resolve version
         id: ver
@@ -27,18 +37,33 @@ jobs:
         run: |
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
             v="${{ inputs.version }}"
+            ch="${{ inputs.channel }}"
           else
             v="${{ github.ref_name }}"
+            ch="stable"
           fi
           v="${v#v}"
           v="${v#V}"
+          if [[ "$v" == *-dev ]]; then
+            ch="dev"
+          fi
+          if [ "$ch" = "dev" ]; then
+            pre="true"
+          else
+            pre="false"
+          fi
           echo "version=$v" >> "$GITHUB_OUTPUT"
           echo "tag=v$v" >> "$GITHUB_OUTPUT"
-          echo "Building Oniri version $v"
+          echo "channel=$ch" >> "$GITHUB_OUTPUT"
+          echo "prerelease=$pre" >> "$GITHUB_OUTPUT"
+          echo "Building Oniri version $v (channel: $ch, prerelease: $pre)"
 
   build-windows:
     needs: resolve-version
     runs-on: windows-latest
+    env:
+      ONIRI_BUILD_CHANNEL: ${{ needs.resolve-version.outputs.channel }}
+      ONIRI_GIT_SHA: ${{ github.sha }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -47,9 +72,10 @@ jobs:
         shell: pwsh
         run: |
           $v = "${{ needs.resolve-version.outputs.version }}"
+          $cargoVer = $v -replace '-.*$', ''
           $toml = "crates/oniri-desktop/Cargo.toml"
           $content = Get-Content $toml -Raw
-          $updated = $content -replace '(?m)^version\s*=\s*"[^"]+"', "version = `"$v`""
+          $updated = $content -replace '(?m)^version\s*=\s*"[^"]+"', "version = `"$cargoVer`""
           Set-Content $toml $updated -NoNewline
 
       - name: Install Rust toolchain
@@ -58,12 +84,6 @@ jobs:
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
 
-      - name: Run workspace tests
-        run: cargo test --workspace
-
-      - name: Build release binary
-        run: cargo build --release -p oniri-desktop
-
       - name: Install Inno Setup 6
         shell: pwsh
         run: |
@@ -71,31 +91,20 @@ jobs:
             choco install innosetup --no-progress -y
           }
 
-      - name: Package portable ZIP and installer
+      - name: Test, build, and package Windows artifacts
         shell: pwsh
         run: |
-          $v = "${{ needs.resolve-version.outputs.version }}"
-          New-Item -ItemType Directory -Force -Path "release-artifacts" | Out-Null
-
-          $stage = "release-artifacts/portable"
-          New-Item -ItemType Directory -Force -Path $stage | Out-Null
-          Copy-Item "target/release/oniri-desktop.exe" "$stage/Oniri.exe" -Force
-          Copy-Item "README_MCP.md" "$stage/README_MCP.md" -Force
-          Compress-Archive -Path "$stage/*" -DestinationPath "release-artifacts/Oniri-$v-windows-x64-portable.zip" -Force
-          Remove-Item -Recurse -Force $stage
-
-          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
-          if (-not (Test-Path $iscc)) { $iscc = (Get-Command iscc).Source }
-          & $iscc "/DAppVersion=$v" "installer\oniri.iss"
-          Copy-Item "installer/Output/Oniri-Setup-$v.exe" "release-artifacts/" -Force
+          pwsh -ExecutionPolicy Bypass -File scripts/build-release.ps1 `
+            -Version "${{ needs.resolve-version.outputs.version }}" `
+            -Channel "${{ needs.resolve-version.outputs.channel }}"
 
       - name: Upload Windows artifacts
         uses: actions/upload-artifact@v4
         with:
           name: release-windows
           path: |
-            release-artifacts/Oniri-Setup-${{ needs.resolve-version.outputs.version }}.exe
-            release-artifacts/Oniri-${{ needs.resolve-version.outputs.version }}-windows-x64-portable.zip
+            release-artifacts/Oniri-Setup-*.exe
+            release-artifacts/Oniri-*-windows-x64-portable.zip
           if-no-files-found: error
 
   build-linux:
@@ -103,6 +112,9 @@ jobs:
     # Build on Ubuntu 22.04 so the binary targets GLIBC_2.35 and runs across Ubuntu 22.04+,
     # Debian 12+, Linux Mint, Fedora, Arch, and other modern x86_64 distributions.
     runs-on: ubuntu-22.04
+    env:
+      ONIRI_BUILD_CHANNEL: ${{ needs.resolve-version.outputs.channel }}
+      ONIRI_GIT_SHA: ${{ github.sha }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -111,7 +123,8 @@ jobs:
         shell: bash
         run: |
           v="${{ needs.resolve-version.outputs.version }}"
-          sed -i "s/^version = \"[^\"]*\"/version = \"$v\"/" crates/oniri-desktop/Cargo.toml
+          cargo_ver="${v%%-*}"
+          sed -i "s/^version = \"[^\"]*\"/version = \"$cargo_ver\"/" crates/oniri-desktop/Cargo.toml
 
       - name: Install Linux build dependencies
         run: |
@@ -133,7 +146,7 @@ jobs:
         run: cargo test --workspace
 
       - name: Build and package Linux tarball
-        run: bash scripts/build-release-linux.sh --version "${{ needs.resolve-version.outputs.version }}" --skip-tests
+        run: bash scripts/build-release-linux.sh --version "${{ needs.resolve-version.outputs.version }}" --channel "${{ needs.resolve-version.outputs.channel }}" --skip-tests
 
       - name: Report shared library and glibc requirements
         run: |
@@ -144,7 +157,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: release-linux
-          path: release-artifacts/Oniri-${{ needs.resolve-version.outputs.version }}-linux-x64.tar.gz
+          path: release-artifacts/Oniri-*-linux-x64.tar.gz
           if-no-files-found: error
 
   publish-release:
@@ -169,5 +182,6 @@ jobs:
         with:
           tag_name: ${{ needs.resolve-version.outputs.tag }}
           name: Oniri ${{ needs.resolve-version.outputs.tag }}
+          prerelease: ${{ needs.resolve-version.outputs.prerelease == 'true' }}
           generate_release_notes: true
           files: release-artifacts/*

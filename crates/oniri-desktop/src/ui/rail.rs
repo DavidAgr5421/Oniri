@@ -411,6 +411,9 @@ impl OniriApp {
     }
 
     pub(crate) fn select_tool(&mut self, t: RailTool) {
+        if self.doc.is_transforming() && !matches!(t, RailTool::Move | RailTool::Hand | RailTool::Rotate) {
+            self.tf_commit();
+        }
         let mode = match t {
             RailTool::Pen => return self.select_family(Family::Pen),
             RailTool::Pencil => return self.select_family(Family::Pencil),
@@ -490,13 +493,13 @@ impl OniriApp {
                 ui.add_space(4.0);
                 self.color_widget(ui);
                 ui.add_space(4.0);
-                let can_redo = self.doc.can_redo();
+                let can_redo = self.doc.can_redo() && !self.doc.is_transforming();
                 if rail_button(ui, ToolIcon::Local(Glyph::Redo), false, can_redo, &self.tip("Rehacer", Action::Redo)).clicked() {
-                    self.doc.redo();
+                    self.edit_redo();
                 }
-                let can_undo = self.doc.can_undo();
+                let can_undo = self.doc.can_undo() || self.doc.is_transforming();
                 if rail_button(ui, ToolIcon::Local(Glyph::Undo), false, can_undo, &self.tip("Deshacer", Action::Undo)).clicked() {
-                    self.doc.undo();
+                    self.edit_undo();
                 }
                 rail_line(ui);
 

@@ -969,6 +969,8 @@ pub struct Document {
     pub selection_rev: u64,
     /// Contenido levantado para transformar (Ctrl+T / Mover).
     floating: Option<Floating>,
+    /// Revisión monotónica del contenido flotante (evita colisiones en caché de textura UI).
+    floating_rev: u64,
     /// Sesión de Licuar en curso (ver `liquify.rs`).
     liquify: Option<liquify::LiquifySession>,
     /// Contador que aumenta con cada cambio visible (para cachés de miniaturas, etc.).
@@ -1034,6 +1036,7 @@ impl Document {
             selection: None,
             selection_rev: 0,
             floating: None,
+            floating_rev: 0,
             liquify: None,
             revision: 0,
             edit_serial: 0,
@@ -1110,6 +1113,27 @@ impl Document {
 
     pub fn clear_dirty(&mut self) {
         self.dirty = None;
+    }
+
+    pub(super) fn next_floating_rev(&mut self) -> u64 {
+        self.floating_rev = self.floating_rev.wrapping_add(1);
+        self.floating_rev
+    }
+
+    /// Huella visual de propiedades de capa que no incrementan `edit_serial`.
+    pub fn visual_signature(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        for l in &self.layers {
+            l.id.hash(&mut h);
+            l.visible.hash(&mut h);
+            l.opacity.to_bits().hash(&mut h);
+            (l.blend as u8).hash(&mut h);
+            l.clip_below.hash(&mut h);
+            l.mask_enabled.hash(&mut h);
+            l.parent.hash(&mut h);
+        }
+        h.finish()
     }
 
     /// Huella del estado de cebolla/mesa de luz para la clave de caché de reproducción.
@@ -1476,6 +1500,43 @@ impl Document {
         Ok(())
     }
 
+    /// Abre una sesión de trazo creando siempre un cel vacío nuevo en el frame actual
+    /// de una carpeta de animación raster.
+    pub(super) fn begin_new_cel_stroke(&mut self) -> Result<(), &'static str> {
+        let (w, h, idx, tiles) = (self.width, self.height, self.active, self.tile_count());
+        if self.stroke.is_some() {
+            return Err("Hay una operación en curso");
+        }
+        let l = self.layers.get(idx).ok_or("No hay capa activa")?;
+        if l.paper.is_some() {
+            return Err("La capa de papel no se puede pintar");
+        }
+        if self.is_locked(idx) {
+            return Err("La capa está bloqueada");
+        }
+        if !self.is_shown(idx) {
+            return Err("La capa está oculta");
+        }
+        if l.folder || !l.animated || l.vector {
+            return Err("La capa activa no es una carpeta de animación raster");
+        }
+        self.edit_mask = false;
+        self.ensure_resident();
+        let p = self.layers[idx].add_pending_cel(self.frame, w, h, None, self.auto_cel.length);
+        self.stroke = Some(StrokeSession {
+            layer_idx: idx,
+            target: StrokeTarget::Pixels,
+            cel: Some(p.id),
+            dirty: None,
+            saved: vec![false; tiles],
+            backups: Vec::new(),
+            pending: Some(p),
+        });
+        self.ensure_resident();
+        self.mark_all_dirty();
+        Ok(())
+    }
+
     /// (capa, cel) del trazo en curso sobre píxeles de un cel (para la residencia).
     pub(crate) fn stroke_cel(&self) -> Option<(usize, Option<u32>)> {
         self.stroke.as_ref().filter(|s| s.target == StrokeTarget::Pixels).map(|s| (s.layer_idx, s.cel))
@@ -1665,7 +1726,7 @@ impl Document {
     }
 
     pub fn undo(&mut self) -> bool {
-        if self.has_pending_cel() {
+        if self.floating.is_some() || self.stroke.is_some() || self.has_pending_cel() {
             return false;
         }
         self.end_range_edit();
@@ -1683,7 +1744,7 @@ impl Document {
     }
 
     pub fn redo(&mut self) -> bool {
-        if self.has_pending_cel() {
+        if self.floating.is_some() || self.stroke.is_some() || self.has_pending_cel() {
             return false;
         }
         self.end_range_edit();

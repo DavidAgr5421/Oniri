@@ -574,6 +574,7 @@ impl OniriApp {
                 serial: self.doc.edit_serial(),
                 camera_preview: self.doc.camera.enabled && self.doc.camera.preview,
                 onion_hash: self.doc.onion_signature(),
+                visual_hash: self.doc.visual_signature(),
                 half_res: self.playback_cache.half_res,
             };
             if self.playback_cache.get(key, &mut self.doc.composite, size[0], size[1]) {
@@ -603,10 +604,15 @@ impl OniriApp {
 
     /// Mueve el cabezal a cualquier frame de la extensión editable, dentro o fuera del rango de
     /// reproducción.
-    pub(crate) fn set_frame(&mut self, f: i32) {
-        let f = f.clamp(document::MIN_START_FRAME, document::MAX_FRAME);
-        if f != self.doc.frame && !self.doc.is_stroking() {
-            self.doc.set_frame(f);
+    pub(crate) fn set_frame(&mut self, frame: i32) {
+        let f = frame.clamp(document::MIN_START_FRAME, document::MAX_FRAME);
+        if f != self.doc.frame {
+            if self.doc.is_transforming() {
+                self.tf_commit();
+            }
+            if !self.doc.is_stroking() {
+                self.doc.set_frame(f);
+            }
         }
     }
 
@@ -1340,6 +1346,9 @@ impl eframe::App for OniriApp {
         self.workspaces_tick(ctx);
         self.tool_memory_tick(ctx);
         if self.poll_cel_notice() {
+            ctx.request_repaint();
+        }
+        if self.doc.is_dirty() {
             ctx.request_repaint();
         }
         self.window_outline(ctx);

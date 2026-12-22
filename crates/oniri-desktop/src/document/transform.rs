@@ -134,7 +134,7 @@ impl Document {
             s.dirty = Some(rect_union(s.dirty, region));
         }
         self.mark_dirty(region);
-        let rev = self.revision;
+        let rev = self.next_floating_rev();
         self.floating = Some(Floating { rgba, w: rw, h: rh, origin: [region[0] as f32, region[1] as f32], rev });
         let _ = h;
         Ok(())
@@ -189,9 +189,14 @@ impl Document {
                 });
             }
             // La selección se transforma con el contenido en CSP; aquí se descarta (sin enmascarar
-            // la escritura del resultado).
+            // la escritura del resultado ni aplicar lock_alpha contra el estado previo del cel).
             let sel = self.selection.take();
-            self.after_stamp(bbox);
+            if let Some(s) = self.stroke.as_mut() {
+                s.dirty = Some(rect_union(s.dirty, bbox));
+                if let Some(l) = self.layers.get_mut(s.layer_idx) {
+                    l.vector_cache = None;
+                }
+            }
             if sel.is_some() {
                 self.selection_rev += 1;
             }
@@ -364,7 +369,12 @@ impl Document {
                     });
                 }
                 let sel = self.selection.take();
-                self.after_stamp(bbox);
+                if let Some(s) = self.stroke.as_mut() {
+                    s.dirty = Some(rect_union(s.dirty, bbox));
+                    if let Some(l) = self.layers.get_mut(s.layer_idx) {
+                        l.vector_cache = None;
+                    }
+                }
                 if sel.is_some() {
                     self.selection_rev += 1;
                 }

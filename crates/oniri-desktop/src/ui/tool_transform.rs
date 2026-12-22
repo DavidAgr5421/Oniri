@@ -218,8 +218,13 @@ impl OniriApp {
     /// Entra en modo gizmo con una transformación dada (benchmark / demostración).
     pub(crate) fn begin_gizmo_with(&mut self, x: crate::document::XForm) -> bool {
         if self.doc.lift_for_transform().is_ok() {
-            self.ui.transform.gizmo = true;
-            self.ui.transform.xform = x;
+            let t = &mut self.ui.transform;
+            t.gizmo = true;
+            t.xform = x;
+            t.drag = DragMode::None;
+            t.mesh = None;
+            t.tex = None;
+            t.tex_rev = u64::MAX;
             self.tool_mode = ToolMode::Move;
             true
         } else {
@@ -245,7 +250,7 @@ impl OniriApp {
         }
     }
 
-    pub(super) fn tf_commit(&mut self) {
+    pub(crate) fn tf_commit(&mut self) {
         let (x, m) = (self.ui.transform.xform, self.ui.transform.interp);
         if let Some(mesh) = self.ui.transform.mesh.take() {
             let (gx, gy, pts) = mesh_grid(&mesh);
@@ -270,7 +275,7 @@ impl OniriApp {
         }
     }
 
-    fn tf_cancel(&mut self) {
+    pub(super) fn tf_cancel(&mut self) {
         self.doc.cancel_transform();
         self.tf_reset();
     }
@@ -476,10 +481,12 @@ impl OniriApp {
             };
             let sc: Vec<Pos2> = corners.iter().map(|c| self.tf_screen(cv, *c)).collect();
             if let Some(tex) = &self.ui.transform.tex {
+                let op = self.doc.active_layer().map_or(1.0, |l| l.opacity * l.motion_opacity(self.doc.frame));
+                let tint = Color32::from_white_alpha((op.clamp(0.0, 1.0) * 255.0).round() as u8);
                 let mut mesh = Mesh::with_texture(tex.id());
                 let uvs = [Pos2::new(0.0, 0.0), Pos2::new(1.0, 0.0), Pos2::new(1.0, 1.0), Pos2::new(0.0, 1.0)];
                 for i in 0..4 {
-                    mesh.vertices.push(egui::epaint::Vertex { pos: sc[i], uv: uvs[i], color: Color32::WHITE });
+                    mesh.vertices.push(egui::epaint::Vertex { pos: sc[i], uv: uvs[i], color: tint });
                 }
                 mesh.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
                 painter.add(Shape::mesh(mesh));
@@ -721,11 +728,13 @@ impl OniriApp {
         let (gx, gy, pts) = mesh_grid(m);
         let sc: Vec<Pos2> = pts.iter().map(|p| self.tf_screen(cv, *p)).collect();
         if let Some(tex) = &self.ui.transform.tex {
+            let op = self.doc.active_layer().map_or(1.0, |l| l.opacity * l.motion_opacity(self.doc.frame));
+            let tint = Color32::from_white_alpha((op.clamp(0.0, 1.0) * 255.0).round() as u8);
             let mut mesh = Mesh::with_texture(tex.id());
             for j in 0..gy {
                 for i in 0..gx {
                     let uv = Pos2::new(i as f32 / (gx - 1) as f32, j as f32 / (gy - 1) as f32);
-                    mesh.vertices.push(egui::epaint::Vertex { pos: sc[j * gx + i], uv, color: Color32::WHITE });
+                    mesh.vertices.push(egui::epaint::Vertex { pos: sc[j * gx + i], uv, color: tint });
                 }
             }
             for j in 0..gy - 1 {

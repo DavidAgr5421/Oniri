@@ -13,6 +13,13 @@ fn menu_item(ui: &mut egui::Ui, label: &str, shortcut: &str, enabled: bool) -> e
     ui.add_enabled(enabled, b)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PasteTarget {
+    Auto,
+    NewLayer,
+    NewCel,
+}
+
 #[derive(Default)]
 pub(crate) struct EditMenuUi {
     /// Estado del portapapeles del sistema tras la última copia de Oniri (o la última imagen
@@ -74,9 +81,24 @@ impl OniriApp {
         Ok(())
     }
 
-    /// Pega como capa nueva y entra en transformación para colocarla (como CSP).
+    /// Pega en el cel activo si es una carpeta de animación raster, o como capa nueva en caso contrario.
     /// Si el portapapeles del sistema tiene una imagen distinta de la que copió Oniri, usa esa.
     pub(crate) fn edit_paste(&mut self) {
+        self.edit_paste_with(PasteTarget::Auto);
+    }
+
+    pub(crate) fn edit_paste_as_layer(&mut self) {
+        self.edit_paste_with(PasteTarget::NewLayer);
+    }
+
+    pub(crate) fn edit_paste_new_cel(&mut self) {
+        self.edit_paste_with(PasteTarget::NewCel);
+    }
+
+    pub(crate) fn edit_paste_with(&mut self, target: PasteTarget) {
+        if self.doc.is_transforming() {
+            self.tf_commit();
+        }
         if let Err(e) = self.import_system_clipboard() {
             self.status_msg = e;
             return;
@@ -85,10 +107,25 @@ impl OniriApp {
             self.status_msg = "No hay ninguna imagen copiada en Oniri ni en el portapapeles del sistema".into();
             return;
         }
-        match self.doc.paste() {
+        let to_anim = match target {
+            PasteTarget::Auto => self.doc.active_layer().is_some_and(|l| l.animated && !l.vector && !l.folder),
+            PasteTarget::NewLayer => false,
+            PasteTarget::NewCel => true,
+        };
+        let res = match target {
+            PasteTarget::Auto => self.doc.paste(),
+            PasteTarget::NewLayer => self.doc.paste_as_new_layer(),
+            PasteTarget::NewCel => self.doc.paste_into_new_cel(),
+        };
+        match res {
             Ok(()) => {
                 self.begin_gizmo_with(XForm::default());
-                self.status_msg = "Pegado: colócalo y pulsa Enter".into();
+                self.status_msg = if to_anim {
+                    "Pegado en cel: colócalo y pulsa Enter"
+                } else {
+                    "Pegado: colócalo y pulsa Enter"
+                }
+                .into();
             }
             Err(e) => self.status_msg = e.into(),
         }
@@ -141,6 +178,15 @@ impl OniriApp {
         }
         if menu_item(ui, "Pegar", "Ctrl+V", true).clicked() {
             self.edit_paste();
+            ui.close_menu();
+        }
+        if menu_item(ui, "Pegar como capa nueva", "", true).clicked() {
+            self.edit_paste_as_layer();
+            ui.close_menu();
+        }
+        let anim_raster = self.doc.active_layer().is_some_and(|l| l.animated && !l.vector && !l.folder);
+        if menu_item(ui, "Pegar en cel nuevo", "", anim_raster).clicked() {
+            self.edit_paste_new_cel();
             ui.close_menu();
         }
         ui.separator();

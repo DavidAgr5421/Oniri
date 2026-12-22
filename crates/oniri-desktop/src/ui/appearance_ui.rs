@@ -16,6 +16,7 @@ pub(crate) enum AppearanceTab {
     Colors,
     Typography,
     Layout,
+    Updates,
 }
 
 #[derive(Default)]
@@ -74,13 +75,15 @@ impl OniriApp {
                     AppearanceTab::Colors => 1,
                     AppearanceTab::Typography => 2,
                     AppearanceTab::Layout => 3,
+                    AppearanceTab::Updates => 4,
                 };
-                if let Some(pick) = super::widgets::segmented_tabs(ui, &["Tema", "Colores", "Tipografía", "Disposición"], a_idx) {
+                if let Some(pick) = super::widgets::segmented_tabs(ui, &["Tema", "Colores", "Tipografía", "Disposición", "Actualizaciones"], a_idx) {
                     self.ui.appearance.tab = match pick {
                         0 => AppearanceTab::Theme,
                         1 => AppearanceTab::Colors,
                         2 => AppearanceTab::Typography,
-                        _ => AppearanceTab::Layout,
+                        3 => AppearanceTab::Layout,
+                        _ => AppearanceTab::Updates,
                     };
                 }
                 ui.add_space(4.0);
@@ -93,6 +96,7 @@ impl OniriApp {
                     AppearanceTab::Colors => self.tab_colors(ui),
                     AppearanceTab::Typography => self.tab_typography(ui),
                     AppearanceTab::Layout => self.tab_layout(ui),
+                    AppearanceTab::Updates => self.tab_updates(ui),
                 });
             });
         if self.appearance != before {
@@ -335,6 +339,30 @@ impl OniriApp {
         ui.heading("Paneles");
         ui.label(egui::RichText::new("Arrastra las pestañas para recolocar los paneles. Cada espacio de trabajo recuerda su disposición.").color(pal::TEXT_DIM()));
         ui.menu_button("Espacio de trabajo", |ui| self.menu_workspaces(ui));
+    }
+
+    // -------------------------------------------------------- Actualizaciones
+
+    fn tab_updates(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Actualizaciones");
+        ui.add_space(4.0);
+        self.updater_options_section(ui);
+        ui.add_space(8.0);
+        if let Some(msg) = &self.ui.updater.status {
+            ui.label(egui::RichText::new(msg).size(11.5).color(pal::ACCENT_LAVENDER()));
+            ui.add_space(6.0);
+        }
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(!self.ui.updater.checking, egui::Button::new("Buscar actualizaciones ahora"))
+                .clicked()
+            {
+                self.trigger_update_check(false);
+            }
+            if super::widgets::primary_button(ui, "Abrir ventana de actualizaciones").clicked() {
+                self.ui.updater.open = true;
+            }
+        });
     }
 }
 

@@ -37,7 +37,10 @@ Get-Content .\SHA256SUMS.txt
 
 #### Actualizaciones automáticas
 
-Desde la aplicación puedes comprobar nuevas versiones en **Ayuda › Buscar actualizaciones…** (consulta GitHub Releases y permite descargar/ejecutar el instalador).
+Desde la aplicación puedes comprobar nuevas versiones en **Ayuda › Buscar actualizaciones…** y elegir el canal en **Edición › Opciones de actualización…** (disponible en Windows y Linux):
+
+- **Estable (solo lanzamientos)**: el comprobador normal solo busca lanzamientos oficiales (GitHub Releases).
+- **Dev (por commits)**: actualiza usando los últimos commits de `master` mediante la pre-release continua `dev`. **Aviso:** son versiones inestables y con posibles errores.
 
 ### Opción 2: Compilar desde el código fuente
 
@@ -145,10 +148,9 @@ Para generar el paquete portátil `.tar.gz` en `release-artifacts/` (junto con `
 
 ### Notas de compatibilidad en Linux
 
-El núcleo del estudio (lienzo GPU con Vulkan por defecto, pinceles, vectores, huesos, línea de tiempo, `.oniri`, apertura de archivos por CLI/asociación MIME e importación `.clip`) es multiplataforma. En Wayland se incluye soporte nativo de tableta vía `zwp_tablet_v2` (presión, inclinación, rotación, borrador, hover y botones laterales). Algunas integraciones específicas siguen implementadas solo para Windows:
+El núcleo del estudio (lienzo GPU con Vulkan por defecto, pinceles, vectores, huesos, línea de tiempo, `.oniri`, apertura de archivos por CLI/asociación MIME, importación `.clip` y comprobador/instalador de actualizaciones vía `curl`/`wget` + `install.sh`) es multiplataforma. En Wayland se incluye soporte nativo de tableta vía `zwp_tablet_v2` (presión, inclinación, rotación, borrador, hover y botones laterales). Algunas integraciones específicas siguen implementadas solo para Windows:
 
 - Presión/inclinación de tableta vía Windows Ink / WinTab.
-- Comprobador y descargador de actualizaciones integrado (WinHTTP).
 - Puente MCP por named pipe (`\\.\pipe\oniri-mcp`).
 
 ---

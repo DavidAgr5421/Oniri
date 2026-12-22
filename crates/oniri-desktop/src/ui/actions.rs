@@ -70,6 +70,29 @@ impl OniriApp {
         }
     }
 
+    /// Deshace el último paso (o cancela la transformación activa).
+    pub(crate) fn edit_undo(&mut self) {
+        if self.doc.is_transforming() {
+            self.tf_cancel();
+            self.status_msg = "Transformación cancelada".into();
+        } else {
+            self.doc.undo();
+        }
+    }
+
+    /// Rehace el último paso si no hay una transformación abierta.
+    pub(crate) fn edit_redo(&mut self) {
+        if !self.doc.is_transforming() {
+            self.doc.redo();
+        }
+    }
+
+    fn commit_if_transforming(&mut self) {
+        if self.doc.is_transforming() {
+            self.tf_commit();
+        }
+    }
+
     pub(crate) fn run_key_action(&mut self, a: Action) {
         use Action as A;
         match a {
@@ -82,8 +105,8 @@ impl OniriApp {
                 self.io_save(true);
             }
 
-            A::Undo => { self.doc.undo(); }
-            A::Redo => { self.doc.redo(); }
+            A::Undo => { self.edit_undo(); }
+            A::Redo => { self.edit_redo(); }
             A::ClearCel => { self.clear_active_cel(); }
             A::FillColor => {
                 if self.doc.editing_mask() {
@@ -123,17 +146,17 @@ impl OniriApp {
             A::ToolPen => { self.select_tool(RailTool::Pen); }
             A::ToolPencil => { self.select_tool(RailTool::Pencil); }
             A::ToolDecoration => { self.select_tool(RailTool::Decoration); }
-            A::ToolEyedropper => { self.tool_mode = ToolMode::Eyedropper; }
-            A::ToolFill => { self.tool_mode = ToolMode::Fill; }
-            A::ToolGradient => { self.tool_mode = ToolMode::Gradient; }
+            A::ToolEyedropper => { self.commit_if_transforming(); self.tool_mode = ToolMode::Eyedropper; }
+            A::ToolFill => { self.commit_if_transforming(); self.tool_mode = ToolMode::Fill; }
+            A::ToolGradient => { self.commit_if_transforming(); self.tool_mode = ToolMode::Gradient; }
             A::ToolSelect => { self.select_tool(RailTool::Select); }
             A::ToolWand => { self.select_tool(RailTool::Wand); }
             A::ToolMove => { self.tool_mode = ToolMode::Move; }
-            A::ToolShape => { self.tool_mode = ToolMode::Shape; }
-            A::ToolRuler => { self.tool_mode = ToolMode::Ruler; }
-            A::ToolLiquify => { self.tool_mode = ToolMode::Liquify; }
-            A::ToolBlend => { self.tool_mode = ToolMode::Blend; }
-            A::ToolText => { self.tool_mode = ToolMode::Text; }
+            A::ToolShape => { self.commit_if_transforming(); self.tool_mode = ToolMode::Shape; }
+            A::ToolRuler => { self.commit_if_transforming(); self.tool_mode = ToolMode::Ruler; }
+            A::ToolLiquify => { self.commit_if_transforming(); self.tool_mode = ToolMode::Liquify; }
+            A::ToolBlend => { self.commit_if_transforming(); self.tool_mode = ToolMode::Blend; }
+            A::ToolText => { self.commit_if_transforming(); self.tool_mode = ToolMode::Text; }
             A::ToolVector => { self.select_tool(RailTool::Vector); }
             A::ToolBone => { self.select_tool(RailTool::Bone); }
             A::ToolRotate => { self.tool_mode = ToolMode::Rotate; }

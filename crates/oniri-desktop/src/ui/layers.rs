@@ -82,6 +82,8 @@ enum Act {
     CelCopy(usize, i32),
     CelDelete(usize, u32),
     CelRename(usize, u32, String),
+    PasteToCel(usize),
+    PasteNewCel(usize),
     SetMotionParent(u32, Option<u32>),
 }
 
@@ -909,6 +911,17 @@ impl OniriApp {
                         acts.push(Act::Delete);
                         ui.close_menu();
                     }
+                    if l.animated && !l.vector && !is_folder {
+                        ui.separator();
+                        if ui.button("Pegar imagen en este cel").clicked() {
+                            acts.push(Act::PasteToCel(i));
+                            ui.close_menu();
+                        }
+                        if ui.button("Pegar imagen en cel nuevo").clicked() {
+                            acts.push(Act::PasteNewCel(i));
+                            ui.close_menu();
+                        }
+                    }
                     ui.separator();
                     ui.menu_button("Color de capa", |ui| {
                         for (name, c) in TAGS {
@@ -1023,6 +1036,17 @@ impl OniriApp {
                                 }
                                 ui.close_menu();
                             }
+                            if !l.vector {
+                                if ui.button("Pegar imagen en este cel").clicked() {
+                                    acts.push(Act::SelectGoto(i, first));
+                                    acts.push(Act::PasteToCel(i));
+                                    ui.close_menu();
+                                }
+                                if ui.button("Pegar imagen en cel nuevo").clicked() {
+                                    acts.push(Act::PasteNewCel(i));
+                                    ui.close_menu();
+                                }
+                            }
                             if ui.button(egui::RichText::new("Eliminar cel").color(pal::DANGER())).clicked() {
                                 acts.push(Act::CelDelete(i, cid));
                                 ui.close_menu();
@@ -1070,6 +1094,11 @@ impl OniriApp {
     fn layers_apply(&mut self, acts: Vec<Act>) {
         let mut dirty = false;
         for a in acts {
+            if self.doc.is_transforming()
+                && !matches!(a, Act::ToggleVis(_) | Act::ToggleExpand(_) | Act::ToggleMaskEnabled(_) | Act::MaskEnable(_) | Act::Tag(_, _) | Act::Rename(_, _) | Act::CelRename(_, _, _) | Act::CelCopy(_, _) | Act::SetMotionParent(_, _))
+            {
+                self.tf_commit();
+            }
             match a {
                 Act::Select(i) => {
                     if i < self.doc.layers.len() {
@@ -1275,6 +1304,22 @@ impl OniriApp {
                     if i < self.doc.layers.len() && !s.is_empty() {
                         self.doc.active = i;
                         self.doc.anim_rename_cel(c, s.to_string());
+                    }
+                }
+                Act::PasteToCel(i) => {
+                    if i < self.doc.layers.len() {
+                        self.doc.active = i;
+                        self.doc.edit_mask = false;
+                        self.edit_paste();
+                        dirty = true;
+                    }
+                }
+                Act::PasteNewCel(i) => {
+                    if i < self.doc.layers.len() {
+                        self.doc.active = i;
+                        self.doc.edit_mask = false;
+                        self.edit_paste_new_cel();
+                        dirty = true;
                     }
                 }
                 Act::Rename(i, s) => {
