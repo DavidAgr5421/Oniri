@@ -367,6 +367,59 @@ fn resolve_image_paths(lt: &mut crate::document::LightTable, base: Option<&Path>
     }
 }
 
+/// True when the filename ends with `.oniri` or `.oniri.zip` (case-insensitive).
+pub fn is_oniri_path(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else { return false };
+    let lo = name.to_ascii_lowercase();
+    lo.ends_with(".oniri") || lo.ends_with(".oniri.zip")
+}
+
+/// Returns `""` when `manifest.json` is at the ZIP root, or `"<dir>/"` when wrapped in a single
+/// top-level folder (e.g. re-zipped after extraction).
+fn detect_zip_prefix<R: Read + std::io::Seek>(zip: &mut ZipArchive<R>) -> String {
+    if zip.by_name("manifest.json").is_ok() {
+        return String::new();
+    }
+    for i in 0..zip.len() {
+        if let Ok(entry) = zip.by_index(i) {
+            if let Some(prefix) = entry.name().strip_suffix("manifest.json") {
+                if prefix.ends_with('/') && prefix.matches('/').count() == 1 {
+                    return prefix.to_string();
+                }
+            }
+        }
+    }
+    String::new()
+}
+
+/// Checks whether `path` is a ZIP archive containing an Oniri `manifest.json`.
+pub fn is_oniri_archive(path: &Path) -> bool {
+    let Ok(file) = std::fs::File::open(path) else { return false };
+    let Ok(mut zip) = ZipArchive::new(std::io::BufReader::new(file)) else { return false };
+    let prefix = detect_zip_prefix(&mut zip);
+    let Ok(entry) = zip.by_name(&format!("{prefix}manifest.json")) else { return false };
+    let mut bytes = Vec::with_capacity(entry.size().min(1024 * 1024) as usize);
+    if entry.take(1024 * 1024).read_to_end(&mut bytes).is_err() {
+        return false;
+    }
+    serde_json::from_slice::<serde_json::Value>(&bytes)
+        .ok()
+        .and_then(|v| v.get("format").and_then(|f| f.as_str()).map(|s| s == FORMAT))
+        .unwrap_or(false)
+}
+
+/// Reads `preview.png` from an `.oniri`, `.oniri.zip`, or Oniri-project `.zip` archive.
+pub fn read_preview_png(path: &Path) -> Option<Vec<u8>> {
+    const MAX_PREVIEW_BYTES: u64 = 4 * 1024 * 1024;
+    let file = std::fs::File::open(path).ok()?;
+    let mut zip = ZipArchive::new(std::io::BufReader::new(file)).ok()?;
+    let prefix = detect_zip_prefix(&mut zip);
+    let entry = zip.by_name(&format!("{prefix}preview.png")).ok()?;
+    let mut bytes = Vec::with_capacity(entry.size().min(MAX_PREVIEW_BYTES) as usize);
+    entry.take(MAX_PREVIEW_BYTES).read_to_end(&mut bytes).ok()?;
+    Some(bytes)
+}
+
 fn read_entry<R: Read + std::io::Seek>(zip: &mut ZipArchive<R>, name: &str) -> Result<Vec<u8>, String> {
     let mut f = zip.by_name(name).map_err(|e| format!("falta {name}: {e}"))?;
     let mut v = Vec::with_capacity(f.size() as usize);
@@ -380,8 +433,9 @@ pub fn load_project(path: &Path) -> Result<(Document, u32, FrameRange, f32), Str
     let t0 = Instant::now();
     let file = std::fs::File::open(path).map_err(err("abrir"))?;
     let mut zip = ZipArchive::new(std::io::BufReader::new(file)).map_err(err("zip inválido"))?;
+    let prefix = detect_zip_prefix(&mut zip);
     let base = path.parent();
-    let m: Manifest = serde_json::from_slice(&read_entry(&mut zip, "manifest.json")?).map_err(err("manifest"))?;
+    let m: Manifest = serde_json::from_slice(&read_entry(&mut zip, &format!("{prefix}manifest.json"))?).map_err(err("manifest"))?;
     if m.format != FORMAT {
         return Err("no es un proyecto de Oniri".into());
     }
@@ -411,7 +465,7 @@ pub fn load_project(path: &Path) -> Result<(Document, u32, FrameRange, f32), Str
         l.vector_tween = lm.vector_tween.into_iter().map(|(k, v)| (k, v.sanitized())).collect();
         resolve_image_paths(&mut l.lt, base);
         if lm.mask {
-            let d = read_entry(&mut zip, &format!("layers/{}/mask.bin", lm.id))?;
+            let d = read_entry(&mut zip, &format!("{prefix}layers/{}/mask.bin", lm.id))?;
             l.mask = Some(decode_surface(m.width, m.height, &d)?);
         }
         l.clip_below = lm.clip_below;
@@ -424,11 +478,11 @@ pub fn load_project(path: &Path) -> Result<(Document, u32, FrameRange, f32), Str
         l.next_cel = lm.next_cel;
         l.exposure = lm.exposure.into_iter().collect::<BTreeMap<_, _>>();
         if lm.has_static && !lm.folder {
-            let d = read_entry(&mut zip, &format!("surf/{}/static.bin", lm.id))?;
+            let d = read_entry(&mut zip, &format!("{prefix}surf/{}/static.bin", lm.id))?;
             l.static_surf = Some(decode_surface(m.width, m.height, &d)?);
         }
         if lm.vector && !lm.animated {
-            if let Ok(vd) = read_entry(&mut zip, &format!("vec/{}/static.json", lm.id)) {
+            if let Ok(vd) = read_entry(&mut zip, &format!("{prefix}vec/{}/static.json", lm.id)) {
                 if let Ok(mut draw) = serde_json::from_slice::<VectorDrawing>(&vd) {
                     draw.touch();
                     l.static_vector = Some(draw);
@@ -436,10 +490,10 @@ pub fn load_project(path: &Path) -> Result<(Document, u32, FrameRange, f32), Str
             }
         }
         for c in lm.cels {
-            let d = read_entry(&mut zip, &format!("surf/{}/cel_{}.bin", lm.id, c.id))?;
+            let d = read_entry(&mut zip, &format!("{prefix}surf/{}/cel_{}.bin", lm.id, c.id))?;
             let mut cel = Cel::new(c.name, decode_surface(m.width, m.height, &d)?);
             if lm.vector {
-                if let Ok(vd) = read_entry(&mut zip, &format!("vec/{}/cel_{}.json", lm.id, c.id)) {
+                if let Ok(vd) = read_entry(&mut zip, &format!("{prefix}vec/{}/cel_{}.json", lm.id, c.id)) {
                     if let Ok(mut draw) = serde_json::from_slice::<VectorDrawing>(&vd) {
                         draw.touch();
                         cel.set_vector(Some(draw));
@@ -1357,6 +1411,67 @@ mod tests {
         assert!(!d_rast.layers[v_idx].vector);
         assert!(d_rast.undo());
         assert!(d_rast.layers[v_idx].vector);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn oniri_path_and_zip_variants() {
+        assert!(is_oniri_path(Path::new("foo.oniri")));
+        assert!(is_oniri_path(Path::new("foo.ONIRI")));
+        assert!(is_oniri_path(Path::new("foo.oniri.zip")));
+        assert!(is_oniri_path(Path::new("foo.ONIRI.ZIP")));
+        assert!(!is_oniri_path(Path::new("foo.zip")));
+        assert!(!is_oniri_path(Path::new("foo.txt")));
+
+        let dir = std::env::temp_dir().join(format!("oniri_zip_variants_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let src = dir.join("base.oniri");
+        let doc = Document::new(32, 24);
+        save_project(&src, &doc, 12, FrameRange::new(1, 2)).unwrap();
+
+        // `.oniri.zip` copy loads identically.
+        let double_ext = dir.join("base.oniri.zip");
+        std::fs::copy(&src, &double_ext).unwrap();
+        assert!(is_oniri_archive(&double_ext));
+        let (loaded, fps, range, _) = load_project(&double_ext).unwrap();
+        assert_eq!((loaded.width, loaded.height, fps, range), (32, 24, 12, FrameRange::new(1, 2)));
+        assert!(read_preview_png(&double_ext).is_some());
+
+        // Plain `.zip` wrapped in a single top-level folder loads cleanly.
+        let wrapped = dir.join("wrapped.zip");
+        {
+            let mut reader = ZipArchive::new(std::fs::File::open(&src).unwrap()).unwrap();
+            let mut writer = ZipWriter::new(std::fs::File::create(&wrapped).unwrap());
+            let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+            for i in 0..reader.len() {
+                let mut e = reader.by_index(i).unwrap();
+                let name = format!("proj/{}", e.name());
+                let mut buf = Vec::new();
+                e.read_to_end(&mut buf).unwrap();
+                writer.start_file(name, opts).unwrap();
+                writer.write_all(&buf).unwrap();
+            }
+            writer.finish().unwrap();
+        }
+        assert!(is_oniri_archive(&wrapped));
+        let (loaded2, fps2, range2, _) = load_project(&wrapped).unwrap();
+        assert_eq!((loaded2.width, loaded2.height, fps2, range2), (32, 24, 12, FrameRange::new(1, 2)));
+        assert!(read_preview_png(&wrapped).is_some());
+
+        // Regular non-Oniri `.zip` is rejected by `is_oniri_archive` and `load_project`.
+        let plain_zip = dir.join("assets.zip");
+        {
+            let mut writer = ZipWriter::new(std::fs::File::create(&plain_zip).unwrap());
+            let opts = SimpleFileOptions::default();
+            writer.start_file("readme.txt", opts).unwrap();
+            writer.write_all(b"not a project").unwrap();
+            writer.finish().unwrap();
+        }
+        assert!(!is_oniri_archive(&plain_zip));
+        assert!(load_project(&plain_zip).is_err());
 
         std::fs::remove_dir_all(&dir).ok();
     }

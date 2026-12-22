@@ -1358,14 +1358,49 @@ impl eframe::App for OniriApp {
     }
 }
 
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
 /// Project file passed on the command line (file manager "open with", `.desktop` `%f`).
-/// Accepts a plain path or a `file://` URI; flags are ignored.
+/// Accepts a plain path or a percent-encoded `file://` URI; flags are ignored.
 fn startup_file(args: &[String]) -> Option<std::path::PathBuf> {
     args.iter().skip(1).filter(|a| !a.starts_with('-')).find_map(|a| {
-        let raw = a.strip_prefix("file://").unwrap_or(a);
-        let p = std::path::PathBuf::from(raw);
-        let ext_ok = p.extension().and_then(|e| e.to_str()).is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "oniri" | "clip"));
-        (ext_ok && p.is_file()).then_some(p)
+        let p = match a.strip_prefix("file://") {
+            Some(rest) => std::path::PathBuf::from(percent_decode(rest)),
+            None => std::path::PathBuf::from(a),
+        };
+        if !p.is_file() {
+            return None;
+        }
+        let ext = p.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase());
+        let ok = io::is_oniri_path(&p)
+            || matches!(ext.as_deref(), Some("clip"))
+            || (matches!(ext.as_deref(), Some("zip")) && io::is_oniri_archive(&p));
+        ok.then_some(p)
     })
 }
 
@@ -1561,14 +1596,36 @@ mod tests {
     #[test]
     fn startup_file_accepts_paths_and_uris_and_skips_flags() {
         let dir = std::env::temp_dir().join(format!("oniri_startup_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join("a.oniri");
-        std::fs::write(&p, b"x").unwrap();
+        let doc = Document::new(16, 16);
+        io::save_project(&p, &doc, 12, document::FrameRange::new(1, 1)).unwrap();
+
+        let p_zip = dir.join("my drawing.oniri.zip");
+        std::fs::copy(&p, &p_zip).unwrap();
+        let p_oniri_as_zip = dir.join("renamed.zip");
+        std::fs::copy(&p, &p_oniri_as_zip).unwrap();
+        let p_plain_zip = dir.join("other.zip");
+        {
+            let mut w = zip::ZipWriter::new(std::fs::File::create(&p_plain_zip).unwrap());
+            w.start_file("hello.txt", zip::write::SimpleFileOptions::default()).unwrap();
+            std::io::Write::write_all(&mut w, b"hello").unwrap();
+            w.finish().unwrap();
+        }
+
         let s = |v: &str| v.to_string();
         let exe = s("oniri");
         assert_eq!(startup_file(&[exe.clone(), p.to_string_lossy().into()]), Some(p.clone()));
         assert_eq!(startup_file(&[exe.clone(), format!("file://{}", p.display())]), Some(p.clone()));
         assert_eq!(startup_file(&[exe.clone(), s("--gpu"), p.to_string_lossy().into()]), Some(p.clone()));
+        assert_eq!(startup_file(&[exe.clone(), p_zip.to_string_lossy().into()]), Some(p_zip.clone()));
+        assert_eq!(
+            startup_file(&[exe.clone(), format!("file://{}/my%20drawing.oniri.zip", dir.display())]),
+            Some(p_zip.clone())
+        );
+        assert_eq!(startup_file(&[exe.clone(), p_oniri_as_zip.to_string_lossy().into()]), Some(p_oniri_as_zip));
+        assert_eq!(startup_file(&[exe.clone(), p_plain_zip.to_string_lossy().into()]), None);
         assert_eq!(startup_file(&[exe.clone(), s("missing.oniri")]), None);
         assert_eq!(startup_file(&[exe, s("notes.txt")]), None);
         std::fs::remove_dir_all(&dir).ok();

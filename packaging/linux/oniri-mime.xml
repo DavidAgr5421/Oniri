@@ -6,6 +6,7 @@
     <!-- .oniri files are ZIP archives; the glob has priority over the generic zip match. -->
     <sub-class-of type="application/zip"/>
     <icon name="application-x-oniri"/>
+    <glob pattern="*.oniri.zip" weight="90"/>
     <glob pattern="*.oniri" weight="80"/>
   </mime-type>
 </mime-info>

@@ -110,8 +110,8 @@ impl OniriApp {
     /// Selector de "Abrir" (los cambios sin guardar ya se han resuelto).
     pub(super) fn io_open_pick(&mut self) {
         let Some(path) = rfd::FileDialog::new()
-            .add_filter("Proyecto Oniri o Clip Studio", &["oniri", "clip"])
-            .add_filter("Proyecto Oniri", &["oniri"])
+            .add_filter("Proyecto Oniri o Clip Studio", &["oniri", "clip", "zip"])
+            .add_filter("Proyecto Oniri (.oniri, .oniri.zip)", &["oniri", "zip"])
             .add_filter("Clip Studio Paint", &["clip"])
             .pick_file()
         else {

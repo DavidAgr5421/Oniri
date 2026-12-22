@@ -109,17 +109,14 @@ fn preset_by_name(name: &str) -> Option<DocSpec> {
     builtin_presets().into_iter().find(|(n, _)| *n == name).map(|(_, s)| s)
 }
 
-/// Extrae `preview.png` dentro de un proyecto `.oniri` para mostrarlo en las tarjetas recientes.
+/// Extrae `preview.png` dentro de un proyecto `.oniri`, `.oniri.zip` o `.zip` de Oniri para
+/// mostrarlo en las tarjetas recientes.
 pub(crate) fn load_oniri_preview_image(path: &Path) -> Option<egui::ColorImage> {
-    let ext = path.extension()?.to_string_lossy().to_lowercase();
-    if ext != "oniri" {
+    let ext = path.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase());
+    if !crate::io::is_oniri_path(path) && ext.as_deref() != Some("zip") {
         return None;
     }
-    let file = std::fs::File::open(path).ok()?;
-    let mut zip = zip::ZipArchive::new(std::io::BufReader::new(file)).ok()?;
-    let entry = zip.by_name("preview.png").ok()?;
-    let mut bytes = Vec::with_capacity(entry.size().min(4 * 1024 * 1024) as usize);
-    entry.take(4 * 1024 * 1024).read_to_end(&mut bytes).ok()?;
+    let bytes = crate::io::read_preview_png(path)?;
     let img = image::load_from_memory(&bytes).ok()?.to_rgba8();
     let (w, h) = img.dimensions();
     Some(egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], img.as_raw()))
@@ -759,9 +756,14 @@ impl OniriApp {
             paint_template_preview(p, prev_rect, PreviewKind::FilmWide, hovered);
         }
 
-        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("file").to_lowercase();
+        let is_oniri = crate::io::is_oniri_path(path);
+        let ext = if is_oniri {
+            "oniri".to_string()
+        } else {
+            path.extension().and_then(|e| e.to_str()).unwrap_or("file").to_lowercase()
+        };
         let ext_label = format!(".{ext}");
-        let ext_col = if ext == "oniri" { pal::ACCENT_LAVENDER() } else if ext == "clip" { Color32::from_rgb(100, 215, 225) } else { pal::TEXT_DIM() };
+        let ext_col = if is_oniri { pal::ACCENT_LAVENDER() } else if ext == "clip" { Color32::from_rgb(100, 215, 225) } else { pal::TEXT_DIM() };
         let eg = p.layout_no_wrap(ext_label, FontId::monospace(9.5), ext_col);
         let eb = Rect::from_min_size(pos2(prev_rect.right() - eg.size().x - 14.0, prev_rect.bottom() - 21.0), vec2(eg.size().x + 10.0, 16.0));
         p.rect_filled(eb, 4.0, Color32::from_rgba_unmultiplied(18, 15, 28, 225));
