@@ -12,15 +12,17 @@ use std::sync::atomic::{AtomicBool, Ordering};
 mod win;
 #[cfg(windows)]
 pub use win::on_key_message;
+#[cfg(target_os = "linux")]
+mod linux;
 
 /// Tamaño máximo del archivo que se lee del disco.
-const MAX_FILE_BYTES: u64 = 256 << 20;
+pub(super) const MAX_FILE_BYTES: u64 = 256 << 20;
 const IMAGE_EXTS: [&str; 4] = ["png", "jpg", "jpeg", "gif"];
 
 static PASTE_KEY: AtomicBool = AtomicBool::new(false);
 
 /// Recuerda que se pulsó Ctrl+V / Mayús+Insert; la consume `edit_shortcuts`.
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
 pub fn request_paste() {
     PASTE_KEY.store(true, Ordering::Relaxed);
 }
@@ -129,6 +131,57 @@ pub fn image_from_files(paths: &[PathBuf]) -> Result<Option<Pixels>, String> {
     }
     let bytes = std::fs::read(path).map_err(|e| format!("No se pudo leer «{name}»: {e}"))?;
     decode_image(&bytes).map(Some).map_err(|e| format!("No se pudo decodificar «{name}»: {e}"))
+}
+
+/// Lee una imagen del portapapeles del sistema (bitmap o archivo de imagen copiado).
+pub fn read_system_image() -> Result<Option<Pixels>, String> {
+    #[cfg(target_os = "linux")]
+    {
+        linux::read_system_image()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        read_arboard_image()
+    }
+}
+
+/// Escribe una imagen RGBA8 en el portapapeles del sistema.
+pub fn write_system_image(w: u32, h: u32, rgba: &[u8]) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        linux::write_system_image(w, h, rgba)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        write_arboard_image(w, h, rgba)
+    }
+}
+
+fn read_arboard_image() -> Result<Option<Pixels>, String> {
+    let Ok(mut cb) = arboard::Clipboard::new() else { return Ok(None) };
+    match cb.get_image() {
+        Ok(img) => {
+            let (w, h) = (img.width as u32, img.height as u32);
+            let mut rgba = img.bytes.into_owned();
+            opaque_if_alpha_unused(&mut rgba);
+            Ok(Some(Pixels { w, h, rgba }))
+        }
+        Err(e) => {
+            let files = cb.get().file_list().unwrap_or_default();
+            let from_file = image_from_files(&files)?;
+            // Sin imagen en el portapapeles se pega la copia interna; si la había pero no se
+            // pudo leer, se avisa en vez de pegar en silencio algo más antiguo.
+            if from_file.is_none() && !matches!(e, arboard::Error::ContentNotAvailable) {
+                return Err(format!("No se pudo leer la imagen del portapapeles: {e}"));
+            }
+            Ok(from_file)
+        }
+    }
+}
+
+fn write_arboard_image(w: u32, h: u32, rgba: &[u8]) -> bool {
+    let img = arboard::ImageData { width: w as usize, height: h as usize, bytes: std::borrow::Cow::Borrowed(rgba) };
+    arboard::Clipboard::new().and_then(|mut c| c.set_image(img)).is_ok()
 }
 
 /// Algunas aplicaciones dejan alfa 0 en todo el bitmap del portapapeles (sin alfa real): en ese

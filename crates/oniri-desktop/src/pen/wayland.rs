@@ -13,8 +13,9 @@ use std::os::fd::AsRawFd;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use wayland_client::backend::{Backend, ObjectId};
+use wayland_client::protocol::wl_keyboard::{self, WlKeyboard};
 use wayland_client::protocol::wl_registry::WlRegistry;
-use wayland_client::protocol::wl_seat::WlSeat;
+use wayland_client::protocol::wl_seat::{self, WlSeat};
 use wayland_client::protocol::wl_surface::WlSurface;
 use wayland_client::{delegate_noop, event_created_child, Connection, Dispatch, Proxy, QueueHandle, WEnum};
 use wayland_protocols::wp::tablet::zv2::client::{
@@ -40,6 +41,20 @@ const BTN_RIGHT: u32 = 0x111;
 const BTN_MIDDLE: u32 = 0x112;
 const BTN_STYLUS: u32 = 0x14b;
 const BTN_STYLUS2: u32 = 0x14c;
+
+/// Códigos de tecla evdev (`linux/input-event-codes.h`).
+const KEY_V: u32 = 47;
+const KEY_INSERT: u32 = 110;
+
+/// Máscaras XKB estándar en `wl_keyboard::modifiers`.
+const MOD_SHIFT: u32 = 1 << 0;
+const MOD_CTRL: u32 = 1 << 2;
+const MOD_ALT: u32 = 1 << 3;
+const MOD_LOGO: u32 = 1 << 6;
+
+fn is_wayland_paste_key(evdev_key: u32, ctrl: bool, shift: bool, alt: bool, logo: bool) -> bool {
+    !alt && !logo && ((evdev_key == KEY_V && ctrl && !shift) || (evdev_key == KEY_INSERT && shift && !ctrl))
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum EventKind {
@@ -303,6 +318,12 @@ struct TabletState {
     egui_ctx: egui::Context,
     events: Arc<Mutex<VecDeque<WaylandPenEvent>>>,
     seat: Option<WlSeat>,
+    keyboard: Option<WlKeyboard>,
+    keyboard_focused: bool,
+    kb_shift: bool,
+    kb_ctrl: bool,
+    kb_alt: bool,
+    kb_logo: bool,
     manager: Option<ZwpTabletManagerV2>,
     tablet_seat: Option<ZwpTabletSeatV2>,
     tools: HashMap<u32, ToolState>,
@@ -366,7 +387,48 @@ impl Dispatch<ZwpTabletPadGroupV2, ()> for TabletState {
     ]);
 }
 
-delegate_noop!(TabletState: ignore WlSeat);
+impl Dispatch<WlSeat, ()> for TabletState {
+    fn event(state: &mut Self, seat: &WlSeat, event: wl_seat::Event, _: &(), _: &Connection, qh: &QueueHandle<Self>) {
+        if let wl_seat::Event::Capabilities { capabilities: WEnum::Value(caps) } = event {
+            if caps.contains(wl_seat::Capability::Keyboard) && state.keyboard.is_none() {
+                state.keyboard = Some(seat.get_keyboard(qh, ()));
+            }
+        }
+    }
+}
+
+impl Dispatch<WlKeyboard, ()> for TabletState {
+    fn event(state: &mut Self, _: &WlKeyboard, event: wl_keyboard::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        match event {
+            wl_keyboard::Event::Enter { surface, .. } => {
+                state.keyboard_focused = surface.id().protocol_id() == state.main_surface_id;
+            }
+            wl_keyboard::Event::Leave { .. } => {
+                state.keyboard_focused = false;
+                state.kb_shift = false;
+                state.kb_ctrl = false;
+                state.kb_alt = false;
+                state.kb_logo = false;
+            }
+            wl_keyboard::Event::Modifiers { mods_depressed, .. } => {
+                state.kb_shift = mods_depressed & MOD_SHIFT != 0;
+                state.kb_ctrl = mods_depressed & MOD_CTRL != 0;
+                state.kb_alt = mods_depressed & MOD_ALT != 0;
+                state.kb_logo = mods_depressed & MOD_LOGO != 0;
+            }
+            wl_keyboard::Event::Key { key, state: WEnum::Value(wl_keyboard::KeyState::Pressed), .. } => {
+                // egui-winit descarta Ctrl+V cuando el portapapeles no tiene texto; registramos
+                // la petición igual que el gancho de mensajes de Windows.
+                if state.keyboard_focused && is_wayland_paste_key(key, state.kb_ctrl, state.kb_shift, state.kb_alt, state.kb_logo) {
+                    crate::clipboard::request_paste();
+                    state.egui_ctx.request_repaint();
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 delegate_noop!(TabletState: ignore ZwpTabletManagerV2);
 delegate_noop!(TabletState: ignore ZwpTabletPadRingV2);
 delegate_noop!(TabletState: ignore ZwpTabletPadStripV2);
@@ -479,6 +541,12 @@ pub(super) fn start(cc: &eframe::CreationContext) {
         egui_ctx: cc.egui_ctx.clone(),
         events: events.clone(),
         seat: None,
+        keyboard: None,
+        keyboard_focused: false,
+        kb_shift: false,
+        kb_ctrl: false,
+        kb_alt: false,
+        kb_logo: false,
         manager: None,
         tablet_seat: None,
         tools: HashMap::new(),
@@ -489,11 +557,16 @@ pub(super) fn start(cc: &eframe::CreationContext) {
     if queue.roundtrip(&mut state).is_err() {
         return;
     }
-    let (Some(manager), Some(seat)) = (state.manager.clone(), state.seat.clone()) else {
+    if state.seat.is_none() {
         return;
-    };
-    state.tablet_seat = Some(manager.get_tablet_seat(&seat, &qh, ()));
+    }
+    if let (Some(manager), Some(seat)) = (state.manager.clone(), state.seat.clone()) {
+        state.tablet_seat = Some(manager.get_tablet_seat(&seat, &qh, ()));
+    }
     if queue.roundtrip(&mut state).is_err() {
+        return;
+    }
+    if state.tablet_seat.is_none() && state.keyboard.is_none() {
         return;
     }
 
@@ -795,5 +868,16 @@ mod tests {
         assert_eq!(pens[0].sample.tilt_x_deg, 15.0);
         assert!(evs.iter().all(|e| !matches!(e, egui::Event::Touch { .. })));
         assert!(evs.iter().any(|e| matches!(e, egui::Event::PointerMoved(p) if *p == egui::pos2(10.0, 20.0))));
+    }
+
+    #[test]
+    fn wayland_paste_key_chords() {
+        assert!(is_wayland_paste_key(KEY_V, true, false, false, false));
+        assert!(is_wayland_paste_key(KEY_INSERT, false, true, false, false));
+        assert!(!is_wayland_paste_key(KEY_V, false, false, false, false));
+        assert!(!is_wayland_paste_key(KEY_V, true, true, false, false));
+        assert!(!is_wayland_paste_key(KEY_V, true, false, true, false));
+        assert!(!is_wayland_paste_key(KEY_V, true, false, false, true));
+        assert!(!is_wayland_paste_key(KEY_INSERT, true, true, false, false));
     }
 }

@@ -44,8 +44,7 @@ impl OniriApp {
         let mut msg = if cut { "Cortado" } else { "Copiado" }.to_string();
         if r.is_ok() {
             if let Some(f) = self.doc.clipboard_image() {
-                let img = arboard::ImageData { width: f.w as usize, height: f.h as usize, bytes: std::borrow::Cow::Borrowed(&f.rgba) };
-                let written = arboard::Clipboard::new().and_then(|mut c| c.set_image(img)).is_ok();
+                let written = clipboard::write_system_image(f.w, f.h, &f.rgba);
                 // Si no se pudo escribir, el portapapeles del sistema sigue siendo el de antes: su
                 // marca actual basta para que Ctrl+V use la copia interna.
                 self.ui.edit.copy_mark = if written { Some(clipboard::mark(&f.rgba)) } else { clipboard::quick_mark() };
@@ -64,25 +63,7 @@ impl OniriApp {
         if clipboard::unchanged_since(self.ui.edit.copy_mark) {
             return Ok(());
         }
-        let Ok(mut cb) = arboard::Clipboard::new() else { return Ok(()) };
-        let image = match cb.get_image() {
-            Ok(img) => {
-                let (w, h) = (img.width as u32, img.height as u32);
-                let mut rgba = img.bytes.into_owned();
-                clipboard::opaque_if_alpha_unused(&mut rgba);
-                Some(clipboard::Pixels { w, h, rgba })
-            }
-            Err(e) => {
-                let files = cb.get().file_list().unwrap_or_default();
-                let from_file = clipboard::image_from_files(&files)?;
-                // Sin imagen en el portapapeles se pega la copia interna; si la había pero no se
-                // pudo leer, se avisa en vez de pegar en silencio algo más antiguo.
-                if from_file.is_none() && !matches!(e, arboard::Error::ContentNotAvailable) {
-                    return Err(format!("No se pudo leer la imagen del portapapeles: {e}"));
-                }
-                from_file
-            }
-        };
+        let image = clipboard::read_system_image()?;
         if let Some(px) = image {
             let mark = clipboard::mark(&px.rgba);
             if Some(mark) != self.ui.edit.copy_mark {
