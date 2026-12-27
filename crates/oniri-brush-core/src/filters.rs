@@ -21,16 +21,19 @@ impl FilterCore {
         let b_offset = brightness.clamp(-1.0, 1.0) * 255.0;
         let c = contrast.clamp(-0.99, 1.0);
         let factor = (259.0 * (c + 1.0)) / (255.0 * (1.0 - c * 0.99));
+        let mut lut = [0u8; 256];
+        for (i, out) in lut.iter_mut().enumerate() {
+            let adjusted = factor * (i as f32 - 128.0) + 128.0 + b_offset;
+            *out = adjusted.clamp(0.0, 255.0).round() as u8;
+        }
 
         for chunk in rgba.chunks_exact_mut(4) {
             if chunk[3] == 0 {
                 continue;
             }
-            for i in 0..3 {
-                let val = chunk[i] as f32;
-                let adjusted = factor * (val - 128.0) + 128.0 + b_offset;
-                chunk[i] = adjusted.clamp(0.0, 255.0).round() as u8;
-            }
+            chunk[0] = lut[chunk[0] as usize];
+            chunk[1] = lut[chunk[1] as usize];
+            chunk[2] = lut[chunk[2] as usize];
         }
     }
 
@@ -121,31 +124,23 @@ impl FilterCore {
             }
         }
 
-        // Vertical Pass into final u8 buffer
+        // Row-major vertical pass into reusable accumulator (L1 cache friendly).
         let mut dst = vec![0u8; total_pixels * 4];
+        let mut row_acc = vec![0.0f32; width * 4];
+        let kr = k_size as isize;
+        let h_max = height as isize - 1;
         for y in 0..height {
-            for x in 0..width {
-                let mut sum_r = 0.0f32;
-                let mut sum_g = 0.0f32;
-                let mut sum_b = 0.0f32;
-                let mut sum_a = 0.0f32;
-
-                for (ki, &weight) in kernel.iter().enumerate() {
-                    let offset = ki as isize - k_size as isize;
-                    let sample_y = (y as isize + offset).clamp(0, height as isize - 1) as usize;
-                    let idx = (sample_y * width + x) * 4;
-
-                    sum_r += temp[idx] * weight;
-                    sum_g += temp[idx + 1] * weight;
-                    sum_b += temp[idx + 2] * weight;
-                    sum_a += temp[idx + 3] * weight;
+            row_acc.fill(0.0);
+            for (ki, &weight) in kernel.iter().enumerate() {
+                let sample_y = (y as isize + ki as isize - kr).clamp(0, h_max) as usize;
+                let src_row = &temp[sample_y * width * 4..(sample_y + 1) * width * 4];
+                for (acc, &s) in row_acc.iter_mut().zip(src_row.iter()) {
+                    *acc += s * weight;
                 }
-
-                let out_idx = (y * width + x) * 4;
-                dst[out_idx] = sum_r.clamp(0.0, 255.0).round() as u8;
-                dst[out_idx + 1] = sum_g.clamp(0.0, 255.0).round() as u8;
-                dst[out_idx + 2] = sum_b.clamp(0.0, 255.0).round() as u8;
-                dst[out_idx + 3] = sum_a.clamp(0.0, 255.0).round() as u8;
+            }
+            let out_row = &mut dst[y * width * 4..(y + 1) * width * 4];
+            for (o, &acc) in out_row.iter_mut().zip(row_acc.iter()) {
+                *o = acc.clamp(0.0, 255.0).round() as u8;
             }
         }
 

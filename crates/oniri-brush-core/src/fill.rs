@@ -445,66 +445,53 @@ impl SmartFillCore {
             self.obstacles_for_flood[..total].copy_from_slice(&self.obstacle_mask[..total]);
         }
 
-        // BFS exterior desde los 4 bordes del rectángulo
-        self.queue.clear();
+        // Scanline exterior flood-fill from all 4 edges (tiny stack instead of full-canvas BFS queue).
+        let mut stack: Vec<(usize, usize)> = Vec::with_capacity(256);
+        let mut seed_span = |y: usize, x: usize, visited: &mut [u8], obstacles: &[u8]| {
+            let idx = y * w + x;
+            if obstacles[idx] != 0 || visited[idx] != 0 {
+                return;
+            }
+            visited[idx] = 1;
+            stack.push((x, y));
+        };
         for x in 0..w {
-            let top_idx = x;
-            if self.obstacles_for_flood[top_idx] == 0 && self.visited[top_idx] == 0 {
-                self.visited[top_idx] = 1;
-                self.queue.push(top_idx as u32);
-            }
-            let bot_idx = (h - 1) * w + x;
-            if self.obstacles_for_flood[bot_idx] == 0 && self.visited[bot_idx] == 0 {
-                self.visited[bot_idx] = 1;
-                self.queue.push(bot_idx as u32);
-            }
+            seed_span(0, x, &mut self.visited[..total], &self.obstacles_for_flood[..total]);
+            seed_span(h - 1, x, &mut self.visited[..total], &self.obstacles_for_flood[..total]);
         }
         for y in 0..h {
-            let left_idx = y * w;
-            if self.obstacles_for_flood[left_idx] == 0 && self.visited[left_idx] == 0 {
-                self.visited[left_idx] = 1;
-                self.queue.push(left_idx as u32);
-            }
-            let right_idx = y * w + (w - 1);
-            if self.obstacles_for_flood[right_idx] == 0 && self.visited[right_idx] == 0 {
-                self.visited[right_idx] = 1;
-                self.queue.push(right_idx as u32);
-            }
+            seed_span(y, 0, &mut self.visited[..total], &self.obstacles_for_flood[..total]);
+            seed_span(y, w - 1, &mut self.visited[..total], &self.obstacles_for_flood[..total]);
         }
-
-        let mut head = 0usize;
-        while head < self.queue.len() {
-            let curr = self.queue[head] as usize;
-            head += 1;
-            let cx = curr % w;
-            let cy = curr / w;
-
-            if cx > 0 {
-                let left = curr - 1;
-                if self.obstacles_for_flood[left] == 0 && self.visited[left] == 0 {
-                    self.visited[left] = 1;
-                    self.queue.push(left as u32);
-                }
+        while let Some((sx, sy)) = stack.pop() {
+            let row = sy * w;
+            let mut lx = sx;
+            while lx > 0 && self.obstacles_for_flood[row + lx - 1] == 0 {
+                lx -= 1;
+                self.visited[row + lx] = 1;
             }
-            if cx + 1 < w {
-                let right = curr + 1;
-                if self.obstacles_for_flood[right] == 0 && self.visited[right] == 0 {
-                    self.visited[right] = 1;
-                    self.queue.push(right as u32);
-                }
+            let mut rx = sx;
+            while rx + 1 < w && self.obstacles_for_flood[row + rx + 1] == 0 {
+                rx += 1;
+                self.visited[row + rx] = 1;
             }
-            if cy > 0 {
-                let top = curr - w;
-                if self.obstacles_for_flood[top] == 0 && self.visited[top] == 0 {
-                    self.visited[top] = 1;
-                    self.queue.push(top as u32);
+            for ny in [sy.wrapping_sub(1), sy + 1] {
+                if ny >= h {
+                    continue;
                 }
-            }
-            if cy + 1 < h {
-                let bot = curr + w;
-                if self.obstacles_for_flood[bot] == 0 && self.visited[bot] == 0 {
-                    self.visited[bot] = 1;
-                    self.queue.push(bot as u32);
+                let nrow = ny * w;
+                let mut in_seg = false;
+                for x in lx..=rx {
+                    let open = self.obstacles_for_flood[nrow + x] == 0 && self.visited[nrow + x] == 0;
+                    if open {
+                        self.visited[nrow + x] = 1;
+                        if !in_seg {
+                            stack.push((x, ny));
+                            in_seg = true;
+                        }
+                    } else {
+                        in_seg = false;
+                    }
                 }
             }
         }
@@ -742,7 +729,12 @@ impl SmartFillCore {
         if total == 0 || src.len() < total {
             return Vec::new();
         }
-        self.ensure_capacity(total);
+        if self.scratch_a.len() < total {
+            self.scratch_a.resize(total, 0);
+        }
+        if self.final_fill_mask.len() < total {
+            self.final_fill_mask.resize(total, 0);
+        }
         dilate_binary_mask_into(
             src,
             &mut self.scratch_a[..total],
@@ -768,7 +760,15 @@ impl SmartFillCore {
         if total == 0 || src.len() < total {
             return Vec::new();
         }
-        self.ensure_capacity(total);
+        if self.scratch_a.len() < total {
+            self.scratch_a.resize(total, 0);
+        }
+        if self.scratch_b.len() < total {
+            self.scratch_b.resize(total, 0);
+        }
+        if self.final_fill_mask.len() < total {
+            self.final_fill_mask.resize(total, 0);
+        }
         erode_binary_mask_into(
             src,
             &mut self.scratch_a[..total],

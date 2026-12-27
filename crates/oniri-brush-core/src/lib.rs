@@ -338,6 +338,7 @@ impl StrokeEngineCore {
     /// Elimina la instantánea del lienzo
     pub fn clear_canvas_snapshot(&mut self) {
         self.canvas_snapshot.clear();
+        self.canvas_snapshot.shrink_to_fit();
         self.canvas_snapshot_width = 0;
         self.canvas_snapshot_height = 0;
         self.has_canvas_snapshot = false;
@@ -375,6 +376,7 @@ impl StrokeEngineCore {
     /// Elimina la máscara de selección activa
     pub fn clear_selection_mask(&mut self) {
         self.selection_mask.clear();
+        self.selection_mask.shrink_to_fit();
         self.selection_mask_width = 0;
         self.selection_mask_height = 0;
         self.selection_bounds_min_x = 0.0;
@@ -900,7 +902,7 @@ impl StrokeEngineCore {
                     let dy = raw_uy.abs() - half_h;
                     let ox = dx.max(0.0);
                     let oy = dy.max(0.0);
-                    ox.hypot(oy) + dx.max(dy).min(0.0)
+                    (if ox == 0.0 || oy == 0.0 { ox + oy } else { (ox * ox + oy * oy).sqrt() }) + dx.max(dy).min(0.0)
                 } else if is_calligraphic {
                     let rot_x = (raw_ux + raw_uy) * core::f32::consts::FRAC_1_SQRT_2;
                     let rot_y = (-raw_ux + raw_uy) * core::f32::consts::FRAC_1_SQRT_2;
@@ -910,10 +912,10 @@ impl StrokeEngineCore {
                     let dy = rot_y.abs() - half_h;
                     let ox = dx.max(0.0);
                     let oy = dy.max(0.0);
-                    ox.hypot(oy) + dx.max(dy).min(0.0)
+                    (if ox == 0.0 || oy == 0.0 { ox + oy } else { (ox * ox + oy * oy).sqrt() }) + dx.max(dy).min(0.0)
                 } else {
                     let uy = raw_uy / safe_scale_y;
-                    raw_ux.hypot(uy) - r
+                    (raw_ux * raw_ux + uy * uy).sqrt() - r
                 };
 
                 let mut mat_factor = 1.0f32;
@@ -954,7 +956,13 @@ impl StrokeEngineCore {
                             // Pencil / Ink / Charcoal / Bristle02
                             let edge_soft = aa_width.max(r * 0.16);
                             sd += (1.0 - ma) * edge_soft * 0.85;
-                            mat_factor = ma.powf(0.80);
+                            mat_factor = if mat_rgba[m_idx + 3] == 255 {
+                                1.0
+                            } else if mat_rgba[m_idx + 3] == 0 {
+                                0.0
+                            } else {
+                                ma.powf(0.80)
+                            };
                         }
                         _ => {
                             mat_factor = 0.25 + 0.75 * ma;
@@ -1154,7 +1162,7 @@ impl StrokeEngineCore {
 
         // 2. Color Mix y Smudge
         if (self.color_mix > 0.0 || self.smudge > 0.0) && self.has_canvas_snapshot {
-            let sampled = ColorSamplerCore::sample_rgba(
+            let sampled = ColorSamplerCore::sample_rgba_array(
                 &self.canvas_snapshot,
                 self.canvas_snapshot_width,
                 self.canvas_snapshot_height,
@@ -1163,7 +1171,7 @@ impl StrokeEngineCore {
             );
             let is_pure_smudger = self.smudge > 0.0 && self.color_mix >= 0.8;
 
-            if !sampled.is_empty() && sampled[3] > 0.02 {
+            if let Some(sampled) = sampled.filter(|s| s[3] > 0.02) {
                 if self.smudge > 0.0 {
                     if !self.has_smudge_color {
                         self.smudge_r = sampled[0];
@@ -1251,17 +1259,19 @@ impl StrokeEngineCore {
             return;
         }
 
-        self.dabs_buffer.push(x);
-        self.dabs_buffer.push(y);
-        self.dabs_buffer.push(diameter);
-        self.dabs_buffer.push(pressure);
-        self.dabs_buffer.push(resolved_alpha);
-        self.dabs_buffer.push(angle_rad);
-        self.dabs_buffer.push(tip_index);
-        self.dabs_buffer.push(r);
-        self.dabs_buffer.push(g);
-        self.dabs_buffer.push(b);
-        self.dabs_buffer.push(1.0); // flags
+        self.dabs_buffer.extend_from_slice(&[
+            x,
+            y,
+            diameter,
+            pressure,
+            resolved_alpha,
+            angle_rad,
+            tip_index,
+            r,
+            g,
+            b,
+            1.0, // flags
+        ]);
 
         let dirty_pad = diameter * 0.6 + 4.0;
         self.dirty_min_x = self.dirty_min_x.min(x - dirty_pad);

@@ -41,6 +41,33 @@ impl ColorSamplerCore {
     }
 }
 
+impl ColorSamplerCore {
+    /// Stack-allocated variant for internal hot loops (avoids per-dab heap allocation).
+    #[inline]
+    pub(crate) fn sample_rgba_array(
+        buffer: &[u8],
+        width: u32,
+        height: u32,
+        x: f32,
+        y: f32,
+    ) -> Option<[f32; 4]> {
+        let ix = x.floor() as i32;
+        let iy = y.floor() as i32;
+        if ix < 0 || ix >= (width as i32) || iy < 0 || iy >= (height as i32) {
+            return None;
+        }
+        let idx = ((iy as usize) * (width as usize) + (ix as usize)) * 4;
+        if idx + 3 >= buffer.len() {
+            return None;
+        }
+        let a = buffer[idx + 3];
+        if a < 5 {
+            return None;
+        }
+        Some([buffer[idx] as f32, buffer[idx + 1] as f32, buffer[idx + 2] as f32, a as f32 * (1.0 / 255.0)])
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

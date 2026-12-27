@@ -4,6 +4,116 @@ use wasm_bindgen::prelude::*;
 #[wasm_bindgen]
 pub struct SelectionCore;
 
+/// Exact 1D squared Euclidean distance transform (Felzenszwalb-Huttenlocher parabolic envelope).
+/// Runs in O(n) time independent of radius.
+fn edt_1d(f: &[f32], d: &mut [f32], v: &mut [usize], z: &mut [f64]) {
+    const INF: f32 = 1e18;
+    let n = f.len();
+    if n == 0 {
+        return;
+    }
+    let mut k = 0usize;
+    let mut has_any = false;
+    for q in 0..n {
+        let fq = f[q];
+        if fq >= INF {
+            continue;
+        }
+        let fq64 = fq as f64;
+        let q64 = q as f64;
+        if !has_any {
+            has_any = true;
+            k = 0;
+            v[0] = q;
+            z[0] = f64::NEG_INFINITY;
+            z[1] = f64::INFINITY;
+            continue;
+        }
+        let mut s;
+        loop {
+            let r = v[k];
+            let r64 = r as f64;
+            let fr64 = f[r] as f64;
+            s = ((fq64 + q64 * q64) - (fr64 + r64 * r64)) / (2.0 * (q64 - r64));
+            if s > z[k] || k == 0 {
+                break;
+            }
+            k -= 1;
+        }
+        k += 1;
+        v[k] = q;
+        z[k] = s;
+        z[k + 1] = f64::INFINITY;
+    }
+    if !has_any {
+        d.fill(INF);
+        return;
+    }
+    k = 0;
+    for q in 0..n {
+        let q64 = q as f64;
+        while z[k + 1] < q64 {
+            k += 1;
+        }
+        let r = v[k];
+        let diff = q64 - r as f64;
+        d[q] = (diff * diff + f[r] as f64) as f32;
+    }
+}
+
+/// Computes exact Euclidean disk dilation (`invert = false`) or erosion (`invert = true`)
+/// in O(w * h) time regardless of radius `r`, writing 1/0 into `out`.
+fn binary_disk_edt(src_bin: &[u8], w: usize, h: usize, r: i32, invert: bool) -> Vec<u8> {
+    const INF: f32 = 1e18;
+    let total = w * h;
+    let mut grid = vec![INF; total];
+    let target = if invert { 0u8 } else { 1u8 };
+    for i in 0..total {
+        if src_bin[i] == target {
+            grid[i] = 0.0;
+        }
+    }
+    let max_dim = w.max(h);
+    let mut f = vec![0.0f32; max_dim];
+    let mut d = vec![0.0f32; max_dim];
+    let mut v = vec![0usize; max_dim];
+    let mut z = vec![0.0f64; max_dim + 1];
+
+    // Pass 1: horizontal rows (contiguous).
+    for y in 0..h {
+        let row = y * w;
+        f[..w].copy_from_slice(&grid[row..row + w]);
+        edt_1d(&f[..w], &mut d[..w], &mut v[..w], &mut z[..=w]);
+        grid[row..row + w].copy_from_slice(&d[..w]);
+    }
+    // Pass 2: vertical columns.
+    for x in 0..w {
+        for y in 0..h {
+            f[y] = grid[y * w + x];
+        }
+        edt_1d(&f[..h], &mut d[..h], &mut v[..h], &mut z[..=h]);
+        for y in 0..h {
+            grid[y * w + x] = d[y];
+        }
+    }
+    let r_sq = (r * r) as f32;
+    let mut out = vec![0u8; total];
+    if invert {
+        for i in 0..total {
+            if grid[i] > r_sq {
+                out[i] = 1;
+            }
+        }
+    } else {
+        for i in 0..total {
+            if grid[i] <= r_sq {
+                out[i] = 1;
+            }
+        }
+    }
+    out
+}
+
 #[wasm_bindgen]
 impl SelectionCore {
     /// Calcula de manera ultrarrápida los límites de la selección (bounding box)
@@ -75,48 +185,14 @@ impl SelectionCore {
         let stride = if is_rgba { 4 } else { 1 };
         let alpha_offset = if is_rgba { 3 } else { 0 };
 
-        // 1. Extraer máscara binaria (1 si alpha > 128, 0 si no)
         let mut bin = vec![0u8; total];
         for i in 0..total {
-            let a = src_buffer[i * stride + alpha_offset];
-            if a > 128 {
+            if src_buffer[i * stride + alpha_offset] > 128 {
                 bin[i] = 1;
             }
         }
 
-        // 2. Dilatación circular precisa por disco euclidiano
-        let mut dilated = bin.clone();
-        let wi = w as isize;
-        let hi = h as isize;
-        let r_sq = r * r;
-
-        // Optimización separable de 2 pasadas si el radio es grande (> 6),
-        // o dilatación circular euclidiana exacta para radios pequeños/medianos.
-        for y in 0..hi {
-            for x in 0..wi {
-                if bin[(y as usize) * w + (x as usize)] == 1 {
-                    for dy in -r..=r {
-                        let ny = y + (dy as isize);
-                        if ny < 0 || ny >= hi {
-                            continue;
-                        }
-                        let rem_r_sq = r_sq - dy * dy;
-                        if rem_r_sq < 0 {
-                            continue;
-                        }
-                        let max_dx = (rem_r_sq as f32).sqrt().floor() as isize;
-                        let x0 = (x - max_dx).max(0) as usize;
-                        let x1 = (x + max_dx).min(wi - 1) as usize;
-                        let row_offset = (ny as usize) * w;
-                        for nx in x0..=x1 {
-                            dilated[row_offset + nx] = 1;
-                        }
-                    }
-                }
-            }
-        }
-
-        // 3. Escribir resultado a RGBA (#ffffff con alpha 255)
+        let dilated = binary_disk_edt(&bin, w, h, r, false);
         for i in 0..total {
             if dilated[i] == 1 {
                 let p = i * 4;
@@ -150,48 +226,16 @@ impl SelectionCore {
         let stride = if is_rgba { 4 } else { 1 };
         let alpha_offset = if is_rgba { 3 } else { 0 };
 
-        // 1. Extraer máscara invertida (1 si el pixel NO está seleccionado)
-        let mut inverted_bin = vec![0u8; total];
+        let mut bin = vec![0u8; total];
         for i in 0..total {
-            let a = src_buffer[i * stride + alpha_offset];
-            if a <= 128 {
-                inverted_bin[i] = 1;
+            if src_buffer[i * stride + alpha_offset] > 128 {
+                bin[i] = 1;
             }
         }
 
-        // 2. Dilatar la máscara invertida (el fondo come hacia adentro)
-        let mut dilated = inverted_bin.clone();
-        let wi = w as isize;
-        let hi = h as isize;
-        let r_sq = r * r;
-
-        for y in 0..hi {
-            for x in 0..wi {
-                if inverted_bin[(y as usize) * w + (x as usize)] == 1 {
-                    for dy in -r..=r {
-                        let ny = y + (dy as isize);
-                        if ny < 0 || ny >= hi {
-                            continue;
-                        }
-                        let rem_r_sq = r_sq - dy * dy;
-                        if rem_r_sq < 0 {
-                            continue;
-                        }
-                        let max_dx = (rem_r_sq as f32).sqrt().floor() as isize;
-                        let x0 = (x - max_dx).max(0) as usize;
-                        let x1 = (x + max_dx).min(wi - 1) as usize;
-                        let row_offset = (ny as usize) * w;
-                        for nx in x0..=x1 {
-                            dilated[row_offset + nx] = 1;
-                        }
-                    }
-                }
-            }
-        }
-
-        // 3. Los píxeles que queden en 0 en dilated son los que sobrevivieron a la contracción
+        let eroded = binary_disk_edt(&bin, w, h, r, true);
         for i in 0..total {
-            if dilated[i] == 0 {
+            if eroded[i] == 1 {
                 let p = i * 4;
                 output[p] = 255;
                 output[p + 1] = 255;
@@ -572,17 +616,24 @@ impl SelectionCore {
             }
         }
 
-        // Pasada vertical sobre canal alfa y escritura a RGBA
+        // Row-major vertical pass into reusable accumulator (L1 cache friendly).
+        let mut row_acc = vec![0.0f32; w];
+        let kr = kernel_radius as isize;
+        let klen = kernel.len();
         for y in 0..h {
+            row_acc.fill(0.0);
+            for ki in 0..klen {
+                let offset = ki as isize - kr;
+                let ky = (y as isize + offset).clamp(0, h as isize - 1) as usize;
+                let weight = kernel[ki];
+                let src_row = &temp_alpha[ky * w..ky * w + w];
+                for x in 0..w {
+                    row_acc[x] += src_row[x] * weight;
+                }
+            }
             let row_offset = y * w;
             for x in 0..w {
-                let mut a_val = 0.0f32;
-                for ki in 0..kernel.len() {
-                    let offset = ki as isize - kernel_radius as isize;
-                    let ky = ((y as isize + offset).max(0) as usize).min(h - 1);
-                    a_val += temp_alpha[ky * w + x] * kernel[ki];
-                }
-                let final_a = (a_val.round().clamp(0.0, 255.0)) as u8;
+                let final_a = row_acc[x].round().clamp(0.0, 255.0) as u8;
                 if final_a > 0 {
                     let p = (row_offset + x) * 4;
                     output[p] = 255;
@@ -668,5 +719,70 @@ impl SelectionCore {
         }
 
         output
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn naive_disk(src: &[u8], w: usize, h: usize, r: i32, dilate: bool) -> Vec<u8> {
+        let mut out = vec![0u8; w * h];
+        let r2 = r * r;
+        for y in 0..h as i32 {
+            for x in 0..w as i32 {
+                let mut val = if dilate { 0u8 } else { 1u8 };
+                'outer: for dy in -r..=r {
+                    for dx in -r..=r {
+                        if dx * dx + dy * dy > r2 {
+                            continue;
+                        }
+                        let nx = x + dx;
+                        let ny = y + dy;
+                        if nx < 0 || ny < 0 || nx >= w as i32 || ny >= h as i32 {
+                            continue;
+                        }
+                        let p = src[ny as usize * w + nx as usize];
+                        if dilate && p == 1 {
+                            val = 1;
+                            break 'outer;
+                        }
+                        if !dilate && p == 0 {
+                            val = 0;
+                            break 'outer;
+                        }
+                    }
+                }
+                out[y as usize * w + x as usize] = val;
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn edt_morphology_matches_naive_disk() {
+        let (w, h) = (32usize, 28usize);
+        let mut src = vec![0u8; w * h];
+        let mut rgba = vec![0u8; w * h * 4];
+        for y in 6..22 {
+            for x in 7..25 {
+                if (x >= 10 && x <= 21 && y >= 9 && y <= 18) || (x == 7 && y == 14) {
+                    src[y * w + x] = 1;
+                    let p = (y * w + x) * 4;
+                    rgba[p..p + 4].copy_from_slice(&[255, 255, 255, 255]);
+                }
+            }
+        }
+        for r in [3, 5] {
+            let exp = SelectionCore::morphology_expand(&rgba, w as u32, h as u32, r, true);
+            let want_exp = naive_disk(&src, w, h, r, true);
+            let got_exp: Vec<u8> = (0..w * h).map(|i| u8::from(exp[i * 4 + 3] > 128)).collect();
+            assert_eq!(got_exp, want_exp, "expand mismatch at r={r}");
+
+            let con = SelectionCore::morphology_contract(&rgba, w as u32, h as u32, r, true);
+            let want_con = naive_disk(&src, w, h, r, false);
+            let got_con: Vec<u8> = (0..w * h).map(|i| u8::from(con[i * 4 + 3] > 128)).collect();
+            assert_eq!(got_con, want_con, "contract mismatch at r={r}");
+        }
     }
 }
