@@ -393,7 +393,9 @@ pub enum UpdateEvent {
     Applied(Result<String, String>),
 }
 
-pub fn check_latest_async(channel: UpdateChannel, tx: Sender<UpdateEvent>) {
+pub type WakeCallback = Box<dyn FnOnce() + Send>;
+
+pub fn check_latest_async(channel: UpdateChannel, tx: Sender<UpdateEvent>, wake: Option<WakeCallback>) {
     let _ = std::thread::Builder::new().name("oniri-updater".into()).spawn(move || {
         let res = match channel {
             UpdateChannel::Stable => {
@@ -420,24 +422,38 @@ pub fn check_latest_async(channel: UpdateChannel, tx: Sender<UpdateEvent>) {
             }
         };
         let _ = tx.send(UpdateEvent::Checked(res));
+        if let Some(w) = wake {
+            w();
+        }
     });
 }
 
-pub fn download_asset_async(url: String, file_name: String, tx: Sender<UpdateEvent>) {
+pub fn download_asset_async(url: String, file_name: String, tx: Sender<UpdateEvent>, wake: Option<WakeCallback>) {
     let _ = std::thread::Builder::new().name("oniri-updater-dl".into()).spawn(move || {
-        let dest = std::env::temp_dir().join(file_name);
+        let safe_name = Path::new(&file_name)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|s| !s.is_empty() && *s != "." && *s != "..")
+            .unwrap_or("oniri-update.bin");
+        let dest = std::env::temp_dir().join(safe_name);
         let res = http_get_bytes(&url, MAX_ASSET_BYTES, false).and_then(|bytes| {
             std::fs::write(&dest, &bytes).map_err(|e| format!("error guardando actualización: {e}"))?;
             Ok(dest)
         });
         let _ = tx.send(UpdateEvent::Downloaded(res));
+        if let Some(w) = wake {
+            w();
+        }
     });
 }
 
-pub fn apply_downloaded_update_async(path: PathBuf, tx: Sender<UpdateEvent>) {
+pub fn apply_downloaded_update_async(path: PathBuf, tx: Sender<UpdateEvent>, wake: Option<WakeCallback>) {
     let _ = std::thread::Builder::new().name("oniri-updater-apply".into()).spawn(move || {
         let res = apply_downloaded_update(&path);
         let _ = tx.send(UpdateEvent::Applied(res));
+        if let Some(w) = wake {
+            w();
+        }
     });
 }
 
@@ -519,8 +535,9 @@ fn apply_downloaded_update(path: &Path) -> Result<String, String> {
         if let Some(install_sh) = find_install_script(&extract_dir) {
             let status = std::process::Command::new("bash")
                 .arg(&install_sh)
-                .status()
-                .map_err(|e| format!("no se pudo ejecutar install.sh: {e}"))?;
+                .status();
+            let _ = std::fs::remove_dir_all(&extract_dir);
+            let status = status.map_err(|e| format!("no se pudo ejecutar install.sh: {e}"))?;
             if !status.success() {
                 return Err(format!("install.sh terminó con error ({status})"));
             }
@@ -528,6 +545,7 @@ fn apply_downloaded_update(path: &Path) -> Result<String, String> {
                 "Actualización instalada en ~/.local/bin/oniri. Reinicia Oniri para aplicar la nueva versión.".into(),
             );
         }
+        let _ = std::fs::remove_dir_all(&extract_dir);
     }
     if let Some(parent) = path.parent() {
         let _ = std::process::Command::new("xdg-open").arg(parent).spawn();
@@ -711,9 +729,10 @@ fn http_get_bytes(url: &str, max_bytes: usize, accept_json: bool) -> Result<Vec<
     use std::process::{Command, Stdio};
 
     let ua = format!("Oniri/{CURRENT_VERSION}");
+    let curl_max_time = if accept_json { "20" } else { "300" };
     let mut curl_cmd = Command::new("curl");
     curl_cmd
-        .args(["-fsSL", "--max-time", "30", "--connect-timeout", "10", "-A", &ua]);
+        .args(["-fsSL", "--max-time", curl_max_time, "--connect-timeout", "10", "-A", &ua]);
     if accept_json {
         curl_cmd.args(["-H", "Accept: application/vnd.github+json"]);
     }
@@ -725,8 +744,9 @@ fn http_get_bytes(url: &str, max_bytes: usize, accept_json: bool) -> Result<Vec<
         Err(e) => return Err(format!("no se pudo iniciar curl: {e}")),
     }
 
+    let wget_timeout = if accept_json { "--timeout=20" } else { "--timeout=60" };
     let mut wget_cmd = Command::new("wget");
-    wget_cmd.args(["-qO-", "--timeout=30", &format!("--user-agent={ua}")]);
+    wget_cmd.args(["-qO-", wget_timeout, &format!("--user-agent={ua}")]);
     if accept_json {
         wget_cmd.arg("--header=Accept: application/vnd.github+json");
     }

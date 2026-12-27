@@ -1624,7 +1624,7 @@ fn main() -> eframe::Result<()> {
                 app.load_workspaces(workspace::profiles::Workspaces::config_path());
                 app.load_anim_prefs(document::AnimPrefs::default_path());
                 app.init_welcome();
-                app.init_updater(updater::UpdaterPrefs::default_path());
+                app.init_updater(updater::UpdaterPrefs::default_path(), Some(&cc.egui_ctx));
                 if let Some(p) = open_file {
                     app.io_open_path(p);
                 }

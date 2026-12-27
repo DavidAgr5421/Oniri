@@ -812,7 +812,8 @@ impl OniriApp {
             || self.subtool_dialog_open()
             || self.workspace_dialog_open()
             || self.recovery_open()
-            || self.confirm_open();
+            || self.confirm_open()
+            || self.ui.updater.open;
         if !other_modal && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
             self.ui.welcome.open = false;
             return;
@@ -823,7 +824,7 @@ impl OniriApp {
         let filter = self.ui.welcome.filter;
         let err_msg = self.ui.welcome.error.clone();
         let has_update = self.ui.updater.has_available_update();
-        let update_ver = self.ui.updater.latest.as_ref().map(|r| r.version.clone());
+        let update_ver = self.ui.updater.latest.as_ref().map(|r| r.badge_label());
         let mut startup_flag = self.ui.welcome.show_on_startup;
         let recent_snapshot = self.ui.welcome.recent.clone();
 
@@ -851,7 +852,7 @@ impl OniriApp {
                     ui.add_space(6.0);
                     if has_update {
                         if let Some(v) = &update_ver {
-                            let ub = egui::Button::new(egui::RichText::new(format!("Actualización v{v}")).size(11.5).color(pal::HIGHLIGHT()))
+                            let ub = egui::Button::new(egui::RichText::new(format!("Actualización {v}")).size(11.5).color(pal::HIGHLIGHT()))
                                 .fill(pal::HIGHLIGHT().gamma_multiply(0.14))
                                 .stroke(Stroke::new(1.0_f32, pal::HIGHLIGHT().gamma_multiply(0.5)))
                                 .corner_radius(6.0)

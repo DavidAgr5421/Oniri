@@ -3,14 +3,21 @@
 use super::prelude::*;
 use crate::updater::{
     apply_downloaded_update_async, check_latest_async, display_version, download_asset_async, is_dev_build,
-    open_url_in_browser, ReleaseInfo, UpdateChannel, UpdateEvent, UpdaterPrefs, BUILD_CHANNEL, DEV_BRANCH,
-    REPO_NAME, REPO_OWNER,
+    open_url_in_browser, ReleaseInfo, UpdateChannel, UpdateEvent, UpdaterPrefs, WakeCallback, BUILD_CHANNEL,
+    DEV_BRANCH, REPO_NAME, REPO_OWNER,
 };
 use std::path::PathBuf;
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::time::Duration;
+
+fn wake_cb(ctx: Option<&egui::Context>) -> Option<WakeCallback> {
+    ctx.cloned().map(|c| Box::new(move || c.request_repaint()) as WakeCallback)
+}
 
 pub(crate) struct UpdaterUi {
     pub open: bool,
+    pub welcome_prompted: bool,
+    was_welcome_open: bool,
     pub prefs: UpdaterPrefs,
     pub prefs_path: Option<PathBuf>,
     pub checking: bool,
@@ -26,6 +33,8 @@ impl Default for UpdaterUi {
     fn default() -> Self {
         Self {
             open: false,
+            welcome_prompted: false,
+            was_welcome_open: false,
             prefs: UpdaterPrefs::default(),
             prefs_path: None,
             checking: false,
@@ -54,15 +63,15 @@ impl UpdaterUi {
 }
 
 impl OniriApp {
-    pub(crate) fn init_updater(&mut self, path: PathBuf) {
+    pub(crate) fn init_updater(&mut self, path: PathBuf, ctx: Option<&egui::Context>) {
         self.ui.updater.prefs = UpdaterPrefs::load_from(&path);
         self.ui.updater.prefs_path = Some(path);
         if self.ui.updater.prefs.auto_check {
-            self.trigger_update_check(false);
+            self.trigger_update_check(false, ctx);
         }
     }
 
-    pub(crate) fn trigger_update_check(&mut self, open_dialog: bool) {
+    pub(crate) fn trigger_update_check(&mut self, open_dialog: bool, ctx: Option<&egui::Context>) {
         if open_dialog {
             self.ui.updater.open = true;
         }
@@ -77,57 +86,100 @@ impl OniriApp {
             UpdateChannel::Stable => "Comprobando lanzamientos en GitHub Releases…".into(),
             UpdateChannel::Dev => format!("Comprobando últimos commits en {DEV_BRANCH} (canal Dev)…"),
         });
-        check_latest_async(channel, tx);
+        check_latest_async(channel, tx, wake_cb(ctx));
     }
 
     pub(crate) fn poll_updater(&mut self, ctx: &egui::Context) {
-        let Some(rx) = &self.ui.updater.rx else { return };
-        if let Ok(ev) = rx.try_recv() {
-            match ev {
-                UpdateEvent::Checked(Ok(info)) => {
-                    self.ui.updater.checking = false;
-                    let newer = info.is_newer_than_current();
-                    let cur = display_version();
-                    self.ui.updater.status = Some(match info.channel {
-                        UpdateChannel::Stable => {
-                            if newer {
-                                format!("¡Nueva versión estable disponible: {}!", info.badge_label())
-                            } else {
-                                format!("Oniri está actualizado ({cur}).")
+        if let Some(rx) = &self.ui.updater.rx {
+            match rx.try_recv() {
+                Ok(ev) => {
+                    match ev {
+                        UpdateEvent::Checked(Ok(info)) => {
+                            self.ui.updater.checking = false;
+                            let changed = self.ui.updater.latest.as_ref().is_none_or(|prev| {
+                                prev.channel != info.channel
+                                    || prev.version != info.version
+                                    || prev.commit_sha != info.commit_sha
+                            });
+                            if changed {
+                                self.ui.updater.downloaded_path = None;
+                                self.ui.updater.welcome_prompted = false;
                             }
+                            let newer = info.is_newer_than_current();
+                            let cur = display_version();
+                            self.ui.updater.status = Some(match info.channel {
+                                UpdateChannel::Stable => {
+                                    if newer {
+                                        format!("¡Nueva versión estable disponible: {}!", info.badge_label())
+                                    } else {
+                                        format!("Oniri está actualizado ({cur}).")
+                                    }
+                                }
+                                UpdateChannel::Dev => {
+                                    if newer {
+                                        format!("¡Nuevo commit disponible en Dev: {}!", info.badge_label())
+                                    } else {
+                                        format!("Ya estás en el último commit de {DEV_BRANCH} ({cur}).")
+                                    }
+                                }
+                            });
+                            self.ui.updater.latest = Some(info);
                         }
-                        UpdateChannel::Dev => {
-                            if newer {
-                                format!("¡Nuevo commit disponible en Dev: {}!", info.badge_label())
-                            } else {
-                                format!("Ya estás en el último commit de {DEV_BRANCH} ({cur}).")
-                            }
+                        UpdateEvent::Checked(Err(e)) => {
+                            self.ui.updater.checking = false;
+                            self.ui.updater.status = Some(format!("No se pudo comprobar: {e}"));
                         }
-                    });
-                    self.ui.updater.latest = Some(info);
+                        UpdateEvent::Downloaded(Ok(path)) => {
+                            self.ui.updater.downloading = false;
+                            self.ui.updater.status = Some(format!("Descargado en {}", path.display()));
+                            self.ui.updater.downloaded_path = Some(path);
+                        }
+                        UpdateEvent::Downloaded(Err(e)) => {
+                            self.ui.updater.downloading = false;
+                            self.ui.updater.status = Some(format!("Error al descargar: {e}"));
+                        }
+                        UpdateEvent::Applied(Ok(msg)) => {
+                            self.ui.updater.applying = false;
+                            self.ui.updater.status = Some(msg);
+                        }
+                        UpdateEvent::Applied(Err(e)) => {
+                            self.ui.updater.applying = false;
+                            self.ui.updater.status = Some(format!("Error al instalar: {e}"));
+                        }
+                    }
+                    self.ui.updater.rx = None;
+                    ctx.request_repaint();
                 }
-                UpdateEvent::Checked(Err(e)) => {
+                Err(TryRecvError::Disconnected) => {
+                    self.ui.updater.rx = None;
                     self.ui.updater.checking = false;
-                    self.ui.updater.status = Some(format!("No se pudo comprobar: {e}"));
-                }
-                UpdateEvent::Downloaded(Ok(path)) => {
                     self.ui.updater.downloading = false;
-                    self.ui.updater.status = Some(format!("Descargado en {}", path.display()));
-                    self.ui.updater.downloaded_path = Some(path);
-                }
-                UpdateEvent::Downloaded(Err(e)) => {
-                    self.ui.updater.downloading = false;
-                    self.ui.updater.status = Some(format!("Error al descargar: {e}"));
-                }
-                UpdateEvent::Applied(Ok(msg)) => {
                     self.ui.updater.applying = false;
-                    self.ui.updater.status = Some(msg);
+                    ctx.request_repaint();
                 }
-                UpdateEvent::Applied(Err(e)) => {
-                    self.ui.updater.applying = false;
-                    self.ui.updater.status = Some(format!("Error al instalar: {e}"));
+                Err(TryRecvError::Empty) => {
+                    if self.ui.updater.checking || self.ui.updater.downloading || self.ui.updater.applying {
+                        ctx.request_repaint_after(Duration::from_millis(250));
+                    }
                 }
             }
+        }
+
+        // Always pop up update advice when the welcome screen is shown (including on reopen)
+        // once any blocking recovery/confirm dialog is cleared.
+        let welcome_open = self.welcome_open();
+        if welcome_open && !self.ui.updater.was_welcome_open {
+            self.ui.updater.welcome_prompted = false;
+        }
+        self.ui.updater.was_welcome_open = welcome_open;
+        if welcome_open
+            && !self.ui.updater.welcome_prompted
+            && self.ui.updater.has_available_update()
+            && !self.recovery_open()
+            && !self.confirm_open()
+        {
+            self.ui.updater.open = true;
+            self.ui.updater.welcome_prompted = true;
             ctx.request_repaint();
         }
     }
@@ -232,7 +284,9 @@ impl OniriApp {
         if channel_changed {
             self.ui.updater.latest = None;
             self.ui.updater.downloaded_path = None;
-            self.trigger_update_check(false);
+            self.ui.updater.welcome_prompted = false;
+            let ui_ctx = ui.ctx().clone();
+            self.trigger_update_check(false, Some(&ui_ctx));
         }
     }
 
@@ -241,13 +295,26 @@ impl OniriApp {
             return;
         }
         let mut open = self.ui.updater.open;
+        let mut close_after = false;
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+            open = false;
+        }
         let mut save_prefs = false;
         let cur_ver = display_version();
         let active_channel = self.ui.updater.prefs.channel;
+        let title = if self.ui.updater.has_available_update() {
+            "¡Actualización disponible!"
+        } else {
+            "Actualizaciones de Oniri"
+        };
 
-        egui::Window::new("Actualizaciones de Oniri")
+        egui::Window::new(title)
+            .id(egui::Id::new("oniri_updater_window"))
             .open(&mut open)
             .resizable(false)
+            .collapsible(false)
+            .default_pos(ctx.screen_rect().center())
+            .pivot(egui::Align2::CENTER_CENTER)
             .default_width(430.0)
             .show(ctx, |ui| {
                 super::widgets::card_frame(ui, |ui| {
@@ -318,7 +385,7 @@ impl OniriApp {
                                     self.ui.updater.rx = Some(rx);
                                     self.ui.updater.applying = true;
                                     self.ui.updater.status = Some("Aplicando actualización…".into());
-                                    apply_downloaded_update_async(dl_path, tx);
+                                    apply_downloaded_update_async(dl_path, tx, wake_cb(Some(ctx)));
                                 }
                             } else if let (Some(name), Some(url)) = (rel.asset_name.clone(), rel.asset_url.clone()) {
                                 let dl_label = if self.ui.updater.downloading {
@@ -339,7 +406,7 @@ impl OniriApp {
                                     self.ui.updater.rx = Some(rx);
                                     self.ui.updater.downloading = true;
                                     self.ui.updater.status = Some(format!("Descargando {name}…"));
-                                    download_asset_async(url, name, tx);
+                                    download_asset_async(url, name, tx, wake_cb(Some(ctx)));
                                 }
                             } else {
                                 ui.label(
@@ -347,6 +414,9 @@ impl OniriApp {
                                         .size(10.5)
                                         .color(pal::TEXT_DIM()),
                                 );
+                            }
+                            if ui.button("Más tarde").clicked() {
+                                close_after = true;
                             }
                             let skip_label = match rel.channel {
                                 UpdateChannel::Stable => "Omitir esta versión",
@@ -362,6 +432,7 @@ impl OniriApp {
                                     }
                                 }
                                 save_prefs = true;
+                                close_after = true;
                             }
                         }
                         if ui.button("Abrir en GitHub").clicked() {
@@ -399,7 +470,8 @@ impl OniriApp {
                 ui.separator();
                 ui.horizontal(|ui| {
                     if ui.add_enabled(!self.ui.updater.checking, egui::Button::new("Buscar ahora")).clicked() {
-                        self.trigger_update_check(true);
+                        let ui_ctx = ui.ctx().clone();
+                        self.trigger_update_check(true, Some(&ui_ctx));
                     }
                     if ui
                         .checkbox(&mut self.ui.updater.prefs.auto_check, "Buscar automáticamente al iniciar")
@@ -412,6 +484,116 @@ impl OniriApp {
         if save_prefs {
             self.ui.updater.save_prefs();
         }
-        self.ui.updater.open = open;
+        self.ui.updater.open = open && !close_after;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::appearance::Appearance;
+
+    fn sample_newer_release() -> ReleaseInfo {
+        ReleaseInfo {
+            version: "99.0.0".into(),
+            tag: "v99.0.0".into(),
+            title: "Oniri 99.0.0".into(),
+            notes: "Test update".into(),
+            html_url: "https://example.com/release".into(),
+            asset_name: Some("Oniri-99.0.0-linux-x64.tar.gz".into()),
+            asset_url: Some("https://example.com/oniri.tar.gz".into()),
+            asset_size: 123,
+            channel: UpdateChannel::Stable,
+            commit_sha: None,
+            published_at: None,
+        }
+    }
+
+    #[test]
+    fn welcome_screen_auto_pops_updater_when_update_arrives() {
+        let ctx = egui::Context::default();
+        let mut app = OniriApp::new(None, Appearance::default());
+        app.ui.welcome.open = true;
+        let (tx, rx) = mpsc::channel();
+        app.ui.updater.rx = Some(rx);
+        app.ui.updater.checking = true;
+        tx.send(UpdateEvent::Checked(Ok(sample_newer_release()))).unwrap();
+
+        app.poll_updater(&ctx);
+        assert!(!app.ui.updater.checking);
+        assert!(app.ui.updater.open);
+        assert!(app.ui.updater.welcome_prompted);
+
+        // Dismissing keeps it closed while staying on the welcome screen.
+        app.ui.updater.open = false;
+        app.poll_updater(&ctx);
+        assert!(!app.ui.updater.open);
+
+        // Leaving and reopening the welcome screen pops the advice up again.
+        app.ui.welcome.open = false;
+        app.poll_updater(&ctx);
+        assert!(!app.ui.updater.open);
+        app.ui.welcome.open = true;
+        app.poll_updater(&ctx);
+        assert!(app.ui.updater.open);
+    }
+
+    #[test]
+    fn welcome_popup_waits_for_recovery_modal() {
+        let ctx = egui::Context::default();
+        let mut app = OniriApp::new(None, Appearance::default());
+        app.ui.welcome.open = true;
+        app.ui.updater.latest = Some(sample_newer_release());
+        let dir = std::env::temp_dir().join(format!("oniri_upd_rec_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let rec = dir.join("recovery");
+        std::fs::create_dir_all(&rec).unwrap();
+        std::fs::write(rec.join("s_dead_1_1.oniri"), b"dummy").unwrap();
+        std::fs::write(
+            rec.join("s_dead_1_1.json"),
+            r#"{"session_id":"s_dead_1_1","pid":0,"saved_at_unix":1,"original_path":null,"doc_name":"Doc","width":16,"height":16,"fps":12,"layer_count":1}"#,
+        )
+        .unwrap();
+        app.init_autosave_at(dir.join("autosave.json"), rec);
+        assert!(app.recovery_open());
+
+        app.poll_updater(&ctx);
+        assert!(!app.ui.updater.open);
+
+        app.discard_recovery_entry(0);
+        assert!(!app.recovery_open());
+        app.poll_updater(&ctx);
+        assert!(app.ui.updater.open);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn skipped_version_does_not_auto_popup() {
+        let ctx = egui::Context::default();
+        let mut app = OniriApp::new(None, Appearance::default());
+        app.ui.welcome.open = true;
+        let rel = sample_newer_release();
+        app.ui.updater.prefs.skipped_version = Some(rel.version.clone());
+        app.ui.updater.latest = Some(rel);
+        app.poll_updater(&ctx);
+        assert!(!app.ui.updater.open);
+    }
+
+    #[test]
+    fn disconnected_channel_clears_busy_flags() {
+        let ctx = egui::Context::default();
+        let mut app = OniriApp::new(None, Appearance::default());
+        let (tx, rx) = mpsc::channel::<UpdateEvent>();
+        drop(tx);
+        app.ui.updater.rx = Some(rx);
+        app.ui.updater.checking = true;
+        app.ui.updater.downloading = true;
+        app.ui.updater.applying = true;
+
+        app.poll_updater(&ctx);
+        assert!(!app.ui.updater.checking);
+        assert!(!app.ui.updater.downloading);
+        assert!(!app.ui.updater.applying);
+        assert!(app.ui.updater.rx.is_none());
     }
 }

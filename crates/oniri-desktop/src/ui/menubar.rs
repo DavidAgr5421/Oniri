@@ -394,7 +394,8 @@ impl OniriApp {
                 ui.close_menu();
             }
             if menu_item(ui, "Buscar actualizaciones…", "", true).clicked() {
-                self.trigger_update_check(true);
+                let ui_ctx = ui.ctx().clone();
+                self.trigger_update_check(true, Some(&ui_ctx));
                 ui.close_menu();
             }
             disabled_items(ui, &[("Documentación", "")]);

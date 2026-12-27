@@ -357,7 +357,8 @@ impl OniriApp {
                 .add_enabled(!self.ui.updater.checking, egui::Button::new("Buscar actualizaciones ahora"))
                 .clicked()
             {
-                self.trigger_update_check(false);
+                let ui_ctx = ui.ctx().clone();
+                self.trigger_update_check(false, Some(&ui_ctx));
             }
             if super::widgets::primary_button(ui, "Abrir ventana de actualizaciones").clicked() {
                 self.ui.updater.open = true;
