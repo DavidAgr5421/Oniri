@@ -31,7 +31,6 @@ use rayon::prelude::*;
 use rusqlite::types::Value;
 use rusqlite::Connection;
 use serde::Serialize;
-use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -281,10 +280,6 @@ impl Builder {
     }
 }
 
-thread_local! {
-    static SCRATCH: RefCell<Scratch> = RefCell::new(Scratch::new());
-}
-
 struct Scratch {
     z: flate2::Decompress,
     raw: Vec<u8>,
@@ -313,15 +308,13 @@ struct DecodeStats {
     failed: AtomicUsize,
 }
 
-/// Trabajos por lote: acota el pico de RAM (cada lote se comprime antes de empezar el siguiente).
-const DECODE_BATCH: usize = 8;
-
 /// Descodifica todos los trabajos por lotes. `on_progress` se llama desde el hilo que invoca.
 /// Las superficies de cels (`Job::pack`) salen ya comprimidas.
 fn decode_jobs(jobs: &[Job], w: u32, h: u32, on_progress: &dyn Fn(f32), report: &mut ImportReport) -> Vec<Surf> {
     let mut out = Vec::with_capacity(jobs.len());
-    let nb = jobs.len().div_ceil(DECODE_BATCH).max(1);
-    for (bi, batch) in jobs.chunks(DECODE_BATCH).enumerate() {
+    let batch_size = (64 * 1024 * 1024 / (w as usize * h as usize * 4).max(1)).clamp(2, 8);
+    let nb = jobs.len().div_ceil(batch_size).max(1);
+    for (bi, batch) in jobs.chunks(batch_size).enumerate() {
         let prog = |p: f32| on_progress((bi as f32 + p) / nb as f32);
         let surfs = decode_batch(batch, w, h, &prog, report);
         let packed: Vec<Surf> = batch
@@ -348,9 +341,9 @@ fn decode_batch(jobs: &[Job], w: u32, h: u32, on_progress: &dyn Fn(f32), report:
 
     std::thread::scope(|s| {
         let worker = s.spawn(|| {
-            tasks.par_iter().for_each(|(ji, rec)| {
+            tasks.par_iter().for_each_init(Scratch::new, |sc, (ji, rec)| {
                 let (job, b) = (&jobs[*ji], &builders[*ji]);
-                decode_block(job, b, rec, &stats);
+                decode_block(job, b, rec, &stats, sc);
                 done.fetch_add(1, Ordering::Relaxed);
             });
         });
@@ -365,7 +358,7 @@ fn decode_batch(jobs: &[Job], w: u32, h: u32, on_progress: &dyn Fn(f32), report:
     builders.into_iter().map(Builder::finish).collect()
 }
 
-fn decode_block(job: &Job, b: &Builder, rec: &BlockRec, stats: &DecodeStats) {
+fn decode_block(job: &Job, b: &Builder, rec: &BlockRec, stats: &DecodeStats, sc: &mut Scratch) {
     let at = &job.attr;
     if rec.index >= at.bx * at.by {
         return;
@@ -373,29 +366,26 @@ fn decode_block(job: &Job, b: &Builder, rec: &BlockRec, stats: &DecodeStats) {
     let (bx, by) = (rec.index % at.bx, rec.index / at.bx);
     let (x0, y0) = (job.ox + (bx * BLOCK) as i64, job.oy + (by * BLOCK) as i64);
     let (vw, vh) = (BLOCK.min(at.width - bx * BLOCK), BLOCK.min(at.height - by * BLOCK));
-    SCRATCH.with(|sc| {
-        let sc = &mut *sc.borrow_mut();
-        let Some(z) = rec.zlib else {
-            // Bloque no guardado: solo importa si el offscreen se inicializa con color (no máscaras).
-            if !job.mask {
-                if let Some(a) = at.init_alpha.filter(|a| *a != 0) {
-                    for p in sc.rgba.chunks_exact_mut(4) {
-                        p.copy_from_slice(&[255, 255, 255, a]);
-                    }
-                    b.blit(&sc.rgba, x0, y0, vw, vh);
+    let Some(z) = rec.zlib else {
+        // Bloque no guardado: solo importa si el offscreen se inicializa con color (no máscaras).
+        if !job.mask {
+            if let Some(a) = at.init_alpha.filter(|a| *a != 0) {
+                for p in sc.rgba.chunks_exact_mut(4) {
+                    p.copy_from_slice(&[255, 255, 255, a]);
                 }
+                b.blit(&sc.rgba, x0, y0, vw, vh);
             }
-            return;
-        };
-        stats.stored.fetch_add(1, Ordering::Relaxed);
-        let need = at.block_bytes();
-        if !inflate_into(&mut sc.z, z, &mut sc.raw, need) {
-            stats.failed.fetch_add(1, Ordering::Relaxed);
-            return;
         }
-        block_to_rgba(at, &sc.raw, job.mask, &mut sc.rgba);
-        b.blit(&sc.rgba, x0, y0, vw, vh);
-    });
+        return;
+    };
+    stats.stored.fetch_add(1, Ordering::Relaxed);
+    let need = at.block_bytes();
+    if !inflate_into(&mut sc.z, z, &mut sc.raw, need) {
+        stats.failed.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    block_to_rgba(at, &sc.raw, job.mask, &mut sc.rgba);
+    b.blit(&sc.rgba, x0, y0, vw, vh);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -633,6 +623,9 @@ impl<'a, 'c> Planner<'a, 'c> {
                         self.jobs[j].pack = true;
                     }
                     let mask = self.pixel_job(ci, true);
+                    if let Some(j) = mask {
+                        self.jobs[j].pack = true;
+                    }
                     let cel_op = (r.int("LayerOpacity") as f32 / 256.0).clamp(0.0, 1.0);
                     cels.push(CelPlan { name, parts: vec![(ci, px, cel_op)], mask });
                 }
@@ -1034,7 +1027,10 @@ pub fn import_clip_bytes(data: &[u8], name: &str, progress: &dyn Fn(f32)) -> Res
         .into_iter()
         .filter_map(|r| Some((r.int("MainId"), (r.bytes("Attribute")?.to_vec(), r.bytes("BlockData")?.to_vec()))))
         .collect();
-    let tables = Tables { layers, layer_idx, mipmap, mipmap_info, offscreen };
+    let mut tables = Tables { layers, layer_idx, mipmap, mipmap_info, offscreen };
+    let has_dpi = canvas.real("CanvasResolution") >= 1.0;
+    let root_id = canvas.int("CanvasRootFolder");
+    drop(canvas_rows);
 
     // Línea de tiempo y pistas
     let timelines = read_table(&conn, "TimeLine")?;
@@ -1077,16 +1073,26 @@ pub fn import_clip_bytes(data: &[u8], name: &str, progress: &dyn Fn(f32)) -> Res
             cur = tr.int("TrackNextIndex");
         }
     }
+    drop(timelines);
+    drop(track_rows);
+    drop(track_idx);
+    drop(conn);
     report.timings.database_ms = ms(t0);
     progress(0.03);
 
     // 2. plan
     let t0 = Instant::now();
-    let root_id = canvas.int("CanvasRootFolder");
     let root = tables.layer_idx.get(&root_id).copied().or_else(|| tables.layers.iter().position(|r| r.int("LayerType") == 256)).ok_or("no se encontró la carpeta raíz de capas")?;
     let mut planner = Planner { t: &tables, c: &container, jobs: Vec::new(), tracks: &tracks, report: &mut report };
     let plans = planner.plan_children(root);
     let jobs = std::mem::take(&mut planner.jobs);
+    drop(tracks);
+    tables.mipmap.clear();
+    tables.mipmap.shrink_to_fit();
+    tables.mipmap_info.clear();
+    tables.mipmap_info.shrink_to_fit();
+    tables.offscreen.clear();
+    tables.offscreen.shrink_to_fit();
     report.timings.plan_ms = ms(t0);
     progress(0.05);
 
@@ -1129,7 +1135,7 @@ pub fn import_clip_bytes(data: &[u8], name: &str, progress: &dyn Fn(f32)) -> Res
     let active = out.iter().rposition(|l| !l.folder && l.paper.is_none()).unwrap_or(0);
     let mut doc = Document::from_layers(w, h, out, active, frame);
     // Sin resolución en el archivo queda la predeterminada (`dpi` se había forzado a >= 1).
-    if canvas.real("CanvasResolution") >= 1.0 {
+    if has_dpi {
         doc.set_meta(DocMeta { dpi: dpi as f32, ..DocMeta::default() });
     }
     report.fps = fps;
