@@ -3,10 +3,19 @@
   <mime-type type="application/x-oniri">
     <comment>Oniri project</comment>
     <comment xml:lang="es">Proyecto de Oniri</comment>
-    <!-- .oniri files are ZIP archives; the glob has priority over the generic zip match. -->
+    <!-- .oniri files are ZIP archives; higher glob weights + sub-class-of let xdgmime prefer application/x-oniri over application/zip. -->
     <sub-class-of type="application/zip"/>
     <icon name="application-x-oniri"/>
     <glob pattern="*.oniri.zip" weight="90"/>
+    <glob pattern="*.oniri (1).zip" weight="90"/>
+    <glob pattern="*.oniri (2).zip" weight="90"/>
+    <glob pattern="*.oniri (3).zip" weight="90"/>
+    <glob pattern="*.oniri (4).zip" weight="90"/>
+    <glob pattern="*.oniri (5).zip" weight="90"/>
+    <glob pattern="*.oniri (6).zip" weight="90"/>
+    <glob pattern="*.oniri (7).zip" weight="90"/>
+    <glob pattern="*.oniri (8).zip" weight="90"/>
+    <glob pattern="*.oniri (9).zip" weight="90"/>
     <glob pattern="*.oniri" weight="80"/>
   </mime-type>
 </mime-info>
