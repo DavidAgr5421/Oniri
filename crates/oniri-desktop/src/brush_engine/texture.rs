@@ -66,11 +66,10 @@ fn generate(k: PaperKind) -> PaperTex {
     PaperTex { v: raw.iter().map(|&v| (((v - mn) / span) * 255.0 + 0.5) as u8).collect() }
 }
 
-static TEXTURES: OnceLock<Vec<PaperTex>> = OnceLock::new();
+static TEXTURES: [OnceLock<PaperTex>; PaperKind::ALL.len()] = [const { OnceLock::new() }; PaperKind::ALL.len()];
 
 pub fn paper_texture(k: PaperKind) -> &'static PaperTex {
-    let all = TEXTURES.get_or_init(|| PaperKind::ALL.iter().map(|k| generate(*k)).collect());
-    &all[kind_index(k)]
+    TEXTURES[kind_index(k)].get_or_init(|| generate(k))
 }
 
 /// Tabla `byte de textura → multiplicador base` (contraste / brillo / invertir ya aplicados). La

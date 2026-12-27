@@ -18,13 +18,17 @@ use super::params::{BrushParams, StrokeBlend};
 // Espacio de color (OkLab / sRGB)
 // ---------------------------------------------------------------------------------------------
 
-#[inline]
-fn srgb_to_lin(c: f32) -> f32 {
-    if c <= 0.04045 {
-        c / 12.92
-    } else {
-        ((c + 0.055) / 1.055).powf(2.4)
-    }
+fn srgb_to_lin_u8(v: u8) -> f32 {
+    static LUT: std::sync::OnceLock<[f32; 256]> = std::sync::OnceLock::new();
+    let lut = LUT.get_or_init(|| {
+        let mut t = [0.0f32; 256];
+        for (i, slot) in t.iter_mut().enumerate() {
+            let c = i as f32 / 255.0;
+            *slot = if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) };
+        }
+        t
+    });
+    lut[v as usize]
 }
 
 #[inline]
@@ -39,7 +43,7 @@ fn lin_to_srgb(c: f32) -> f32 {
 
 /// sRGB 0..255 → OkLab.
 pub fn to_oklab(c: [u8; 3]) -> [f32; 3] {
-    let (r, g, b) = (srgb_to_lin(c[0] as f32 / 255.0), srgb_to_lin(c[1] as f32 / 255.0), srgb_to_lin(c[2] as f32 / 255.0));
+    let (r, g, b) = (srgb_to_lin_u8(c[0]), srgb_to_lin_u8(c[1]), srgb_to_lin_u8(c[2]));
     let l = (0.412_221_46 * r + 0.536_332_55 * g + 0.051_445_995 * b).cbrt();
     let m = (0.211_903_5 * r + 0.680_699_5 * g + 0.107_396_96 * b).cbrt();
     let s = (0.088_302_46 * r + 0.281_718_85 * g + 0.629_978_7 * b).cbrt();
@@ -193,13 +197,29 @@ impl MixHook {
         add(0.0, 0.0, 2.0);
         let r1 = r * 0.55 * spread;
         let r2 = r * 0.9 * spread;
-        for i in 0..6 {
-            let a = i as f32 * std::f32::consts::TAU / 6.0;
-            add(a.cos() * r1, a.sin() * r1, 1.0);
+        const RING6: [(f32, f32); 6] = [
+            (1.0, 0.0),
+            (0.5, 0.866_025_4),
+            (-0.5, 0.866_025_4),
+            (-1.0, 0.0),
+            (-0.5, -0.866_025_4),
+            (0.5, -0.866_025_4),
+        ];
+        const RING8: [(f32, f32); 8] = [
+            (0.923_879_5, 0.382_683_43),
+            (0.382_683_43, 0.923_879_5),
+            (-0.382_683_43, 0.923_879_5),
+            (-0.923_879_5, 0.382_683_43),
+            (-0.923_879_5, -0.382_683_43),
+            (-0.382_683_43, -0.923_879_5),
+            (0.382_683_43, -0.923_879_5),
+            (0.923_879_5, -0.382_683_43),
+        ];
+        for (cx, sy) in RING6 {
+            add(cx * r1, sy * r1, 1.0);
         }
-        for i in 0..8 {
-            let a = (i as f32 + 0.5) * std::f32::consts::TAU / 8.0;
-            add(a.cos() * r2, a.sin() * r2, 1.0);
+        for (cx, sy) in RING8 {
+            add(cx * r2, sy * r2, 1.0);
         }
         if wa <= 0.0 {
             return ([0.0; 3], 0.0);

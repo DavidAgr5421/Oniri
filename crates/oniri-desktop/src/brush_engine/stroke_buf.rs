@@ -14,24 +14,28 @@ pub type Rect = [u32; 4];
 
 pub struct SbTile {
     /// Cobertura acumulada del trazo, 0..65535.
-    pub alpha: Vec<u16>,
-    pub rgb: Vec<u8>,
+    pub alpha: [u16; PX],
+    pub rgb: [u8; PX * 3],
     /// Estado previo de la capa en esta tesela (RGBA no premultiplicado).
-    pub base: Vec<u8>,
-    /// Refuerzo de borde (agua), 0..255.
-    pub edge: Vec<u8>,
-    /// Alfa del color destino en modo `replace` (difuminar/dedo/clonar), 0..255.
-    pub ta: Vec<u8>,
+    pub base: [u8; PX * 4],
+    /// Refuerzo de borde (agua), 0..255 (lazy).
+    pub edge: Option<Box<[u8; PX]>>,
+    /// Alfa del color destino en modo `replace` (difuminar/dedo/clonar), 0..255 (lazy).
+    pub ta: Option<Box<[u8; PX]>>,
 }
 
 impl SbTile {
     fn new() -> Box<Self> {
-        Box::new(Self { alpha: vec![0; PX], rgb: vec![0; PX * 3], base: vec![0; PX * 4], edge: vec![0; PX], ta: vec![0; PX] })
+        Box::new(Self { alpha: [0; PX], rgb: [0; PX * 3], base: [0; PX * 4], edge: None, ta: None })
     }
     fn clear(&mut self) {
         self.alpha.fill(0);
-        self.ta.fill(0);
-        self.edge.fill(0);
+        if let Some(ta) = self.ta.as_deref_mut() {
+            ta.fill(0);
+        }
+        if let Some(edge) = self.edge.as_deref_mut() {
+            edge.fill(0);
+        }
     }
 }
 
@@ -117,11 +121,20 @@ impl StrokeBuf {
         let idx = (ty * self.tx + tx) as usize;
         if self.tiles[idx].is_none() {
             let mut t = self.pool.pop().unwrap_or_else(SbTile::new);
-            t.base.fill(0);
             let (x0, y0) = (tx * TSU, ty * TSU);
             let rect = [x0, y0, (x0 + TSU).min(self.w), (y0 + TSU).min(self.h)];
             let base = &mut t.base;
+            let mut copied_full = false;
             canvas.for_each_chunk_mut(rect, false, &mut |buf, stride, ox, oy, area| {
+                if area == [x0, y0, x0 + TSU, y0 + TSU] && stride == TS {
+                    base.copy_from_slice(&buf[..PX * 4]);
+                    copied_full = true;
+                    return;
+                }
+                if !copied_full {
+                    base.fill(0);
+                    copied_full = true;
+                }
                 for y in area[1]..area[3] {
                     let src = (((y - oy) as usize) * stride + (area[0] - ox) as usize) * 4;
                     let dst = (((y - y0) as usize) * TS + (area[0] - x0) as usize) * 4;
@@ -129,6 +142,9 @@ impl StrokeBuf {
                     base[dst..dst + n].copy_from_slice(&buf[src..src + n]);
                 }
             });
+            if !copied_full {
+                base.fill(0);
+            }
             self.tiles[idx] = Some(t);
             self.used.push(idx as u32);
         }
@@ -170,7 +186,7 @@ impl StrokeBuf {
         let ba = b[3] as f32 / 255.0;
         if self.replace {
             // Interpolación premultiplicada hacia (color destino, alfa destino).
-            let ta = t.ta[li] as f32 / 255.0;
+            let ta = t.ta.as_deref().map_or(0u8, |a| a[li]) as f32 / 255.0;
             let out_a = ba * (1.0 - a) + ta * a;
             let mut o = [0u8; 4];
             if out_a > 1e-6 {
@@ -261,10 +277,12 @@ impl StrokeBuf {
                         let mut dark = 0.0;
                         sa *= cfg.opacity;
                         if let Some(e) = &cfg.edge {
-                            let ev = t.edge[li] as f32 * (1.0 / 255.0);
-                            if ev > 0.0 {
-                                sa = (sa * (1.0 + e.alpha_gain * ev)).min(1.0);
-                                dark = e.value_gain * ev;
+                            if let Some(edge) = t.edge.as_deref() {
+                                let ev = edge[li] as f32 * (1.0 / 255.0);
+                                if ev > 0.0 {
+                                    sa = (sa * (1.0 + e.alpha_gain * ev)).min(1.0);
+                                    dark = e.value_gain * ev;
+                                }
                             }
                         }
                         let o = (row + (xx - ox) as usize) * 4;
@@ -283,7 +301,7 @@ impl StrokeBuf {
                         if cfg.replace {
                             let w = sa.min(1.0);
                             let ba = base[3] as f32 * (1.0 / 255.0);
-                            let ta = t.ta[li] as f32 * (1.0 / 255.0);
+                            let ta = t.ta.as_deref().map_or(0u8, |a| a[li]) as f32 * (1.0 / 255.0);
                             let out_a = ba * (1.0 - w) + ta * w;
                             if out_a <= 1e-6 {
                                 buf[o..o + 4].fill(0);
@@ -335,21 +353,34 @@ fn blend_fn(mode: StrokeBlend, cb: f32, cs: f32) -> f32 {
 #[inline]
 pub fn blend_pixel(out: &mut [u8], base: &[u8], sc: [f32; 3], sa: f32, mode: StrokeBlend) {
     let ab = base[3] as f32 * (1.0 / 255.0);
+    if ab <= 0.0 || sa >= 1.0 && mode == StrokeBlend::Normal {
+        if sa <= 0.0 {
+            return;
+        }
+        out[0] = (sc[0] + 0.5).clamp(0.0, 255.0) as u8;
+        out[1] = (sc[1] + 0.5).clamp(0.0, 255.0) as u8;
+        out[2] = (sc[2] + 0.5).clamp(0.0, 255.0) as u8;
+        out[3] = (sa * 255.0 + 0.5).min(255.0) as u8;
+        return;
+    }
     let ar = sa + ab * (1.0 - sa);
     if ar <= 0.0 {
         return;
     }
     if mode == StrokeBlend::Normal || mode == StrokeBlend::Erase {
+        let inv_ar = 1.0 / ar;
+        let k_dst = ab * (1.0 - sa);
         for k in 0..3 {
-            let v = (sc[k] * sa + base[k] as f32 * ab * (1.0 - sa)) / ar;
+            let v = (sc[k] * sa + base[k] as f32 * k_dst) * inv_ar;
             out[k] = (v + 0.5).clamp(0.0, 255.0) as u8;
         }
     } else {
+        let inv_ar = 1.0 / ar;
         for k in 0..3 {
             let cb = base[k] as f32 * (1.0 / 255.0);
             let cs = sc[k] * (1.0 / 255.0);
             let b = blend_fn(mode, cb, cs);
-            let v = ((1.0 - sa) * ab * cb + sa * ((1.0 - ab) * cs + ab * b)) / ar;
+            let v = ((1.0 - sa) * ab * cb + sa * ((1.0 - ab) * cs + ab * b)) * inv_ar;
             out[k] = (v * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
         }
     }

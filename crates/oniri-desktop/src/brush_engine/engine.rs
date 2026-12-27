@@ -244,7 +244,10 @@ fn stamp_shape<F: Fn(f32, f32) -> f32>(
                     let o = li * 3;
                     if ao == 0.0 {
                         t.rgb[o..o + 3].copy_from_slice(&color);
-                        t.ta[li] = pa;
+                        if replace {
+                            let ta = t.ta.get_or_insert_with(|| Box::new([0; TS * TS]));
+                            ta[li] = pa;
+                        }
                     } else if replace {
                         // Sobre-composición del destino: el sello nuevo domina (k = a / alfa acumulado).
                         let k = (a * 65535.0 / an).min(1.0);
@@ -252,8 +255,9 @@ fn stamp_shape<F: Fn(f32, f32) -> f32>(
                             let old = t.rgb[o + ch] as f32;
                             t.rgb[o + ch] = (old + (color[ch] as f32 - old) * k + 0.5) as u8;
                         }
-                        let old = t.ta[li] as f32;
-                        t.ta[li] = (old + (pa as f32 - old) * k + 0.5) as u8;
+                        let ta = t.ta.get_or_insert_with(|| Box::new([0; TS * TS]));
+                        let old = ta[li] as f32;
+                        ta[li] = (old + (pa as f32 - old) * k + 0.5) as u8;
                     } else if !const_color && an > 0.0 {
                         let k = add / an;
                         for ch in 0..3 {
@@ -626,8 +630,7 @@ impl StrokeEngine {
         let patch_ref = patch.as_ref();
 
         let const_color = !has_hook && (!jit.is_active() || jit.per_stroke);
-        let lut = self.lut;
-        let tex = texture_on.then(|| TexDab { mode: tex_mode, tex: paper_texture(tex_kind), scale: tex_scale, lut: &lut, density: tex_density.clamp(0.0, 1.0) });
+        let tex = texture_on.then(|| TexDab { mode: tex_mode, tex: paper_texture(tex_kind), scale: tex_scale, lut: &self.lut, density: tex_density.clamp(0.0, 1.0) });
         let dual_dab = dual.enabled.then(|| DualDab {
             img: tip_image(dual.tip),
             k: TIP_N as f32 / dual.size.max(2.0),
@@ -682,12 +685,20 @@ impl StrokeEngine {
             match tip {
                 TipShape::Round => {
                     let soft = (1.0 - hardness) * r;
+                    let inv_thick = 1.0 / thick;
+                    let outer_r = r + 1.0;
+                    let outer_r2 = outer_r * outer_r;
+                    let inner_r = (r - soft - 1.0).max(0.0);
+                    let inner_r2 = inner_r * inner_r;
                     stamp_shape(&mut self.buf, canvas, x, y, r + 2.0, flow, color, const_color, tex_ref, dual_ref, patch_ref, move |dx, dy| {
                         let u = dx * cs + dy * sn;
-                        let v = (-dx * sn + dy * cs) / thick;
+                        let v = (-dx * sn + dy * cs) * inv_thick;
                         let d2 = u * u + v * v;
-                        if d2 > (r + 1.0) * (r + 1.0) {
+                        if d2 > outer_r2 {
                             return 0.0;
+                        }
+                        if inner_r > 0.0 && d2 <= inner_r2 {
+                            return 1.0;
                         }
                         edge_coverage(r, d2.sqrt(), 0.75, soft)
                     })
