@@ -685,8 +685,8 @@ fn fill_polygon_scanline(surf: &mut TiledSurface, poly: &[[f32; 2]], color: [u8;
     }
 }
 
-/// Rasteriza un `VectorStroke` en `surf` usando el motor de pinceles real (`StrokeEngine`).
-pub fn rasterize_stroke_into(surf: &mut TiledSurface, stroke: &VectorStroke) {
+/// Rasteriza un `VectorStroke` en `surf` usando un `StrokeEngine` reutilizable.
+fn rasterize_stroke_into_with(surf: &mut TiledSurface, stroke: &VectorStroke, engine: &mut StrokeEngine) {
     let flat = flatten_stroke(stroke, 0.35);
     if flat.is_empty() {
         return;
@@ -716,7 +716,6 @@ pub fn rasterize_stroke_into(surf: &mut TiledSurface, stroke: &VectorStroke) {
     // los anchos ya vienen explícitamente en cada `VectorPoint`.
     prm.taper_start = 0.0;
 
-    let mut engine = StrokeEngine::new();
     let (p0, w0, _) = flat[0];
     engine.begin(surf, &prm, stroke.color, false, egui::pos2(p0[0], p0[1]), (w0 / max_w).clamp(0.01, 1.0));
     for &(p, w, _) in &flat[1..] {
@@ -725,11 +724,18 @@ pub fn rasterize_stroke_into(surf: &mut TiledSurface, stroke: &VectorStroke) {
     engine.finish(surf);
 }
 
+/// Rasteriza un `VectorStroke` en `surf` usando el motor de pinceles real (`StrokeEngine`).
+pub fn rasterize_stroke_into(surf: &mut TiledSurface, stroke: &VectorStroke) {
+    let mut engine = StrokeEngine::new();
+    rasterize_stroke_into_with(surf, stroke, &mut engine);
+}
+
 /// Rasteriza un `VectorDrawing` completo en un `TiledSurface` nuevo de tamaño `(w, h)`.
 pub fn rasterize_vector_drawing(drawing: &VectorDrawing, w: u32, h: u32) -> TiledSurface {
     let mut surf = TiledSurface::new(w, h);
+    let mut engine = StrokeEngine::new();
     for stroke in &drawing.strokes {
-        rasterize_stroke_into(&mut surf, stroke);
+        rasterize_stroke_into_with(&mut surf, stroke, &mut engine);
     }
     surf
 }
@@ -1173,16 +1179,16 @@ fn polyline_to_stroke(samples: &[([f32; 2], f32, f32)], template: &VectorStroke)
 fn sample_at_arc(flat: &[([f32; 2], f32, f32)], cum: &[f32], s: f32) -> ([f32; 2], f32, f32) {
     let total = *cum.last().unwrap_or(&0.0);
     let s = s.clamp(0.0, total);
-    for i in 0..(cum.len() - 1) {
-        if s <= cum[i + 1] {
-            let len = (cum[i + 1] - cum[i]).max(1e-6);
-            let t = ((s - cum[i]) / len).clamp(0.0, 1.0);
-            let a = flat[i];
-            let b = flat[i + 1];
-            return (lerp2(a.0, b.0, t), a.1 + (b.1 - a.1) * t, a.2 + (b.2 - a.2) * t);
-        }
+    if cum.len() < 2 {
+        return *flat.last().unwrap();
     }
-    *flat.last().unwrap()
+    let idx = cum.partition_point(|&v| v < s);
+    let i = idx.saturating_sub(1).min(cum.len() - 2);
+    let len = (cum[i + 1] - cum[i]).max(1e-6);
+    let t = ((s - cum[i]) / len).clamp(0.0, 1.0);
+    let a = flat[i];
+    let b = flat[i + 1];
+    (lerp2(a.0, b.0, t), a.1 + (b.1 - a.1) * t, a.2 + (b.2 - a.2) * t)
 }
 
 fn cumulative_lengths(flat: &[([f32; 2], f32, f32)]) -> Vec<f32> {

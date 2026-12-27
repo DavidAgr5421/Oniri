@@ -17,11 +17,12 @@
 //! con los valores por defecto y las apps anteriores lo ignoran.
 
 use crate::document::{check_load_size, sanitize_motion, Armature, BlendMode, Camera2D, Cel, DocMeta, Document, Ease, FrameRange, Layer, LightTable, MotionMap, Ranges, VectorDrawing, MAX_FRAME, MIN_START_FRAME};
-use crate::tiles::{TiledSurface, TILE_BYTES};
+use crate::tiles::{PackedSurface, TiledSurface, TILE_BYTES};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
@@ -136,29 +137,65 @@ fn err<E: std::fmt::Display>(ctx: &'static str) -> impl Fn(E) -> String {
     move |e| format!("{ctx}: {e}")
 }
 
-fn encode_surface(s: &TiledSurface) -> Vec<u8> {
-    let mut out = Vec::with_capacity(s.allocated_tiles() * (TILE_BYTES + 4));
+const MAX_JSON_BYTES: u64 = 32 * 1024 * 1024;
+
+fn write_hot_surface<W: Write>(w: &mut W, s: &TiledSurface) -> Result<(), String> {
     for t in s.allocated_indices() {
-        out.extend_from_slice(&(t as u32).to_le_bytes());
-        out.extend_from_slice(s.tile(t).unwrap());
+        w.write_all(&(t as u32).to_le_bytes()).map_err(err("zip"))?;
+        w.write_all(s.tile(t).unwrap()).map_err(err("zip"))?;
     }
-    out
+    Ok(())
 }
 
-fn decode_surface(w: u32, h: u32, data: &[u8]) -> Result<TiledSurface, String> {
+fn write_packed_surface<W: Write>(w: &mut W, p: &PackedSurface, scratch: &mut [u8; TILE_BYTES]) -> Result<(), String> {
+    for t in 0..p.tile_count() {
+        if p.unpack_tile_into(t, scratch) {
+            w.write_all(&(t as u32).to_le_bytes()).map_err(err("zip"))?;
+            w.write_all(scratch).map_err(err("zip"))?;
+        }
+    }
+    Ok(())
+}
+
+fn write_cel_ref<W: Write>(w: &mut W, cel: &Cel, scratch: &mut [u8; TILE_BYTES]) -> Result<(), String> {
+    if let Some(p) = cel.packed() {
+        write_packed_surface(w, p, scratch)
+    } else {
+        write_hot_surface(w, cel.surf())
+    }
+}
+
+fn decode_surface_reader<R: Read>(w: u32, h: u32, r: &mut R) -> Result<TiledSurface, String> {
     let mut s = TiledSurface::new(w, h);
     let rec = TILE_BYTES + 4;
-    if data.len() % rec != 0 {
-        return Err("superficie corrupta".into());
-    }
-    for c in data.chunks_exact(rec) {
-        let t = u32::from_le_bytes([c[0], c[1], c[2], c[3]]) as usize;
+    let mut buf = vec![0u8; rec];
+    loop {
+        let mut read = 0usize;
+        while read < rec {
+            match r.read(&mut buf[read..]) {
+                Ok(0) => {
+                    if read == 0 {
+                        return Ok(s);
+                    }
+                    return Err("superficie corrupta".into());
+                }
+                Ok(n) => read += n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(format!("leer zip: {e}")),
+            }
+        }
+        let t = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
         if t >= s.tile_count() {
             return Err("índice de tesela fuera de rango".into());
         }
-        s.replace_tile(t, Some(c[4..].to_vec().into_boxed_slice()));
+        s.replace_tile(t, Some(buf[4..].to_vec().into_boxed_slice()));
     }
-    Ok(s)
+}
+
+#[cfg(test)]
+fn decode_surface(w: u32, h: u32, data: &[u8]) -> Result<TiledSurface, String> {
+    let mut cursor = std::io::Cursor::new(data);
+    decode_surface_reader(w, h, &mut cursor)
 }
 
 fn blend_table(folder: bool) -> &'static [BlendMode] {
@@ -239,6 +276,193 @@ pub fn content_fingerprint(doc: &Document, fps: u32, range: FrameRange) -> Vec<u
     serde_json::to_vec(&(doc.width, doc.height, fps, range.start, range.end, export, doc.meta(), layers, cam, &doc.armatures)).unwrap_or_default()
 }
 
+struct Hash128 {
+    a: u64,
+    b: u64,
+}
+
+impl Hash128 {
+    fn new() -> Self {
+        Self { a: 0xcbf29ce484222325, b: 0x9e3779b97f4a7c15 }
+    }
+
+    #[inline]
+    fn write_bytes(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.a ^= byte as u64;
+            self.a = self.a.wrapping_mul(0x100000001b3);
+            self.b = self.b.rotate_left(7) ^ (byte as u64);
+            self.b = self.b.wrapping_mul(0xbf58476d1ce4e5b9);
+        }
+    }
+
+    #[inline]
+    fn u32(&mut self, v: u32) {
+        self.write_bytes(&v.to_le_bytes());
+    }
+    #[inline]
+    fn i32(&mut self, v: i32) {
+        self.write_bytes(&v.to_le_bytes());
+    }
+    #[inline]
+    fn u64(&mut self, v: u64) {
+        self.write_bytes(&v.to_le_bytes());
+    }
+    #[inline]
+    fn f32(&mut self, v: f32) {
+        self.u32(v.to_bits());
+    }
+    #[inline]
+    fn bool(&mut self, v: bool) {
+        self.write_bytes(&[v as u8]);
+    }
+    #[inline]
+    fn str(&mut self, s: &str) {
+        self.u64(s.len() as u64);
+        self.write_bytes(s.as_bytes());
+    }
+    #[inline]
+    fn opt_rgb(&mut self, c: Option<[u8; 3]>) {
+        match c {
+            Some(rgb) => {
+                self.write_bytes(&[1]);
+                self.write_bytes(&rgb);
+            }
+            None => self.write_bytes(&[0]),
+        }
+    }
+    fn finish(self) -> u128 {
+        ((self.a as u128) << 64) | (self.b as u128)
+    }
+}
+
+impl std::io::Write for Hash128 {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.write_bytes(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Zero-allocation streaming hash over the exact same fields as [`content_fingerprint`].
+pub(crate) fn content_hash(doc: &Document, fps: u32, range: FrameRange) -> u128 {
+    let mut h = Hash128::new();
+    h.u32(doc.width);
+    h.u32(doc.height);
+    h.u32(fps);
+    h.i32(range.start);
+    h.i32(range.end);
+    match export_pair(doc) {
+        Some((s, e)) => {
+            h.bool(true);
+            h.i32(s);
+            h.i32(e);
+        }
+        None => h.bool(false),
+    }
+    let meta = doc.meta();
+    if *meta == DocMeta::default() {
+        h.bool(false);
+    } else {
+        h.bool(true);
+        let _ = serde_json::to_writer(&mut h, meta);
+    }
+    h.u64(doc.layers.len() as u64);
+    for l in &doc.layers {
+        h.u32(l.id);
+        h.str(&l.name);
+        h.bool(l.visible);
+        h.f32(l.opacity);
+        let blend = blend_table(l.folder).iter().position(|b| *b == l.blend).unwrap_or(0);
+        h.u64(blend as u64);
+        h.bool(l.clip_below);
+        h.bool(l.lock_alpha);
+        h.bool(l.locked);
+        h.bool(l.reference);
+        h.bool(l.draft);
+        h.opt_rgb(l.color_tag);
+        h.opt_rgb(l.paper);
+        h.bool(l.animated);
+        h.u32(l.next_cel);
+        h.u64(l.exposure.len() as u64);
+        for (&f, &cid) in &l.exposure {
+            h.i32(f);
+            match cid {
+                Some(id) => {
+                    h.bool(true);
+                    h.u32(id);
+                }
+                None => h.bool(false),
+            }
+        }
+        h.u64(l.cels.len() as u64);
+        for (&id, c) in &l.cels {
+            h.u32(id);
+            h.str(&c.name);
+        }
+        // `expanded`, `onion`, and `has_static` are excluded to match `content_fingerprint`.
+        h.bool(l.folder);
+        match l.parent {
+            Some(p) => {
+                h.bool(true);
+                h.u32(p);
+            }
+            None => h.bool(false),
+        }
+        h.bool(l.mask.is_some());
+        h.bool(l.mask_enabled);
+        match &l.text {
+            Some(t) => {
+                h.bool(true);
+                let _ = serde_json::to_writer(&mut h, t);
+            }
+            None => h.bool(false),
+        }
+        if l.lt.is_empty() {
+            h.bool(false);
+        } else {
+            h.bool(true);
+            let _ = serde_json::to_writer(&mut h, &l.lt);
+        }
+        if l.motion.is_empty() {
+            h.bool(false);
+        } else {
+            h.bool(true);
+            let _ = serde_json::to_writer(&mut h, &l.motion);
+        }
+        match l.motion_parent {
+            Some(p) => {
+                h.bool(true);
+                h.u32(p);
+            }
+            None => h.bool(false),
+        }
+        h.bool(l.vector);
+        h.u64(l.vector_tween.len() as u64);
+        for (f, ease) in &l.vector_tween {
+            h.i32(*f);
+            let _ = serde_json::to_writer(&mut h, ease);
+        }
+    }
+    if doc.camera.is_empty() {
+        h.bool(false);
+    } else {
+        h.bool(true);
+        let mut c = doc.camera.clone();
+        c.preview = false;
+        let _ = serde_json::to_writer(&mut h, &c);
+    }
+    if doc.armatures.is_empty() {
+        h.bool(false);
+    } else {
+        h.bool(true);
+        let _ = serde_json::to_writer(&mut h, &doc.armatures);
+    }
+    h.finish()
+}
+
 fn export_pair(doc: &Document) -> Option<(i32, i32)> {
     doc.ranges().export.map(|r| (r.start, r.end))
 }
@@ -258,18 +482,44 @@ fn format_version(range: FrameRange, export: Option<(i32, i32)>, motion: bool, v
     }
 }
 
-/// Guarda el proyecto con `range` como rango de reproducción (el de exportación se toma del
-/// documento). Devuelve los milisegundos empleados.
-pub fn save_project(path: &Path, doc: &Document, fps: u32, range: FrameRange) -> Result<f32, String> {
-    let t0 = Instant::now();
-    let mut layers = layer_metas(doc);
-    // Las imágenes de la mesa de luz dentro de la carpeta del proyecto se guardan relativas a ella.
-    for l in &mut layers {
-        relativize_image_paths(&mut l.light_table, path.parent());
+enum CelSurfaceSnap {
+    Packed(PackedSurface),
+    Hot(TiledSurface),
+}
+
+struct CelSnapshot {
+    surf: CelSurfaceSnap,
+    vector: Option<VectorDrawing>,
+}
+
+pub(crate) struct LayerSnapshot {
+    id: u32,
+    static_surf: Option<TiledSurface>,
+    mask: Option<TiledSurface>,
+    cels: Vec<(u32, CelSnapshot)>,
+    static_vector: Option<VectorDrawing>,
+}
+
+pub(crate) struct ProjectSnapshot {
+    manifest_json: Vec<u8>,
+    preview_png: Option<Vec<u8>>,
+    layers: Vec<LayerSnapshot>,
+}
+
+fn build_manifest(
+    relativize_base: Option<&Path>,
+    doc: &Document,
+    fps: u32,
+    range: FrameRange,
+) -> Result<Manifest, String> {
+    let mut layers_meta = layer_metas(doc);
+    // Light-table images inside the project directory are stored relative to it on manual save.
+    for l in &mut layers_meta {
+        relativize_image_paths(&mut l.light_table, relativize_base);
     }
     let has_motion = doc.layers.iter().any(|l| !l.motion.is_empty() || l.motion_parent.is_some()) || !doc.camera.is_empty();
     let has_vector = doc.layers.iter().any(|l| l.vector || !l.vector_tween.is_empty()) || !doc.armatures.is_empty();
-    let manifest = Manifest {
+    Ok(Manifest {
         format: FORMAT.into(),
         version: format_version(range, export_pair(doc), has_motion, has_vector),
         width: doc.width,
@@ -280,7 +530,7 @@ pub fn save_project(path: &Path, doc: &Document, fps: u32, range: FrameRange) ->
         export_range: export_pair(doc),
         frame: doc.frame,
         active: doc.active,
-        layers,
+        layers: layers_meta,
         doc_meta: match *doc.meta() {
             m if m == DocMeta::default() => None,
             m => Some(serde_json::to_value(m).map_err(err("manifest"))?),
@@ -291,8 +541,119 @@ pub fn save_project(path: &Path, doc: &Document, fps: u32, range: FrameRange) ->
             c
         }),
         armatures: doc.armatures.clone(),
-    };
+    })
+}
+
+/// Captures a consistent snapshot of `doc` so ZIP encoding can run on a background thread.
+/// Pass `include_preview = false` for autosaves to skip full-canvas software re-compositing.
+pub(crate) fn snapshot_project(
+    relativize_base: Option<&Path>,
+    doc: &Document,
+    fps: u32,
+    range: FrameRange,
+    include_preview: bool,
+) -> Result<ProjectSnapshot, String> {
+    let manifest = build_manifest(relativize_base, doc, fps, range)?;
+    let manifest_json = serde_json::to_vec(&manifest).map_err(err("manifest"))?;
+    let preview_png = if include_preview { preview_png(doc) } else { None };
+    let layers = doc
+        .layers
+        .iter()
+        .map(|l| LayerSnapshot {
+            id: l.id,
+            static_surf: l.static_surf.clone(),
+            mask: l.mask.clone(),
+            cels: l
+                .cels
+                .iter()
+                .map(|(cid, c)| {
+                    let surf = if let Some(p) = c.packed() {
+                        CelSurfaceSnap::Packed(p.clone())
+                    } else {
+                        CelSurfaceSnap::Hot(c.surf().clone())
+                    };
+                    (*cid, CelSnapshot { surf, vector: c.vector().cloned() })
+                })
+                .collect(),
+            static_vector: l.static_vector.clone(),
+        })
+        .collect();
+    Ok(ProjectSnapshot { manifest_json, preview_png, layers })
+}
+
+fn check_cancelled(cancel: Option<&AtomicBool>) -> Result<(), String> {
+    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+        return Err("cancelado".into());
+    }
+    Ok(())
+}
+
+/// Atomically writes a captured [`ProjectSnapshot`] to `path` via `<path>.tmp` -> rename.
+/// Does not create missing parent directories (callers managing their own directory should do so).
+pub(crate) fn write_snapshot(path: &Path, snap: &ProjectSnapshot, cancel: Option<&AtomicBool>) -> Result<f32, String> {
+    let t0 = Instant::now();
     // Se escribe a un temporal y se renombra para no corromper el archivo previo si falla.
+    let mut tmp_name = path.as_os_str().to_owned();
+    tmp_name.push(".tmp");
+    let tmp = std::path::PathBuf::from(tmp_name);
+    let res = (|| -> Result<(), String> {
+        check_cancelled(cancel)?;
+        let file = std::fs::File::create(&tmp).map_err(err("crear archivo"))?;
+        let mut zw = ZipWriter::new(std::io::BufWriter::new(file));
+        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated).compression_level(Some(1));
+        let stored = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+        zw.start_file("manifest.json", opts).map_err(err("zip"))?;
+        zw.write_all(&snap.manifest_json).map_err(err("zip"))?;
+        if let Some(p) = &snap.preview_png {
+            zw.start_file("preview.png", stored).map_err(err("zip"))?;
+            zw.write_all(p).map_err(err("zip"))?;
+        }
+        let mut scratch = Box::new([0u8; TILE_BYTES]);
+        for l in &snap.layers {
+            check_cancelled(cancel)?;
+            if let Some(s) = &l.static_surf {
+                zw.start_file(format!("surf/{}/static.bin", l.id), opts).map_err(err("zip"))?;
+                write_hot_surface(&mut zw, s)?;
+            }
+            if let Some(m) = &l.mask {
+                zw.start_file(format!("layers/{}/mask.bin", l.id), opts).map_err(err("zip"))?;
+                write_hot_surface(&mut zw, m)?;
+            }
+            for (cid, c) in &l.cels {
+                check_cancelled(cancel)?;
+                zw.start_file(format!("surf/{}/cel_{}.bin", l.id, cid), opts).map_err(err("zip"))?;
+                match &c.surf {
+                    CelSurfaceSnap::Packed(p) => write_packed_surface(&mut zw, p, &mut scratch)?,
+                    CelSurfaceSnap::Hot(s) => write_hot_surface(&mut zw, s)?,
+                }
+                if let Some(v) = &c.vector {
+                    zw.start_file(format!("vec/{}/cel_{}.json", l.id, cid), opts).map_err(err("zip"))?;
+                    serde_json::to_writer(&mut zw, v).map_err(err("vector"))?;
+                }
+            }
+            if let Some(v) = &l.static_vector {
+                zw.start_file(format!("vec/{}/static.json", l.id), opts).map_err(err("zip"))?;
+                serde_json::to_writer(&mut zw, v).map_err(err("vector"))?;
+            }
+        }
+        check_cancelled(cancel)?;
+        zw.finish().map_err(err("zip"))?.flush().map_err(err("zip"))?;
+        std::fs::rename(&tmp, path).map_err(err("renombrar"))
+    })();
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    res?;
+    Ok(t0.elapsed().as_secs_f32() * 1000.0)
+}
+
+/// Guarda el proyecto con `range` como rango de reproducción (el de exportación se toma del
+/// documento). Transmite directamente desde `&Document` sin clonar superficies. Devuelve los
+/// milisegundos empleados.
+pub fn save_project(path: &Path, doc: &Document, fps: u32, range: FrameRange) -> Result<f32, String> {
+    let t0 = Instant::now();
+    let manifest = build_manifest(path.parent(), doc, fps, range)?;
+    let preview = preview_png(doc);
     let mut tmp_name = path.as_os_str().to_owned();
     tmp_name.push(".tmp");
     let tmp = std::path::PathBuf::from(tmp_name);
@@ -300,33 +661,34 @@ pub fn save_project(path: &Path, doc: &Document, fps: u32, range: FrameRange) ->
         let file = std::fs::File::create(&tmp).map_err(err("crear archivo"))?;
         let mut zw = ZipWriter::new(std::io::BufWriter::new(file));
         let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated).compression_level(Some(1));
+        let stored = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
         zw.start_file("manifest.json", opts).map_err(err("zip"))?;
-        zw.write_all(&serde_json::to_vec(&manifest).map_err(err("manifest"))?).map_err(err("zip"))?;
-        if let Some(p) = preview_png(doc) {
-            zw.start_file("preview.png", opts).map_err(err("zip"))?;
-            zw.write_all(&p).map_err(err("zip"))?;
+        serde_json::to_writer(&mut zw, &manifest).map_err(err("manifest"))?;
+        if let Some(p) = &preview {
+            zw.start_file("preview.png", stored).map_err(err("zip"))?;
+            zw.write_all(p).map_err(err("zip"))?;
         }
+        let mut scratch = Box::new([0u8; TILE_BYTES]);
         for l in &doc.layers {
             if let Some(s) = &l.static_surf {
                 zw.start_file(format!("surf/{}/static.bin", l.id), opts).map_err(err("zip"))?;
-                zw.write_all(&encode_surface(s)).map_err(err("zip"))?;
+                write_hot_surface(&mut zw, s)?;
             }
             if let Some(m) = &l.mask {
                 zw.start_file(format!("layers/{}/mask.bin", l.id), opts).map_err(err("zip"))?;
-                zw.write_all(&encode_surface(m)).map_err(err("zip"))?;
+                write_hot_surface(&mut zw, m)?;
             }
             for (cid, c) in &l.cels {
                 zw.start_file(format!("surf/{}/cel_{}.bin", l.id, cid), opts).map_err(err("zip"))?;
-                // Un cel frío se descomprime solo mientras se codifica (sin picos de RAM).
-                zw.write_all(&encode_surface(&c.to_hot())).map_err(err("zip"))?;
+                write_cel_ref(&mut zw, c, &mut scratch)?;
                 if let Some(v) = c.vector() {
                     zw.start_file(format!("vec/{}/cel_{}.json", l.id, cid), opts).map_err(err("zip"))?;
-                    zw.write_all(&serde_json::to_vec(v).map_err(err("vector"))?).map_err(err("zip"))?;
+                    serde_json::to_writer(&mut zw, v).map_err(err("vector"))?;
                 }
             }
             if let Some(v) = &l.static_vector {
                 zw.start_file(format!("vec/{}/static.json", l.id), opts).map_err(err("zip"))?;
-                zw.write_all(&serde_json::to_vec(v).map_err(err("vector"))?).map_err(err("zip"))?;
+                serde_json::to_writer(&mut zw, v).map_err(err("vector"))?;
             }
         }
         zw.finish().map_err(err("zip"))?.flush().map_err(err("zip"))?;
@@ -367,11 +729,22 @@ fn resolve_image_paths(lt: &mut crate::document::LightTable, base: Option<&Path>
     }
 }
 
-/// True when the filename ends with `.oniri` or `.oniri.zip` (case-insensitive).
+/// True when the filename ends with `.oniri`, `.oniri.zip`, or a browser-duplicate
+/// `.oniri (N).zip` suffix (case-insensitive).
 pub fn is_oniri_path(path: &Path) -> bool {
     let Some(name) = path.file_name().and_then(|n| n.to_str()) else { return false };
     let lo = name.to_ascii_lowercase();
-    lo.ends_with(".oniri") || lo.ends_with(".oniri.zip")
+    if lo.ends_with(".oniri") || lo.ends_with(".oniri.zip") {
+        return true;
+    }
+    if let Some(stem) = lo.strip_suffix(".zip").and_then(|s| s.strip_suffix(')')) {
+        if let Some((base, num)) = stem.rsplit_once('(') {
+            if !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit()) {
+                return base.trim_end().ends_with(".oniri");
+            }
+        }
+    }
+    false
 }
 
 /// Returns `""` when `manifest.json` is at the ZIP root, or `"<dir>/"` when wrapped in a single
@@ -420,11 +793,19 @@ pub fn read_preview_png(path: &Path) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
-fn read_entry<R: Read + std::io::Seek>(zip: &mut ZipArchive<R>, name: &str) -> Result<Vec<u8>, String> {
-    let mut f = zip.by_name(name).map_err(|e| format!("falta {name}: {e}"))?;
-    let mut v = Vec::with_capacity(f.size() as usize);
-    f.read_to_end(&mut v).map_err(err("leer zip"))?;
+fn read_json_entry<R: Read + std::io::Seek>(zip: &mut ZipArchive<R>, name: &str) -> Result<Vec<u8>, String> {
+    let f = zip.by_name(name).map_err(|e| format!("falta {name}: {e}"))?;
+    let mut v = Vec::with_capacity(f.size().min(MAX_JSON_BYTES) as usize);
+    f.take(MAX_JSON_BYTES + 1).read_to_end(&mut v).map_err(err("leer zip"))?;
+    if v.len() as u64 > MAX_JSON_BYTES {
+        return Err(format!("{name} supera el límite de {} MiB", MAX_JSON_BYTES / (1024 * 1024)));
+    }
     Ok(v)
+}
+
+fn read_surface_entry<R: Read + std::io::Seek>(zip: &mut ZipArchive<R>, name: &str, w: u32, h: u32) -> Result<TiledSurface, String> {
+    let mut f = zip.by_name(name).map_err(|e| format!("falta {name}: {e}"))?;
+    decode_surface_reader(w, h, &mut f)
 }
 
 /// Carga un proyecto. Devuelve (documento, fps, rango de reproducción, ms); el documento sale con
@@ -435,7 +816,7 @@ pub fn load_project(path: &Path) -> Result<(Document, u32, FrameRange, f32), Str
     let mut zip = ZipArchive::new(std::io::BufReader::new(file)).map_err(err("zip inválido"))?;
     let prefix = detect_zip_prefix(&mut zip);
     let base = path.parent();
-    let m: Manifest = serde_json::from_slice(&read_entry(&mut zip, &format!("{prefix}manifest.json"))?).map_err(err("manifest"))?;
+    let m: Manifest = serde_json::from_slice(&read_json_entry(&mut zip, &format!("{prefix}manifest.json"))?).map_err(err("manifest"))?;
     if m.format != FORMAT {
         return Err("no es un proyecto de Oniri".into());
     }
@@ -465,8 +846,7 @@ pub fn load_project(path: &Path) -> Result<(Document, u32, FrameRange, f32), Str
         l.vector_tween = lm.vector_tween.into_iter().map(|(k, v)| (k, v.sanitized())).collect();
         resolve_image_paths(&mut l.lt, base);
         if lm.mask {
-            let d = read_entry(&mut zip, &format!("{prefix}layers/{}/mask.bin", lm.id))?;
-            l.mask = Some(decode_surface(m.width, m.height, &d)?);
+            l.mask = Some(read_surface_entry(&mut zip, &format!("{prefix}layers/{}/mask.bin", lm.id), m.width, m.height)?);
         }
         l.clip_below = lm.clip_below;
         l.lock_alpha = lm.lock_alpha;
@@ -478,11 +858,10 @@ pub fn load_project(path: &Path) -> Result<(Document, u32, FrameRange, f32), Str
         l.next_cel = lm.next_cel;
         l.exposure = lm.exposure.into_iter().collect::<BTreeMap<_, _>>();
         if lm.has_static && !lm.folder {
-            let d = read_entry(&mut zip, &format!("{prefix}surf/{}/static.bin", lm.id))?;
-            l.static_surf = Some(decode_surface(m.width, m.height, &d)?);
+            l.static_surf = Some(read_surface_entry(&mut zip, &format!("{prefix}surf/{}/static.bin", lm.id), m.width, m.height)?);
         }
         if lm.vector && !lm.animated {
-            if let Ok(vd) = read_entry(&mut zip, &format!("{prefix}vec/{}/static.json", lm.id)) {
+            if let Ok(vd) = read_json_entry(&mut zip, &format!("{prefix}vec/{}/static.json", lm.id)) {
                 if let Ok(mut draw) = serde_json::from_slice::<VectorDrawing>(&vd) {
                     draw.touch();
                     l.static_vector = Some(draw);
@@ -490,10 +869,10 @@ pub fn load_project(path: &Path) -> Result<(Document, u32, FrameRange, f32), Str
             }
         }
         for c in lm.cels {
-            let d = read_entry(&mut zip, &format!("{prefix}surf/{}/cel_{}.bin", lm.id, c.id))?;
-            let mut cel = Cel::new(c.name, decode_surface(m.width, m.height, &d)?);
+            let surf = read_surface_entry(&mut zip, &format!("{prefix}surf/{}/cel_{}.bin", lm.id, c.id), m.width, m.height)?;
+            let mut cel = Cel::new(c.name, surf);
             if lm.vector {
-                if let Ok(vd) = read_entry(&mut zip, &format!("{prefix}vec/{}/cel_{}.json", lm.id, c.id)) {
+                if let Ok(vd) = read_json_entry(&mut zip, &format!("{prefix}vec/{}/cel_{}.json", lm.id, c.id)) {
                     if let Ok(mut draw) = serde_json::from_slice::<VectorDrawing>(&vd) {
                         draw.touch();
                         cel.set_vector(Some(draw));
@@ -508,8 +887,7 @@ pub fn load_project(path: &Path) -> Result<(Document, u32, FrameRange, f32), Str
             l.cels.insert(c.id, cel);
         }
         // Tablas de cel de dibujos que ya no existen: fuera.
-        let ids: Vec<u32> = l.cels.keys().copied().collect();
-        l.lt.per_cel.retain(|k, _| ids.contains(k));
+        l.lt.per_cel.retain(|k, _| l.cels.contains_key(k));
         layers.push(l);
     }
     // Antes de la v5 el inicio no pasaba de 1 ni el fin bajaba de 1.
@@ -889,6 +1267,14 @@ mod tests {
         let (d3, ..) = load_project(&old).unwrap();
         assert!(d3.layers.iter().all(|l| !l.onion));
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(test)]
+    fn read_entry<R: Read + std::io::Seek>(zip: &mut ZipArchive<R>, name: &str) -> Result<Vec<u8>, String> {
+        let mut f = zip.by_name(name).map_err(|e| format!("falta {name}: {e}"))?;
+        let mut v = Vec::with_capacity(f.size() as usize);
+        f.read_to_end(&mut v).map_err(err("leer zip"))?;
+        Ok(v)
     }
 
     /// Reescribe `manifest.json` de un `.oniri` aplicando `edit` (para simular otros archivos).
@@ -1421,6 +1807,10 @@ mod tests {
         assert!(is_oniri_path(Path::new("foo.ONIRI")));
         assert!(is_oniri_path(Path::new("foo.oniri.zip")));
         assert!(is_oniri_path(Path::new("foo.ONIRI.ZIP")));
+        assert!(is_oniri_path(Path::new("DbZombiesCap2.oniri (1).zip")));
+        assert!(is_oniri_path(Path::new("foo.ONIRI (12).ZIP")));
+        assert!(!is_oniri_path(Path::new("foo (1).zip")));
+        assert!(!is_oniri_path(Path::new("foo.oniri (abc).zip")));
         assert!(!is_oniri_path(Path::new("foo.zip")));
         assert!(!is_oniri_path(Path::new("foo.txt")));
 
@@ -1472,6 +1862,32 @@ mod tests {
         }
         assert!(!is_oniri_archive(&plain_zip));
         assert!(load_project(&plain_zip).is_err());
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn snapshot_and_write_roundtrip_without_preview() {
+        let dir = std::env::temp_dir().join(format!("oniri_snap_roundtrip_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut doc = Document::new(32, 24);
+        doc.layers[1].name = "Lineart".into();
+        let surf = doc.layers[1].static_surf.get_or_insert_with(|| TiledSurface::new(32, 24));
+        let ti = surf.tile_index(5, 6);
+        let off = ((6 % crate::tiles::TILE) * crate::tiles::TILE + (5 % crate::tiles::TILE)) as usize * 4;
+        surf.tile_mut_or_create(ti)[off..off + 4].copy_from_slice(&[12, 34, 56, 255]);
+        let snap = snapshot_project(None, &doc, 24, FrameRange::new(1, 12), false).unwrap();
+        assert!(snap.preview_png.is_none());
+
+        let out = dir.join("auto.oniri");
+        write_snapshot(&out, &snap, None).unwrap();
+        assert!(read_preview_png(&out).is_none());
+        let (loaded, fps, range, _) = load_project(&out).unwrap();
+        assert_eq!((loaded.width, loaded.height, fps, range), (32, 24, 24, FrameRange::new(1, 12)));
+        assert_eq!(loaded.layers[1].name, "Lineart");
+        assert_eq!(loaded.layers[1].static_surf.as_ref().unwrap().pixel(5, 6), [12, 34, 56, 255]);
 
         std::fs::remove_dir_all(&dir).ok();
     }

@@ -568,6 +568,7 @@ impl OniriApp {
         if self.canvas_texture.size().is_none() {
             self.doc.mark_all_dirty();
         }
+        self.playback_cache.prune_stale(self.doc.edit_serial());
         if self.is_playing && self.playback_cache.enabled && self.doc.dirty_is_full() {
             let key = document::CacheKey {
                 frame: self.doc.frame,
@@ -1246,8 +1247,10 @@ impl OniriApp {
             // 3) Fin al soltar (o si el botón ya no está pulsado).
             if released || !primary_down {
                 self.stroke_end();
+                ctx.request_repaint();
+            } else if !self.touch_points[first_touch..].is_empty() {
+                ctx.request_repaint();
             }
-            ctx.request_repaint();
         }
     }
 
@@ -1309,7 +1312,8 @@ impl eframe::App for OniriApp {
                 self.last_playback_tick = Instant::now();
                 self.playback_step();
             }
-            ctx.request_repaint();
+            let wait = frame_dur.saturating_sub(self.last_playback_tick.elapsed());
+            ctx.request_repaint_after(wait);
         }
         self.bench_tick(ctx);
         if self.show_metrics {
@@ -1343,12 +1347,14 @@ impl eframe::App for OniriApp {
         self.mcp_window(ctx);
         self.updater_window(ctx);
         self.session_windows(ctx);
+        self.recovery_window(ctx);
         self.workspaces_tick(ctx);
         self.tool_memory_tick(ctx);
+        self.autosave_tick(ctx);
         if self.poll_cel_notice() {
             ctx.request_repaint();
         }
-        if self.doc.is_dirty() {
+        if self.doc.is_dirty() && !self.welcome_open() {
             ctx.request_repaint();
         }
         self.window_outline(ctx);
@@ -1360,6 +1366,7 @@ impl eframe::App for OniriApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.shutdown_autosave();
         pen::shutdown();
         self.ui.tools.remember(&self.brush_settings);
         self.save_tool_memory();
@@ -1504,7 +1511,39 @@ fn cli_import_clip(file: &str, out: Option<&str>) -> i32 {
     code
 }
 
+fn install_crash_log_hook() {
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        use std::io::Write;
+        let path = appearance::Appearance::config_path().with_file_name("last_crash.log");
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let thread = std::thread::current();
+        let tname = thread.name().unwrap_or("unnamed");
+        let payload = info
+            .payload()
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| info.payload().downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("<non-string panic>");
+        let loc = info
+            .location()
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+            .unwrap_or_else(|| "unknown".into());
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+            let _ = writeln!(f, "[unix:{ts}] thread={tname} location={loc} panic={payload}");
+        }
+        default_hook(info);
+    }));
+}
+
 fn main() -> eframe::Result<()> {
+    install_crash_log_hook();
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--mcp") {
         std::process::exit(mcp::server::run_mcp_stdio());
@@ -1589,6 +1628,7 @@ fn main() -> eframe::Result<()> {
                 if let Some(p) = open_file {
                     app.io_open_path(p);
                 }
+                app.init_autosave();
             }
             if let Some(e) = font_err {
                 app.status_msg = e;

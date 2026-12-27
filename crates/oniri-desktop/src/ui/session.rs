@@ -26,11 +26,11 @@ enum Choice {
     Cancel,
 }
 
-/// Estado del contenido en un instante (ver `io::content_fingerprint`).
-#[derive(Clone, PartialEq)]
+/// Estado del contenido en un instante (hash streaming sin reservas de heap).
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct DocStamp {
     serial: u64,
-    print: Vec<u8>,
+    hash: u128,
 }
 
 #[derive(Default)]
@@ -50,28 +50,59 @@ pub(crate) struct SessionUi {
     pub doc_name: Option<String>,
 }
 
+impl SessionUi {
+    pub(super) fn is_saved_stamp(&self, stamp: &DocStamp) -> bool {
+        self.saved.as_ref() == Some(stamp)
+    }
+}
+
 impl OniriApp {
-    fn doc_stamp(&self) -> DocStamp {
-        DocStamp { serial: self.doc.edit_serial(), print: crate::io::content_fingerprint(&self.doc, self.fps, self.frame_range()) }
+    pub(super) fn doc_stamp(&self) -> DocStamp {
+        DocStamp { serial: self.doc.edit_serial(), hash: crate::io::content_hash(&self.doc, self.fps, self.frame_range()) }
     }
 
     pub(crate) fn mark_saved(&mut self) {
         self.ui.session.saved = Some(self.doc_stamp());
     }
 
+    pub(super) fn mark_unsaved(&mut self) {
+        self.ui.session.saved = None;
+    }
+
     /// Operación a medias cuyo resultado aún no está en el historial.
-    fn edit_in_progress(&self) -> bool {
+    pub(super) fn edit_in_progress(&self) -> bool {
         self.doc.is_stroking() || self.doc.is_transforming() || self.doc.is_liquifying()
     }
 
     /// ¿Se perdería algo al descartar el documento? Ante la duda, sí.
     pub(crate) fn has_unsaved_changes(&self) -> bool {
-        self.edit_in_progress() || self.ui.session.saved.as_ref() != Some(&self.doc_stamp())
+        if self.edit_in_progress() {
+            return true;
+        }
+        let Some(saved) = &self.ui.session.saved else {
+            return true;
+        };
+        if saved.serial != self.doc.edit_serial() {
+            return true;
+        }
+        saved.hash != crate::io::content_hash(&self.doc, self.fps, self.frame_range())
     }
 
     /// Como `has_unsaved_changes`, salvo el contenido exacto que `approved` autorizó descartar.
     pub(super) fn needs_discard_prompt(&self, approved: Option<&DocStamp>) -> bool {
-        self.has_unsaved_changes() && (self.edit_in_progress() || approved != Some(&self.doc_stamp()))
+        if !self.has_unsaved_changes() {
+            return false;
+        }
+        if self.edit_in_progress() {
+            return true;
+        }
+        let Some(ok) = approved else {
+            return true;
+        };
+        if ok.serial != self.doc.edit_serial() {
+            return true;
+        }
+        ok.hash != crate::io::content_hash(&self.doc, self.fps, self.frame_range())
     }
 
     /// ¿Hay un aviso de cambios sin guardar abierto?
@@ -81,7 +112,7 @@ impl OniriApp {
 
     /// ¿Hay un diálogo que bloquea lienzo, navegación, atajos y trazos?
     pub(crate) fn modal_open(&self) -> bool {
-        self.welcome_open() || self.pen_dialog_open() || self.keys_dialog_open() || self.new_doc_open() || self.subtool_dialog_open() || self.workspace_dialog_open() || self.panel_dragging() || self.ui.session.confirm.is_some()
+        self.welcome_open() || self.recovery_open() || self.pen_dialog_open() || self.keys_dialog_open() || self.new_doc_open() || self.subtool_dialog_open() || self.workspace_dialog_open() || self.panel_dragging() || self.ui.session.confirm.is_some()
     }
 
     /// Cierra lo que depende de que siga llegando entrada (al abrir un diálogo). El contenido
@@ -298,6 +329,7 @@ impl OniriApp {
         self.ui.motion.reset_document();
         self.ui.graph.reset_document();
 
+        self.clear_session_autosave();
         self.mark_saved();
     }
 }

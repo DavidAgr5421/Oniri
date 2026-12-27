@@ -93,11 +93,6 @@ impl Cel {
         self.serial
     }
 
-    /// Versión del contenido (ver el campo `ver`).
-    pub(super) fn ver(&self) -> u64 {
-        self.ver
-    }
-
     /// Este cel pasa a ser un dibujo distinto de aquel del que se clonó.
     pub(super) fn renew_serial(&mut self) {
         self.serial = next_serial();
@@ -109,8 +104,27 @@ impl Cel {
     }
 
     #[inline]
+    pub fn ver(&self) -> u64 {
+        self.ver
+    }
+
+    #[inline]
     pub fn is_hot(&self) -> bool {
         self.hot.is_some()
+    }
+
+    #[inline]
+    pub(crate) fn packed(&self) -> Option<&PackedSurface> {
+        self.packed.as_ref()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        match (&self.hot, &self.packed) {
+            (Some(s), _) => s.is_empty(),
+            (None, Some(p)) => p.is_empty(),
+            (None, None) => true,
+        }
     }
 
     /// Superficie sin copia. **Exige cel caliente** (ver invariantes).
@@ -494,5 +508,22 @@ mod tests {
         assert!(cold.layers[1].cels.values().filter(|c| !c.is_hot()).count() >= 8);
         // la miniatura de un cel frío no lo calienta
         assert!(!cold.layers[1].cel(1).unwrap().is_hot() || hot_count(&cold) <= 2);
+    }
+
+    #[test]
+    fn is_empty_works_for_hot_and_cold_cels() {
+        let mut empty = Cel::new("empty".into(), TiledSurface::new(64, 64));
+        assert!(empty.is_empty());
+        empty.pack();
+        assert!(!empty.is_hot());
+        assert!(empty.is_empty());
+
+        let mut surf = TiledSurface::new(64, 64);
+        surf.tile_mut_or_create(0)[3] = 255;
+        let mut filled = Cel::new("filled".into(), surf);
+        assert!(!filled.is_empty());
+        filled.pack();
+        assert!(!filled.is_hot());
+        assert!(!filled.is_empty());
     }
 }

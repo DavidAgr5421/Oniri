@@ -144,9 +144,11 @@ impl Document {
         if next.is_none() && before.is_some() {
             self.last_selection = before.clone();
         }
-        self.selection = next.clone();
+        let before_packed = before.as_ref().map(PackedSelection::pack);
+        let after_packed = next.as_ref().map(PackedSelection::pack);
+        self.selection = next;
         self.selection_rev += 1;
-        self.push_history(HistoryEntry::Selection { before, after: next });
+        self.push_history(HistoryEntry::Selection { before: before_packed, after: after_packed });
     }
 
     /// Combina `shape` (máscara w*h 0..255) con la selección actual según `mode`.

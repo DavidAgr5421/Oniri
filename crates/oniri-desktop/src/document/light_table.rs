@@ -289,6 +289,15 @@ struct ImgSlot {
     stamp: u64,
 }
 
+impl ImgSlot {
+    fn bytes(&self) -> usize {
+        match &self.state {
+            ImgState::Ready(r) => r.img.as_raw().len() + r.fitted.values().map(|s| s.bytes()).sum::<usize>(),
+            _ => 0,
+        }
+    }
+}
+
 /// Clave de una imagen: ruta y fecha del archivo (el tamaño del lienzo no cuenta).
 type ImgKey = (String, u64);
 
@@ -389,7 +398,8 @@ impl LtCache {
 
     /// Expulsa lo menos usado hasta caber en `budget`; no toca lo usado en la pasada actual.
     fn evict(&mut self, budget: usize) {
-        while self.bytes() > budget {
+        let mut total = self.bytes();
+        while total > budget {
             let tick = self.tick;
             let old_slot = self.slots.iter().filter(|(_, s)| s.stamp < tick).min_by_key(|(_, s)| s.stamp).map(|(k, s)| (k.clone(), s.stamp));
             let old_img = self
@@ -398,12 +408,13 @@ impl LtCache {
                 .filter(|(_, s)| s.stamp < tick && !matches!(s.state, ImgState::Pending))
                 .min_by_key(|(_, s)| s.stamp)
                 .map(|(k, s)| (k.clone(), s.stamp));
-            match (old_slot, old_img) {
-                (Some((k, a)), Some((_, b))) if a <= b => drop(self.slots.remove(&k)),
-                (Some((k, _)), None) => drop(self.slots.remove(&k)),
-                (_, Some((k, _))) => drop(self.images.remove(&k)),
+            let freed = match (old_slot, old_img) {
+                (Some((k, a)), Some((_, b))) if a <= b => self.slots.remove(&k).map_or(0, |s| s.surf.bytes()),
+                (Some((k, _)), None) => self.slots.remove(&k).map_or(0, |s| s.surf.bytes()),
+                (_, Some((k, _))) => self.images.remove(&k).map_or(0, |s| s.bytes()),
                 (None, None) => break,
-            }
+            };
+            total = total.saturating_sub(freed);
         }
     }
 
@@ -720,7 +731,20 @@ impl Document {
         self.lt_plan(false)
             .into_iter()
             .filter_map(|it| match it.src {
-                LtSrc::Cel { layer, cel, .. } => Some((layer, cel)),
+                LtSrc::Cel { layer, cel, ver } => {
+                    if !it.xf.identity() {
+                        let key = SlotKey {
+                            src: SrcKey::Cel(ver),
+                            xf: it.xf.bits(),
+                            w: self.width,
+                            h: self.height,
+                        };
+                        if self.lt_cache.slots.contains_key(&key) {
+                            return None;
+                        }
+                    }
+                    Some((layer, cel))
+                }
                 _ => None,
             })
             .collect()

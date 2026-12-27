@@ -255,6 +255,7 @@ impl OniriApp {
         match io::save_project(&path, &self.doc, self.fps, self.frame_range()) {
             Ok(ms) => {
                 self.mark_saved();
+                self.clear_session_autosave();
                 self.status_msg = format!("Guardado {} ({:.0} ms)", file_name(&path), ms);
                 self.record_recent(&path);
                 self.ui.io.current_path = Some(path);

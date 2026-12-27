@@ -49,13 +49,14 @@ pub struct TiledSurface {
     pub tx: u32,
     pub ty: u32,
     tiles: Vec<Option<Tile>>,
+    allocated: usize,
 }
 
 impl TiledSurface {
     pub fn new(w: u32, h: u32) -> Self {
         let tx = w.div_ceil(TILE);
         let ty = h.div_ceil(TILE);
-        Self { w, h, tx, ty, tiles: vec![None; (tx * ty) as usize] }
+        Self { w, h, tx, ty, tiles: vec![None; (tx * ty) as usize], allocated: 0 }
     }
 
     /// Crea una superficie a partir de un búfer RGBA plano; omite las teselas transparentes.
@@ -63,20 +64,33 @@ impl TiledSurface {
         let mut s = Self::new(w, h);
         let cw = src_w.min(w);
         let ch = src_h.min(h);
+        let mut scratch = vec![0u8; TILE_BYTES];
         for t in 0..s.tiles.len() {
             let r = s.tile_rect(t);
-            let mut tile = new_tile();
+            let y_end = r[3].min(ch);
+            let x_end = r[2].min(cw);
+            if y_end <= r[1] || x_end <= r[0] {
+                continue;
+            }
+            let copy_w = (x_end - r[0]) as usize;
+            let row_bytes = copy_w * 4;
+            let full_tile = (y_end - r[1]) == TILE && copy_w == TILE as usize;
+            if !full_tile {
+                scratch.fill(0);
+            }
             let mut any = false;
-            for y in r[1]..r[3].min(ch) {
-                for x in r[0]..r[2].min(cw) {
-                    let si = ((y * src_w + x) * 4) as usize;
-                    let di = (((y - r[1]) * TILE + (x - r[0])) * 4) as usize;
-                    tile[di..di + 4].copy_from_slice(&rgba[si..si + 4]);
-                    any |= rgba[si + 3] != 0;
+            for y in r[1]..y_end {
+                let si = ((y * src_w + r[0]) * 4) as usize;
+                let di = ((y - r[1]) * TILE * 4) as usize;
+                let src_row = &rgba[si..si + row_bytes];
+                scratch[di..di + row_bytes].copy_from_slice(src_row);
+                if !any {
+                    any = src_row.chunks_exact(4).any(|p| p[3] != 0);
                 }
             }
             if any {
-                s.tiles[t] = Some(tile);
+                s.tiles[t] = Some(scratch.clone().into_boxed_slice());
+                s.allocated += 1;
             }
         }
         s
@@ -88,13 +102,15 @@ impl TiledSurface {
         let tx = w.div_ceil(TILE);
         let ty = h.div_ceil(TILE);
         debug_assert_eq!(tiles.len(), (tx * ty) as usize);
-        Self { w, h, tx, ty, tiles }
+        let allocated = tiles.iter().filter(|t| t.is_some()).count();
+        Self { w, h, tx, ty, tiles, allocated }
     }
 
     /// Ejecuta `f(índice, ranura)` en paralelo sobre las primeras `n` teselas.
     pub(crate) fn par_tiles_mut(&mut self, n: usize, f: impl Fn(usize, &mut Option<Tile>) + Sync + Send) {
         use rayon::prelude::*;
         self.tiles.par_iter_mut().enumerate().take(n).for_each(|(i, s)| f(i, s));
+        self.allocated = self.tiles.iter().filter(|t| t.is_some()).count();
     }
 
     #[inline]
@@ -127,11 +143,21 @@ impl TiledSurface {
     }
 
     pub fn tile_mut_or_create(&mut self, t: usize) -> &mut [u8] {
+        if self.tiles[t].is_none() {
+            self.allocated += 1;
+        }
         self.tiles[t].get_or_insert_with(new_tile)
     }
 
     /// Reemplaza la tesela `t` y devuelve la anterior.
     pub fn replace_tile(&mut self, t: usize, tile: Option<Tile>) -> Option<Tile> {
+        let was_some = self.tiles[t].is_some();
+        let now_some = tile.is_some();
+        if was_some && !now_some {
+            self.allocated -= 1;
+        } else if !was_some && now_some {
+            self.allocated += 1;
+        }
         std::mem::replace(&mut self.tiles[t], tile)
     }
 
@@ -147,16 +173,19 @@ impl TiledSurface {
         };
         if empty {
             self.tiles[t] = None;
+            self.allocated -= 1;
         }
         empty
     }
 
+    #[inline]
     pub fn allocated_tiles(&self) -> usize {
-        self.tiles.iter().filter(|t| t.is_some()).count()
+        self.allocated
     }
 
+    #[inline]
     pub fn is_empty(&self) -> bool {
-        self.tiles.iter().all(|t| t.is_none())
+        self.allocated == 0
     }
 
     /// Rectángulo envolvente de las teselas reservadas (`None` si está vacía).
@@ -179,6 +208,7 @@ impl TiledSurface {
 
     pub fn clear(&mut self) {
         self.tiles.iter_mut().for_each(|t| *t = None);
+        self.allocated = 0;
     }
 
     /// Índices de teselas reservadas.
@@ -256,6 +286,9 @@ impl Canvas for TiledSurface {
                 let (ox, oy) = (tx * TILE, ty * TILE);
                 let area = [r[0].max(ox), r[1].max(oy), r[2].min(ox + TILE), r[3].min(oy + TILE)];
                 let data: &mut [u8] = if create {
+                    if self.tiles[t].is_none() {
+                        self.allocated += 1;
+                    }
                     self.tiles[t].get_or_insert_with(new_tile)
                 } else {
                     match self.tiles[t].as_deref_mut() {
@@ -273,14 +306,42 @@ impl Canvas for TiledSurface {
 // Superficie empaquetada (cels "fríos")
 // ---------------------------------------------------------------------------
 
-/// Tesela comprimida (representación transitoria al empaquetar).
-enum PackedTile {
+/// Tesela comprimida (representación transitoria al empaquetar o en historial).
+pub(crate) enum PackedTile {
     /// Tesela uniforme (un único color RGBA repetido): rellenos planos, teselas vacías reservadas.
     Solid([u8; 4]),
     /// Bloque LZ4 (sin cabecera de tamaño: la tesela descomprimida siempre mide `TILE_BYTES`).
     Lz4(Vec<u8>),
     /// Tesela incompresible (se guarda tal cual, para no crecer).
     Raw(Vec<u8>),
+}
+
+impl PackedTile {
+    pub(crate) fn bytes(&self) -> usize {
+        match self {
+            PackedTile::Solid(_) => 4,
+            PackedTile::Lz4(b) | PackedTile::Raw(b) => b.len(),
+        }
+    }
+}
+
+pub(crate) fn unpack_tile(p: PackedTile) -> Tile {
+    match p {
+        PackedTile::Solid(c) => {
+            let mut tile = vec![0u8; TILE_BYTES];
+            if c != [0; 4] {
+                tile.chunks_exact_mut(4).for_each(|px| px.copy_from_slice(&c));
+            }
+            tile.into_boxed_slice()
+        }
+        PackedTile::Raw(b) => b.into_boxed_slice(),
+        PackedTile::Lz4(b) => {
+            let mut tile = vec![0u8; TILE_BYTES];
+            let n = lz4_flex::block::decompress_into(&b, &mut tile).expect("tesela LZ4 corrupta");
+            debug_assert_eq!(n, TILE_BYTES);
+            tile.into_boxed_slice()
+        }
+    }
 }
 
 /// Entrada del índice de una `PackedSurface` (8 bytes por tesela).
@@ -297,7 +358,7 @@ struct Slot {
 const SLOT_ABSENT: u32 = u32::MAX;
 
 /// Comprime una tesela usando `scratch` (de al menos `get_maximum_output_size(TILE_BYTES)`).
-fn pack_tile(tile: &[u8], scratch: &mut [u8]) -> PackedTile {
+pub(crate) fn pack_tile(tile: &[u8], scratch: &mut [u8]) -> PackedTile {
     let first = [tile[0], tile[1], tile[2], tile[3]];
     if tile.chunks_exact(4).all(|p| p == first) {
         return PackedTile::Solid(first);
@@ -383,11 +444,38 @@ impl PackedSurface {
         }
     }
 
+    /// Descomprime la tesela `t` dentro de `out` (sin reservar heap). Devuelve `false` si está ausente.
+    pub(crate) fn unpack_tile_into(&self, t: usize, out: &mut [u8; TILE_BYTES]) -> bool {
+        let s = self.index[t];
+        match s.len {
+            SLOT_ABSENT => false,
+            0 => {
+                let c = s.off.to_le_bytes();
+                if c == [0; 4] {
+                    out.fill(0);
+                } else {
+                    out.chunks_exact_mut(4).for_each(|px| px.copy_from_slice(&c));
+                }
+                true
+            }
+            l if l as usize == TILE_BYTES => {
+                out.copy_from_slice(&self.data[s.off as usize..][..TILE_BYTES]);
+                true
+            }
+            l => {
+                let n = lz4_flex::block::decompress_into(&self.data[s.off as usize..][..l as usize], out).expect("tesela LZ4 corrupta");
+                debug_assert_eq!(n, TILE_BYTES);
+                true
+            }
+        }
+    }
+
     /// Descomprime a una superficie normal (paralelo por teselas).
     pub fn unpack(&self) -> TiledSurface {
         use rayon::prelude::*;
         let tiles: Vec<Option<Tile>> = (0..self.index.len()).into_par_iter().map(|t| self.tile(t)).collect();
-        TiledSurface { w: self.w, h: self.h, tx: self.tx, ty: self.ty, tiles }
+        let allocated = tiles.iter().filter(|t| t.is_some()).count();
+        TiledSurface { w: self.w, h: self.h, tx: self.tx, ty: self.ty, tiles, allocated }
     }
 
     /// Rectángulo (recortado al documento) de la tesela `t`.
@@ -530,5 +618,32 @@ mod tests {
         let p = TiledSurface::new(1920, 1080).pack();
         assert!(p.is_empty());
         assert!(p.unpack().is_empty());
+    }
+
+    #[test]
+    fn allocated_tiles_counter_stays_exact() {
+        let mut s = TiledSurface::new(192, 128);
+        assert_eq!(s.allocated_tiles(), 0);
+        assert!(s.is_empty());
+        s.tile_mut_or_create(0)[3] = 255;
+        assert_eq!(s.allocated_tiles(), 1);
+        s.tile_mut_or_create(0)[7] = 128; // already allocated
+        assert_eq!(s.allocated_tiles(), 1);
+        s.replace_tile(1, Some(new_tile()));
+        assert_eq!(s.allocated_tiles(), 2);
+        s.compact_tile(1); // empty tile freed
+        assert_eq!(s.allocated_tiles(), 1);
+        s.replace_tile(0, None);
+        assert_eq!(s.allocated_tiles(), 0);
+        assert!(s.is_empty());
+        let mut rgba = vec![0u8; 192 * 128 * 4];
+        rgba[(10 * 192 + 70) * 4 + 3] = 255;
+        let s2 = TiledSurface::from_rgba(192, 128, &rgba, 192, 128);
+        assert_eq!(s2.allocated_tiles(), 1);
+        let mut u = s2.pack().unpack();
+        assert_eq!(u.allocated_tiles(), 1);
+        u.clear();
+        assert_eq!(u.allocated_tiles(), 0);
+        assert!(u.is_empty());
     }
 }

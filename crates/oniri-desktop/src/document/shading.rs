@@ -239,11 +239,12 @@ pub fn separate_lines_rgba(
     if cfg.heal_base_color && count > 0 {
         let (wi, hi) = (w as i32, h as i32);
         let mut pending: Vec<usize> = matched.iter().enumerate().filter_map(|(i, &m)| m.then_some(i)).collect();
+        let mut updates: Vec<(usize, [u8; 4])> = Vec::new();
         for _ in 0..6 {
             if pending.is_empty() {
                 break;
             }
-            let prev = base_rgba.to_vec();
+            updates.clear();
             let mut still = Vec::new();
             for i in pending {
                 let x = (i as i32) % wi;
@@ -263,24 +264,23 @@ pub fn separate_lines_rgba(
                             continue;
                         }
                         let ni = (ny * wi + nx) as usize * 4;
-                        if prev[ni + 3] > 20 {
-                            sr += prev[ni] as u32;
-                            sg += prev[ni + 1] as u32;
-                            sb += prev[ni + 2] as u32;
-                            sa += prev[ni + 3] as u32;
+                        if base_rgba[ni + 3] > 20 {
+                            sr += base_rgba[ni] as u32;
+                            sg += base_rgba[ni + 1] as u32;
+                            sb += base_rgba[ni + 2] as u32;
+                            sa += base_rgba[ni + 3] as u32;
                             n += 1;
                         }
                     }
                 }
                 if n > 0 {
-                    let p = i * 4;
-                    base_rgba[p] = (sr / n) as u8;
-                    base_rgba[p + 1] = (sg / n) as u8;
-                    base_rgba[p + 2] = (sb / n) as u8;
-                    base_rgba[p + 3] = (sa / n) as u8;
+                    updates.push((i * 4, [(sr / n) as u8, (sg / n) as u8, (sb / n) as u8, (sa / n) as u8]));
                 } else {
                     still.push(i);
                 }
+            }
+            for &(p, px) in &updates {
+                base_rgba[p..p + 4].copy_from_slice(&px);
             }
             pending = still;
         }
@@ -450,15 +450,13 @@ impl Document {
 
         let after_surf = rgba_to_surface(&base_rgba, w, h);
         let mut patches = Vec::new();
+        let max = lz4_flex::block::get_maximum_output_size(crate::tiles::TILE_BYTES);
+        let mut scratch = vec![0u8; max];
         for t in 0..before_surf.tile_count() {
             let b = before_surf.tile(t);
             let a = after_surf.tile(t);
             if b != a {
-                patches.push(super::TilePatch {
-                    t,
-                    before: before_surf.clone_tile(t),
-                    after: after_surf.clone_tile(t),
-                });
+                patches.push(super::TilePatch::from_before(t, before_surf.clone_tile(t), &mut scratch));
             }
         }
         if let Some(s) = self.layers[base_idx].cel_surface_mut(cel_id, w, h) {

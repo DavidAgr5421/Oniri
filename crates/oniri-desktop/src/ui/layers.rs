@@ -222,7 +222,7 @@ fn mini_btn_g(ui: &mut egui::Ui, on: bool, tip: &str, draw: impl FnOnce(&egui::P
     if enabled { resp.on_hover_text(tip) } else { resp.on_disabled_hover_text(tip) }
 }
 
-/// Actualiza (con límite de frecuencia) la miniatura cacheada de un cel.
+/// Actualiza (con límite de frecuencia) la miniatura cacheada de un cel, claveada por `cel.ver()`.
 #[allow(clippy::too_many_arguments)]
 fn cel_thumb(
     cache: &mut HashMap<(u32, u32), Thumb>,
@@ -231,6 +231,7 @@ fn cel_thumb(
     idx: usize,
     layer_id: u32,
     cel: u32,
+    cel_ver: u64,
     now: Instant,
     stroking: bool,
     stale_pending: &mut bool,
@@ -238,7 +239,7 @@ fn cel_thumb(
     let need = match cache.get(&(layer_id, cel)) {
         None => true,
         Some(t) => {
-            let stale = t.revision != doc.revision;
+            let stale = t.revision != cel_ver;
             if stale && (stroking || now.duration_since(t.at) < THUMB_REFRESH) {
                 *stale_pending = true;
                 false
@@ -255,12 +256,12 @@ fn cel_thumb(
     match cache.get_mut(&(layer_id, cel)) {
         Some(t) => {
             t.tex.set(img, egui::TextureOptions::LINEAR);
-            t.revision = doc.revision;
+            t.revision = cel_ver;
             t.at = now;
         }
         None => {
             let tex = ctx.load_texture(format!("cel_thumb_{}_{}", layer_id, cel), img, egui::TextureOptions::LINEAR);
-            cache.insert((layer_id, cel), Thumb { tex, revision: doc.revision, frame: 0, at: now });
+            cache.insert((layer_id, cel), Thumb { tex, revision: cel_ver, frame: 0, at: now });
         }
     }
 }
@@ -464,7 +465,7 @@ impl OniriApp {
         let mut rename_end = false;
         let mut cel_rename_commit: Option<(usize, u32, String)> = None;
         let mut cel_rename_end = false;
-        let mut seen_cels: Vec<(u32, u32)> = Vec::new();
+        let mut seen_cels: HashSet<(u32, u32)> = HashSet::new();
 
         // Arrastre: bloque que se arrastra (para no soltarlo dentro de sí mismo), destino y fin.
         let drag_idx = lu.drag.and_then(|id| doc.index_of(id));
@@ -491,7 +492,7 @@ impl OniriApp {
 
                 // Miniatura cacheada (las capas de papel pintan su color directamente).
                 if l.paper.is_none() && !l.animated && !is_folder {
-                    if thumb_stale(lu.thumbs.get(&l.id), doc, true, now, stroking, &mut stale_pending) {
+                    if thumb_stale(lu.thumbs.get(&l.id), doc, false, now, stroking, &mut stale_pending) {
                         let rgba = doc.layer_thumbnail(i, doc.frame, 72, 44);
                         thumb_store(&mut lu.thumbs, ctx, l.id, "layer_thumb", [72, 44], &rgba, doc, now);
                     }
@@ -951,68 +952,75 @@ impl OniriApp {
                 if l.animated && !lu.collapsed.contains(&l.id) {
                     let cur = l.cel_at(doc.frame);
                     for (cid, cname, first) in l.cel_list() {
-                        seen_cels.push((l.id, cid));
-                        cel_thumb(&mut lu.cel_thumbs, ctx, doc, i, l.id, cid, now, stroking, &mut stale_pending);
+                        seen_cels.insert((l.id, cid));
                         let (crow, cresp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 28.0), egui::Sense::click());
+                        let visible = ui.is_rect_visible(crow);
                         let p = ui.painter_at(crow);
                         let shown = cur == Some(cid);
-                        if shown && active {
-                            p.rect_filled(crow, 0.0, pal::ACTIVE_FILL());
-                        } else if cresp.hovered() {
-                            p.rect_filled(crow, 0.0, pal::BG_HOVER());
-                        }
-                        p.line_segment([crow.left_bottom(), crow.right_bottom()], egui::Stroke::new(1.0_f32, pal::BG_DEEP()));
-                        if shown && !active {
-                            p.rect_filled(egui::Rect::from_min_size(crow.min, egui::vec2(2.0, crow.height())), 0.0, pal::ACTIVE_BORDER());
-                        }
                         let th = egui::Rect::from_min_size(egui::pos2(crow.min.x + 18.0 + 28.0 + indent, crow.center().y - 9.0), egui::vec2(30.0, 18.0));
-                        checker(&p, th);
-                        if let Some(t) = lu.cel_thumbs.get(&(l.id, cid)) {
-                            p.image(t.tex.id(), th, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), egui::Color32::WHITE);
-                        }
-                        p.rect_stroke(th, 0.0, egui::Stroke::new(1.0_f32, if shown { pal::TEXT() } else { pal::BORDER() }), egui::StrokeKind::Inside);
-
-                        let ftxt = match first {
-                            Some(f) => format!("f {}", f),
-                            None => "—".to_string(),
-                        };
-                        let fr = p.text(
-                            egui::pos2(crow.max.x - 10.0, crow.center().y),
-                            egui::Align2::RIGHT_CENTER,
-                            ftxt,
-                            egui::FontId::proportional(10.0),
-                            pal::TEXT_DIM(),
-                        );
-                        let nx = th.max.x + 8.0;
-                        let nw = (fr.min.x - 6.0 - nx).max(20.0);
-                        let renaming = matches!(&lu.cel_rename, Some((lid, c, _)) if *lid == l.id && *c == cid);
-                        if renaming {
-                            let nr = egui::Rect::from_min_size(egui::pos2(nx, crow.center().y - 8.5), egui::vec2(nw, 17.0));
-                            let first_frame = lu.rename_focus;
-                            if let Some((_, _, buf)) = lu.cel_rename.as_mut() {
-                                let te = egui::TextEdit::singleline(buf).font(egui::FontId::proportional(11.0)).margin(egui::vec2(3.0, 1.0));
-                                let r = ui.put(nr, te);
-                                if first_frame {
-                                    r.request_focus();
-                                }
-                                let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                                let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
-                                if esc {
-                                    cel_rename_end = true;
-                                } else if enter || (r.lost_focus() && !first_frame) {
-                                    cel_rename_commit = Some((i, cid, buf.clone()));
-                                    cel_rename_end = true;
-                                }
+                        let mut renaming = false;
+                        let mut nx = th.max.x + 8.0;
+                        let mut nw = 20.0;
+                        if visible {
+                            let cel_ver = l.cel(cid).map_or(0, |c| c.ver());
+                            cel_thumb(&mut lu.cel_thumbs, ctx, doc, i, l.id, cid, cel_ver, now, stroking, &mut stale_pending);
+                            if shown && active {
+                                p.rect_filled(crow, 0.0, pal::ACTIVE_FILL());
+                            } else if cresp.hovered() {
+                                p.rect_filled(crow, 0.0, pal::BG_HOVER());
                             }
-                            lu.rename_focus = false;
-                        } else {
-                            let mut job = egui::text::LayoutJob::simple_singleline(cname.clone(), egui::FontId::proportional(11.0), pal::TEXT());
-                            job.wrap.max_width = nw;
-                            job.wrap.max_rows = 1;
-                            job.wrap.break_anywhere = true;
-                            let galley = ui.fonts(|f| f.layout_job(job));
-                            let gp = egui::pos2(nx, crow.center().y - galley.size().y * 0.5);
-                            p.galley(gp, galley, pal::TEXT());
+                            p.line_segment([crow.left_bottom(), crow.right_bottom()], egui::Stroke::new(1.0_f32, pal::BG_DEEP()));
+                            if shown && !active {
+                                p.rect_filled(egui::Rect::from_min_size(crow.min, egui::vec2(2.0, crow.height())), 0.0, pal::ACTIVE_BORDER());
+                            }
+                            checker(&p, th);
+                            if let Some(t) = lu.cel_thumbs.get(&(l.id, cid)) {
+                                p.image(t.tex.id(), th, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), egui::Color32::WHITE);
+                            }
+                            p.rect_stroke(th, 0.0, egui::Stroke::new(1.0_f32, if shown { pal::TEXT() } else { pal::BORDER() }), egui::StrokeKind::Inside);
+
+                            let ftxt = match first {
+                                Some(f) => format!("f {}", f),
+                                None => "—".to_string(),
+                            };
+                            let fr = p.text(
+                                egui::pos2(crow.max.x - 10.0, crow.center().y),
+                                egui::Align2::RIGHT_CENTER,
+                                ftxt,
+                                egui::FontId::proportional(10.0),
+                                pal::TEXT_DIM(),
+                            );
+                            nx = th.max.x + 8.0;
+                            nw = (fr.min.x - 6.0 - nx).max(20.0);
+                            renaming = matches!(&lu.cel_rename, Some((lid, c, _)) if *lid == l.id && *c == cid);
+                            if renaming {
+                                let nr = egui::Rect::from_min_size(egui::pos2(nx, crow.center().y - 8.5), egui::vec2(nw, 17.0));
+                                let first_frame = lu.rename_focus;
+                                if let Some((_, _, buf)) = lu.cel_rename.as_mut() {
+                                    let te = egui::TextEdit::singleline(buf).font(egui::FontId::proportional(11.0)).margin(egui::vec2(3.0, 1.0));
+                                    let r = ui.put(nr, te);
+                                    if first_frame {
+                                        r.request_focus();
+                                    }
+                                    let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                                    let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
+                                    if esc {
+                                        cel_rename_end = true;
+                                    } else if enter || (r.lost_focus() && !first_frame) {
+                                        cel_rename_commit = Some((i, cid, buf.clone()));
+                                        cel_rename_end = true;
+                                    }
+                                }
+                                lu.rename_focus = false;
+                            } else {
+                                let mut job = egui::text::LayoutJob::simple_singleline(cname.clone(), egui::FontId::proportional(11.0), pal::TEXT());
+                                job.wrap.max_width = nw;
+                                job.wrap.max_rows = 1;
+                                job.wrap.break_anywhere = true;
+                                let galley = ui.fonts(|f| f.layout_job(job));
+                                let gp = egui::pos2(nx, crow.center().y - galley.size().y * 0.5);
+                                p.galley(gp, galley, pal::TEXT());
+                            }
                         }
 
                         let name_rect = egui::Rect::from_min_size(egui::pos2(nx, crow.min.y), egui::vec2(nw, crow.height()));

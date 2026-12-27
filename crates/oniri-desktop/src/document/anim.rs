@@ -329,9 +329,15 @@ impl Layer {
 
     /// Cels de la carpeta en orden de creación: (id, nombre, primer frame donde se expone).
     pub fn cel_list(&self) -> Vec<(u32, String, Option<i32>)> {
+        let mut first_frame: HashMap<u32, i32> = HashMap::with_capacity(self.cels.len());
+        for (&f, &v) in &self.exposure {
+            if let Some(id) = v {
+                first_frame.entry(id).or_insert(f);
+            }
+        }
         self.cels
             .iter()
-            .map(|(id, c)| (*id, c.name.clone(), self.exposure.iter().find(|(_, v)| **v == Some(*id)).map(|(f, _)| *f)))
+            .map(|(id, c)| (*id, c.name.clone(), first_frame.get(id).copied()))
             .collect()
     }
 
@@ -382,7 +388,19 @@ impl Layer {
 
     /// Número de tramos de cel visibles en `min_frame..=max_frame`.
     pub fn cel_count(&self, min_frame: i32, max_frame: i32) -> usize {
-        self.spans(min_frame, max_frame).len()
+        let limit = max_frame.saturating_add(1);
+        let mut count = 0usize;
+        let mut iter = self.exposure.iter().peekable();
+        while let Some((&start, &v)) = iter.next() {
+            if v.is_none() {
+                continue;
+            }
+            let end = iter.peek().map_or(limit, |(&k, _)| k);
+            if end.min(limit) > start.max(min_frame) {
+                count += 1;
+            }
+        }
+        count
     }
 
     /// Crea un cel vacío (nombre = número consecutivo) y devuelve su id.
@@ -431,7 +449,7 @@ impl Layer {
             .map(|k| {
                 let lo = self.raw_at(k);
                 // Sobre un cel inferior, un dibujo sin tinta equivale a no tener nada encima.
-                let hi = upper.raw_at(k).filter(|u| lo.is_none() || (!upper_hidden && upper.cel(*u).is_some_and(|c| !c.to_hot().is_empty())));
+                let hi = upper.raw_at(k).filter(|u| lo.is_none() || (!upper_hidden && upper.cel(*u).is_some_and(|c| !c.is_empty())));
                 (k, lo, hi)
             })
             .collect();

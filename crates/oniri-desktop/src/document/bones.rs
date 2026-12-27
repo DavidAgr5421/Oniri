@@ -420,19 +420,32 @@ pub fn auto_bind_vector_drawing(drawing: &mut VectorDrawing, armature: &Armature
     for st in &mut drawing.strokes {
         let mut weights = Vec::with_capacity(st.points.len());
         for pt in &st.points {
-            let mut dists: Vec<(u32, f32)> = segs
-                .iter()
-                .map(|&(id, h, t)| (id, BoneIKCore::distance_to_segment(pt.pos[0], pt.pos[1], h[0], h[1], t[0], t[1])))
-                .collect();
-            dists.sort_by(|a, b| a.1.total_cmp(&b.1));
-            let mut pair = Vec::new();
-            let near: Vec<(u32, f32)> = dists.iter().copied().filter(|&(_, d)| d <= max_r).take(2).collect();
-            let chosen = if near.is_empty() { &dists[..1] } else { &near[..] };
+            let mut best1: Option<(u32, f32)> = None;
+            let mut best2: Option<(u32, f32)> = None;
+            for &(id, h, t) in &segs {
+                let d = BoneIKCore::distance_to_segment(pt.pos[0], pt.pos[1], h[0], h[1], t[0], t[1]);
+                if best1.is_none_or(|(_, bd)| d < bd) {
+                    best2 = best1;
+                    best1 = Some((id, d));
+                } else if best2.is_none_or(|(_, bd)| d < bd) {
+                    best2 = Some((id, d));
+                }
+            }
+            let mut pair = Vec::with_capacity(2);
             let mut sum = 0.0f32;
-            for &(id, d) in chosen {
-                let w = 1.0 / (d * d + 4.0);
-                pair.push((id, w));
-                sum += w;
+            if let Some((id1, d1)) = best1 {
+                let w1 = 1.0 / (d1 * d1 + 4.0);
+                pair.push((id1, w1));
+                sum += w1;
+                if d1 <= max_r {
+                    if let Some((id2, d2)) = best2 {
+                        if d2 <= max_r {
+                            let w2 = 1.0 / (d2 * d2 + 4.0);
+                            pair.push((id2, w2));
+                            sum += w2;
+                        }
+                    }
+                }
             }
             if sum > 1e-6 {
                 for (_, w) in &mut pair {
@@ -450,24 +463,6 @@ pub fn auto_bind_vector_drawing(drawing: &mut VectorDrawing, armature: &Armature
 pub fn deform_vector_drawing(drawing: &VectorDrawing, armature: &Armature, frame: i32) -> VectorDrawing {
     let wt = armature.world_transforms(frame);
     let mut out = drawing.clone();
-    let apply_lbs = |p: [f32; 2], ws: &[(u32, f32)]| -> [f32; 2] {
-        let mut x = 0.0f32;
-        let mut y = 0.0f32;
-        let mut total = 0.0f32;
-        for &(bid, w) in ws {
-            if let Some(bw) = wt.get(&bid) {
-                let q = bw.delta_mat.apply(p);
-                x += q[0] * w;
-                y += q[1] * w;
-                total += w;
-            }
-        }
-        if total > 1e-5 {
-            [x / total, y / total]
-        } else {
-            p
-        }
-    };
     for st in &mut out.strokes {
         if st.bone_weights.len() != st.points.len() {
             continue;
@@ -476,9 +471,30 @@ pub fn deform_vector_drawing(drawing: &VectorDrawing, armature: &Armature, frame
             if ws.is_empty() {
                 continue;
             }
-            pt.pos = apply_lbs(pt.pos, ws);
-            pt.handle_in = apply_lbs(pt.handle_in, ws);
-            pt.handle_out = apply_lbs(pt.handle_out, ws);
+            let (mut px, mut py) = (0.0f32, 0.0f32);
+            let (mut ix, mut iy) = (0.0f32, 0.0f32);
+            let (mut ox, mut oy) = (0.0f32, 0.0f32);
+            let mut total = 0.0f32;
+            for &(bid, w) in ws {
+                if let Some(bw) = wt.get(&bid) {
+                    let qp = bw.delta_mat.apply(pt.pos);
+                    let qi = bw.delta_mat.apply(pt.handle_in);
+                    let qo = bw.delta_mat.apply(pt.handle_out);
+                    px += qp[0] * w;
+                    py += qp[1] * w;
+                    ix += qi[0] * w;
+                    iy += qi[1] * w;
+                    ox += qo[0] * w;
+                    oy += qo[1] * w;
+                    total += w;
+                }
+            }
+            if total > 1e-5 {
+                let inv = 1.0 / total;
+                pt.pos = [px * inv, py * inv];
+                pt.handle_in = [ix * inv, iy * inv];
+                pt.handle_out = [ox * inv, oy * inv];
+            }
         }
     }
     out.touch();
@@ -487,6 +503,9 @@ pub fn deform_vector_drawing(drawing: &VectorDrawing, armature: &Armature, frame
 
 /// `true` si alguna transformación de la armadura en `frame` difiere de la identidad.
 pub fn armature_has_pose_delta(armature: &Armature, frame: i32) -> bool {
+    if armature.poses.is_empty() && armature.bones.iter().all(|b| b.min_rot.is_none_or(|m| m <= 0.0) && b.max_rot.is_none_or(|m| m >= 0.0)) {
+        return false;
+    }
     let wt = armature.world_transforms(frame);
     wt.values().any(|bw| !bw.delta_mat.is_identity())
 }

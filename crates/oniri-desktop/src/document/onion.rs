@@ -6,7 +6,6 @@
 use super::{Document, Layer};
 use crate::tiles::TiledSurface;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
 use std::ops::Bound;
 
 /// Máximo de dibujos anteriores / posteriores por pista.
@@ -115,9 +114,12 @@ impl OnionEntry<'_> {
         let (t, op) = (self.tint, self.opacity);
         if let Some(inv) = self.inv {
             let fy = y as f32 + 0.5;
+            let [mut ux, mut uy] = inv.apply([x0 as f32 + 0.5, fy]);
+            let (dux, duy) = (inv.0[0], inv.0[2]);
             for x in x0..x1 {
-                let [ux, uy] = inv.apply([x as f32 + 0.5, fy]);
                 let [pr, pg, pb, pa] = super::sample_bilinear_premul(self.surf, ux - 0.5, uy - 0.5);
+                ux += dux;
+                uy += duy;
                 let a = pa * op;
                 if a <= 0.001 {
                     continue;
@@ -169,15 +171,31 @@ impl Layer {
     /// Hasta `prev` dibujos anteriores y `next` posteriores a `frame`, del más cercano al más
     /// lejano de cada lado. Sin desbordes en los extremos de `i32` ni con frames negativos.
     pub fn onion_cels(&self, frame: i32, prev: u8, next: u8) -> Vec<OnionCel> {
+        const CAP: usize = MAX_ONION as usize + 1;
         let (prev, next) = (prev.min(MAX_ONION), next.min(MAX_ONION));
         let cur = self.cel_at(frame);
         let cur_start = self.exposure.range(..=frame).next_back().map_or(i32::MIN, |(k, _)| *k);
-        let mut out = Vec::new();
-        let mut seen: BTreeSet<u32> = cur.into_iter().collect();
+        let mut out = Vec::with_capacity((prev + next) as usize);
+        let insert_seen = |seen: &mut [u32; CAP], len: &mut usize, id: u32| -> bool {
+            if seen[..*len].contains(&id) {
+                return false;
+            }
+            if *len < CAP {
+                seen[*len] = id;
+                *len += 1;
+            }
+            true
+        };
         if prev > 0 {
+            let mut seen = [0u32; CAP];
+            let mut slen = 0usize;
+            if let Some(c) = cur {
+                seen[slen] = c;
+                slen += 1;
+            }
             for (k, v) in self.exposure.range(..cur_start).rev() {
                 let Some(c) = *v else { continue };
-                if !seen.insert(c) {
+                if !insert_seen(&mut seen, &mut slen, c) {
                     continue;
                 }
                 out.push(OnionCel { cel: c, start: *k, dist: out.len() as u8 + 1, next: false });
@@ -188,10 +206,15 @@ impl Layer {
         }
         let n_prev = out.len();
         if next > 0 {
-            let mut seen: BTreeSet<u32> = cur.into_iter().collect();
+            let mut seen = [0u32; CAP];
+            let mut slen = 0usize;
+            if let Some(c) = cur {
+                seen[slen] = c;
+                slen += 1;
+            }
             for (k, v) in self.exposure.range((Bound::Excluded(frame), Bound::Unbounded)) {
                 let Some(c) = *v else { continue };
-                if !seen.insert(c) {
+                if !insert_seen(&mut seen, &mut slen, c) {
                     continue;
                 }
                 out.push(OnionCel { cel: c, start: *k, dist: (out.len() - n_prev) as u8 + 1, next: true });

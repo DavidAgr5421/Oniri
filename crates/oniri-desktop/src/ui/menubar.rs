@@ -9,6 +9,7 @@ use egui::{vec2, Color32, Rect, Sense, Vec2};
 pub(crate) struct MenubarUi {
     /// Ventana "Acerca de Oniri" abierta.
     pub about_open: bool,
+    cached_mem: Option<(std::time::Instant, u64, String)>,
 }
 
 /// Nombre sugerido al exportar el frame actual (`frame_007.png`; en pre-roll, `frame_-003.png`).
@@ -162,6 +163,7 @@ impl OniriApp {
                 self.request_new_document();
             }
             self.menu_file_project(ui);
+            self.menu_autosave(ui, ctx);
             ui.separator();
             if menu_item(ui, "Importar imagen como capa…", "", true).clicked() {
                 if let Some(path) = rfd::FileDialog::new().add_filter("Imágenes", &["png", "jpg", "jpeg"]).pick_file() {
@@ -520,26 +522,35 @@ impl OniriApp {
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 5.0;
-                    let (lb, hb) = self.doc.memory_bytes();
-                    let (cel_hot, cel_packed) = self.doc.cel_memory();
-                    let mem = if cel_packed > 0 {
-                        format!(
-                            "capas {:.1} MB ({:.0}+{:.0}) · hist {:.1} MB · RAM {:.0} MB",
-                            lb as f32 / 1048576.0,
-                            cel_hot as f32 / 1048576.0,
-                            cel_packed as f32 / 1048576.0,
-                            hb as f32 / 1048576.0,
-                            self.metrics.ram_mb()
-                        )
-                    } else {
-                        format!(
-                            "capas {:.1} MB · hist {:.1} MB · RAM {:.0} MB",
-                            lb as f32 / 1048576.0,
-                            hb as f32 / 1048576.0,
-                            self.metrics.ram_mb()
-                        )
-                    };
-                    super::widgets::info_chip(ui, &mem, pal::ACCENT_BLUE());
+                    let rev = self.doc.revision;
+                    let stale = self.ui.menubar.cached_mem.as_ref().is_none_or(|(at, r, _)| {
+                        *r != rev || at.elapsed() >= std::time::Duration::from_millis(250)
+                    });
+                    if stale {
+                        let (lb, hb) = self.doc.memory_bytes();
+                        let (cel_hot, cel_packed) = self.doc.cel_memory();
+                        let text = if cel_packed > 0 {
+                            format!(
+                                "capas {:.1} MB ({:.0}+{:.0}) · hist {:.1} MB · RAM {:.0} MB",
+                                lb as f32 / 1048576.0,
+                                cel_hot as f32 / 1048576.0,
+                                cel_packed as f32 / 1048576.0,
+                                hb as f32 / 1048576.0,
+                                self.metrics.ram_mb()
+                            )
+                        } else {
+                            format!(
+                                "capas {:.1} MB · hist {:.1} MB · RAM {:.0} MB",
+                                lb as f32 / 1048576.0,
+                                hb as f32 / 1048576.0,
+                                self.metrics.ram_mb()
+                            )
+                        };
+                        self.ui.menubar.cached_mem = Some((std::time::Instant::now(), rev, text));
+                    }
+                    let mem = self.ui.menubar.cached_mem.as_ref().unwrap().2.as_str();
+                    super::widgets::info_chip(ui, mem, pal::ACCENT_BLUE());
+                    self.autosave_status_chip(ui);
                     super::widgets::info_chip(
                         ui,
                         &format!("{:.0} px", self.brush_settings.size),

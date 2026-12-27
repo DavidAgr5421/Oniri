@@ -289,7 +289,9 @@ impl OniriApp {
             .response
             .on_hover_text("Pista de cámara 2D");
             ui.menu_button("Caché", |ui| {
-                ui.checkbox(&mut self.playback_cache.enabled, "Caché de reproducción (LZ4)");
+                if ui.checkbox(&mut self.playback_cache.enabled, "Caché de reproducción (LZ4)").changed() && !self.playback_cache.enabled {
+                    self.playback_cache.clear();
+                }
                 if ui.checkbox(&mut self.playback_cache.half_res, "Preferir velocidad (1/2 resolución)").changed() {
                     self.playback_cache.clear();
                 }
@@ -298,7 +300,7 @@ impl OniriApp {
                 for mb in [128usize, 256, 512, 1024] {
                     let bytes = mb * 1024 * 1024;
                     if ui.selectable_label(self.playback_cache.budget_bytes == bytes, format!("{mb} MB")).clicked() {
-                        self.playback_cache.budget_bytes = bytes;
+                        self.playback_cache.set_budget(bytes);
                     }
                 }
                 let (n, used, budget) = self.playback_cache.stats();

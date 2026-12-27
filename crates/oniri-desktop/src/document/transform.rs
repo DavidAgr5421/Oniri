@@ -111,14 +111,15 @@ impl Document {
         self.begin_stroke_for(StrokeIntent::Modify)?;
         let (rw, rh) = (region[2] - region[0], region[3] - region[1]);
         let mut rgba = vec![0u8; (rw * rh * 4) as usize];
-        let sel_mask = self.selection.as_ref().map(|s| s.mask.clone());
-        {
-            let mut canvas = self.stroke_canvas().ok_or("No hay capa activa")?;
+        let sel_taken = self.selection.take();
+        let canvas_opt = self.stroke_canvas();
+        if let Some(mut canvas) = canvas_opt {
+            let sel_mask = sel_taken.as_ref().map(|s| &s.mask);
             canvas.for_each_chunk_mut(region, false, &mut |d, stride, ox, oy, a| {
                 for y in a[1]..a[3] {
                     for x in a[0]..a[2] {
                         let i = (((y - oy) as usize * stride) + (x - ox) as usize) * 4;
-                        let m = sel_mask.as_ref().map_or(255u32, |m| m[(y * w + x) as usize] as u32);
+                        let m = sel_mask.map_or(255u32, |m| m[(y * w + x) as usize] as u32);
                         if m == 0 || d[i + 3] == 0 {
                             continue;
                         }
@@ -129,6 +130,10 @@ impl Document {
                     }
                 }
             });
+            self.selection = sel_taken;
+        } else {
+            self.selection = sel_taken;
+            return Err("No hay capa activa");
         }
         if let Some(s) = self.stroke.as_mut() {
             s.dirty = Some(rect_union(s.dirty, region));
@@ -301,12 +306,18 @@ fn raster_tri(out: &mut [u8], bbox: Rect, p: [[f32; 2]; 3], uv: [[f32; 2]; 3], s
     let maxx = (q.iter().map(|v| v[0]).fold(f32::MIN, f32::max).ceil().max(0.0) as usize).min(bw);
     let miny = q.iter().map(|v| v[1]).fold(f32::MAX, f32::min).floor().max(0.0) as usize;
     let maxy = (q.iter().map(|v| v[1]).fold(f32::MIN, f32::max).ceil().max(0.0) as usize).min(bh);
+    let inv_det = 1.0 / det;
     let eps = -1e-4;
+    let e2y = q[2][1] - q[0][1];
+    let e2x = q[2][0] - q[0][0];
+    let e1x = q[1][0] - q[0][0];
+    let e1y = q[1][1] - q[0][1];
     for y in miny..maxy {
+        let dy = (y as f32 + 0.5) - q[0][1];
         for x in minx..maxx {
-            let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
-            let l1 = ((px - q[0][0]) * (q[2][1] - q[0][1]) - (q[2][0] - q[0][0]) * (py - q[0][1])) / det;
-            let l2 = ((q[1][0] - q[0][0]) * (py - q[0][1]) - (px - q[0][0]) * (q[1][1] - q[0][1])) / det;
+            let dx = (x as f32 + 0.5) - q[0][0];
+            let l1 = (dx * e2y - e2x * dy) * inv_det;
+            let l2 = (e1x * dy - dx * e1y) * inv_det;
             let l0 = 1.0 - l1 - l2;
             if l0 < eps || l1 < eps || l2 < eps {
                 continue;

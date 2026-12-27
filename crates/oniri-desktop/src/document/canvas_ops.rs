@@ -346,7 +346,14 @@ mod tests {
     fn snap(d: &Document) -> Vec<(u32, u32, Vec<u8>)> {
         let mut v = vec![(d.width, d.height, d.composite.len().to_le_bytes().to_vec())];
         for l in &d.layers {
-            for s in l.static_surf.iter().chain(l.cels.values().map(|c| c.surf())).chain(l.mask.iter()) {
+            if let Some(s) = &l.static_surf {
+                v.push((s.w, s.h, s.to_rgba()));
+            }
+            for c in l.cels.values() {
+                let s = c.to_hot();
+                v.push((s.w, s.h, s.to_rgba()));
+            }
+            if let Some(s) = &l.mask {
                 v.push((s.w, s.h, s.to_rgba()));
             }
         }

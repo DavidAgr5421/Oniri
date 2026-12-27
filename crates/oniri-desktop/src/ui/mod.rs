@@ -4,6 +4,7 @@
 
 mod actions;
 mod appearance_ui;
+mod autosave;
 mod canvas_ui;
 mod color;
 mod dock;
@@ -77,6 +78,7 @@ pub(crate) struct UiState {
     pub pen: pen_settings::PenUi,
     pub keys: keys_ui::KeysUi,
     pub session: session::SessionUi,
+    pub autosave: autosave::AutosaveUi,
     pub new_doc: new_doc::NewDocUi,
     pub welcome: welcome::WelcomeUi,
     pub shading: shading_ui::ShadingUi,

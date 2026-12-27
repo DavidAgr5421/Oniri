@@ -101,7 +101,8 @@ impl OniriApp {
             .map(|n| n.to_string_lossy().to_string())
             .or_else(|| self.ui.session.doc_name.clone())
             .unwrap_or_else(|| "Sin título".into());
-        let title = format!("{doc}  ·  {}×{}", self.doc.width, self.doc.height);
+        let dirty = if self.has_unsaved_changes() { "• " } else { "" };
+        let title = format!("{dirty}{doc}  ·  {}×{}", self.doc.width, self.doc.height);
         let font = egui::TextStyle::Small.resolve(ui.style());
         let galley = ui.painter().layout_no_wrap(title, font, pal::TEXT_DIM());
         // Centrado en la ventana si cabe; si no, al final de la zona libre.

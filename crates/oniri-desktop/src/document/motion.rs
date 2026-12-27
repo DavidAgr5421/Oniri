@@ -408,7 +408,8 @@ fn locate(m: &MotionMap, frame: i32) -> Option<(&MotionKey, Option<(&MotionKey, 
 pub fn eval(m: &MotionMap, frame: i32) -> MotionState {
     let Some((a, next)) = locate(m, frame) else { return MotionState::IDENTITY };
     let Some((b, t)) = next else { return a.state() };
-    let e = |over: Option<Ease>| over.unwrap_or(a.ease).apply(t);
+    let base = a.ease.apply(t);
+    let e = |over: Option<Ease>| over.map_or(base, |ov| ov.apply(t));
     MotionState {
         pos: lerp2(a.pos, b.pos, e(a.over.pos)),
         scale: lerp2(a.scale, b.scale, e(a.over.scale)),

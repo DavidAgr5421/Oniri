@@ -681,11 +681,87 @@ impl Layer {
 // Historial
 // ---------------------------------------------------------------------------
 
-/// Estado de una tesela antes y después de una operación (`None` = transparente).
+/// Compressed swap tile for undo/redo: live surface holds the current state, `other` holds
+/// the alternate state (`None` = transparent).
 struct TilePatch {
     t: usize,
-    before: Option<Tile>,
-    after: Option<Tile>,
+    other: Option<crate::tiles::PackedTile>,
+}
+
+impl TilePatch {
+    fn from_before(t: usize, before: Option<Tile>, scratch: &mut [u8]) -> Self {
+        Self { t, other: before.map(|tile| crate::tiles::pack_tile(&tile, scratch)) }
+    }
+
+    fn bytes(&self) -> usize {
+        self.other.as_ref().map_or(0, |p| p.bytes())
+    }
+}
+
+/// LZ4-compressed selection mask for undo history.
+struct PackedSelection {
+    lz4_mask: Vec<u8>,
+    bounds: Rect,
+}
+
+impl PackedSelection {
+    fn pack(sel: &Selection) -> Self {
+        Self { lz4_mask: lz4_flex::compress_prepend_size(&sel.mask), bounds: sel.bounds }
+    }
+
+    fn unpack(&self) -> Selection {
+        let mask = lz4_flex::decompress_size_prepended(&self.lz4_mask).unwrap_or_default();
+        Selection { mask, bounds: self.bounds }
+    }
+
+    fn bytes(&self) -> usize {
+        self.lz4_mask.len()
+    }
+}
+
+fn pack_layer_for_history(layer: &mut Layer) {
+    for c in layer.cels.values_mut() {
+        c.pack();
+    }
+}
+
+fn pack_history_entry(e: &mut HistoryEntry) {
+    match e {
+        HistoryEntry::Tree { spare, .. } => {
+            for l in spare.iter_mut() {
+                pack_layer_for_history(l);
+            }
+        }
+        HistoryEntry::LayerAdded { layer, .. } | HistoryEntry::LayerRemoved { layer, .. } => {
+            if let Some(l) = layer.as_mut() {
+                pack_layer_for_history(l);
+            }
+        }
+        HistoryEntry::Merged { upper, other, .. } => {
+            if let Some(u) = upper.as_mut() {
+                pack_layer_for_history(u);
+            }
+            pack_layer_for_history(other);
+        }
+        HistoryEntry::Canvas { layers, .. } => {
+            for l in layers.iter_mut() {
+                pack_layer_for_history(l);
+            }
+        }
+        HistoryEntry::Anim { added, removed, .. } => {
+            for (_, c) in added.iter_mut().chain(removed.iter_mut()) {
+                if let Some(cel) = c.as_mut() {
+                    cel.pack();
+                }
+            }
+        }
+        HistoryEntry::Batch(v) => {
+            for inner in v.iter_mut() {
+                pack_history_entry(inner);
+            }
+        }
+        _ => {}
+    }
 }
 
 enum HistoryEntry {
@@ -742,10 +818,10 @@ enum HistoryEntry {
         index: usize,
         layer: Option<Layer>,
     },
-    /// Cambio de selección.
+    /// Cambio de selección (comprimida con LZ4).
     Selection {
-        before: Option<Selection>,
-        after: Option<Selection>,
+        before: Option<PackedSelection>,
+        after: Option<PackedSelection>,
     },
     /// Combinar hacia abajo: `upper` (ausente tras rehacer) y la versión alterna de la inferior.
     Merged {
@@ -796,10 +872,7 @@ enum HistoryEntry {
 impl HistoryEntry {
     fn bytes(&self) -> usize {
         match self {
-            HistoryEntry::Pixels { patches, .. } => patches
-                .iter()
-                .map(|p| (p.before.is_some() as usize + p.after.is_some() as usize) * TILE_BYTES)
-                .sum(),
+            HistoryEntry::Pixels { patches, .. } => patches.iter().map(|p| p.bytes()).sum(),
             HistoryEntry::Tree { before, after, spare, .. } => {
                 (before.len() + after.len()) * std::mem::size_of::<LayerMeta>() + spare.iter().map(|l| l.bytes()).sum::<usize>()
             }
@@ -828,7 +901,7 @@ impl HistoryEntry {
                 layers.iter().map(|l| l.bytes()).sum::<usize>() + selection.as_ref().map_or(0, |s| s.mask.len())
             }
             HistoryEntry::Selection { before, after } => {
-                before.as_ref().map_or(0, |s| s.mask.len()) + after.as_ref().map_or(0, |s| s.mask.len())
+                before.as_ref().map_or(0, |s| s.bytes()) + after.as_ref().map_or(0, |s| s.bytes())
             }
             HistoryEntry::Anim { added, removed, .. } => added
                 .iter()
@@ -959,7 +1032,7 @@ pub struct Document {
     pub composite: Vec<u8>,
     dirty: Option<Rect>,
     next_id: u32,
-    undo: Vec<HistoryEntry>,
+    undo: std::collections::VecDeque<HistoryEntry>,
     redo: Vec<HistoryEntry>,
     history_bytes: usize,
     pub history_cap_bytes: usize,
@@ -1028,7 +1101,7 @@ impl Document {
             composite: vec![0u8; width as usize * height as usize * 4],
             dirty: None,
             next_id: 1,
-            undo: Vec::new(),
+            undo: std::collections::VecDeque::new(),
             redo: Vec::new(),
             history_bytes: 0,
             history_cap_bytes: 256 * 1024 * 1024,
@@ -1639,11 +1712,13 @@ impl Document {
         let (idx, cel, mask) = (s.layer_idx, s.cel, s.target == StrokeTarget::Mask);
         let mut patches = Vec::new();
         if let Some(surf) = stroke_surface(&mut self.layers, &s, w, h) {
+            let max = lz4_flex::block::get_maximum_output_size(TILE_BYTES);
+            let mut scratch = vec![0u8; max];
             for (t, before) in std::mem::take(&mut s.backups) {
                 surf.compact_tile(t);
-                let after = surf.clone_tile(t);
-                if before != after {
-                    patches.push(TilePatch { t, before, after });
+                let after = surf.tile(t);
+                if before.as_deref() != after {
+                    patches.push(TilePatch::from_before(t, before, &mut scratch));
                 }
             }
         }
@@ -1704,16 +1779,18 @@ impl Document {
         }
     }
 
-    fn push_history(&mut self, e: HistoryEntry) {
+    fn push_history(&mut self, mut e: HistoryEntry) {
+        pack_history_entry(&mut e);
         self.note_edit(&e);
         self.history_bytes += e.bytes();
-        self.undo.push(e);
+        self.undo.push_back(e);
         for r in self.redo.drain(..) {
             self.history_bytes = self.history_bytes.saturating_sub(r.bytes());
         }
         while self.history_bytes > self.history_cap_bytes && self.undo.len() > 1 {
-            let old = self.undo.remove(0);
-            self.history_bytes = self.history_bytes.saturating_sub(old.bytes());
+            if let Some(old) = self.undo.pop_front() {
+                self.history_bytes = self.history_bytes.saturating_sub(old.bytes());
+            }
         }
         self.ensure_resident();
     }
@@ -1733,7 +1810,7 @@ impl Document {
         self.lt_commit();
         self.motion_close();
         self.camera_close();
-        let Some(e) = self.undo.pop() else { return false };
+        let Some(e) = self.undo.pop_back() else { return false };
         self.note_edit(&e);
         let old = e.bytes();
         let e = self.apply_history(e, true);
@@ -1756,7 +1833,7 @@ impl Document {
         let old = e.bytes();
         let e = self.apply_history(e, false);
         self.history_bytes = (self.history_bytes + e.bytes()).saturating_sub(old);
-        self.undo.push(e);
+        self.undo.push_back(e);
         self.ensure_resident();
         true
     }
@@ -1764,19 +1841,20 @@ impl Document {
     fn apply_history(&mut self, e: HistoryEntry, undoing: bool) -> HistoryEntry {
         let (w, h) = (self.width, self.height);
         match e {
-            HistoryEntry::Pixels { layer_id, cel, mask, patches } => {
+            HistoryEntry::Pixels { layer_id, cel, mask, mut patches } => {
                 if let Some(idx) = self.layers.iter().position(|l| l.id == layer_id) {
                     let mut rect: Option<Rect> = None;
-                    for p in &patches {
-                        let tile = if undoing { p.before.clone() } else { p.after.clone() };
+                    let max = lz4_flex::block::get_maximum_output_size(TILE_BYTES);
+                    let mut scratch = vec![0u8; max];
+                    for p in &mut patches {
+                        let incoming = p.other.take().map(crate::tiles::unpack_tile);
                         let surf = if mask {
                             Some(self.layers[idx].mask.get_or_insert_with(|| TiledSurface::new(w, h)))
                         } else {
                             self.layers[idx].cel_surface_mut(cel, w, h)
                         };
-                        if let Some(surf) = surf {
-                            surf.replace_tile(p.t, tile);
-                        }
+                        let displaced = surf.and_then(|s| s.replace_tile(p.t, incoming));
+                        p.other = displaced.map(|tile| crate::tiles::pack_tile(&tile, &mut scratch));
                         rect = Some(rect_union(rect, self.tile_rect(p.t)));
                     }
                     self.active = idx;
@@ -1800,6 +1878,9 @@ impl Document {
             HistoryEntry::Tree { before, after, active_before, active_after, mut spare } => {
                 let target = if undoing { &before } else { &after };
                 self.apply_tree(target, &mut spare);
+                for l in &mut spare {
+                    pack_layer_for_history(l);
+                }
                 self.active = if undoing { active_before } else { active_after }.min(self.layers.len().saturating_sub(1));
                 self.mark_all_dirty();
                 HistoryEntry::Tree { before, after, active_before, active_after, spare }
@@ -1838,7 +1919,11 @@ impl Document {
                 HistoryEntry::Batch(out)
             }
             HistoryEntry::Selection { before, after } => {
-                self.selection = if undoing { before.clone() } else { after.clone() };
+                self.selection = if undoing {
+                    before.as_ref().map(PackedSelection::unpack)
+                } else {
+                    after.as_ref().map(PackedSelection::unpack)
+                };
                 self.selection_rev += 1;
                 HistoryEntry::Selection { before, after }
             }
@@ -1848,7 +1933,11 @@ impl Document {
                     // Deshacer: quitar los añadidos y reponer los eliminados (rehacer al revés).
                     let (take, give) = if undoing { (&mut added, &mut removed) } else { (&mut removed, &mut added) };
                     for (id, slot) in take.iter_mut() {
-                        *slot = l.cels.remove(id);
+                        let mut removed_cel = l.cels.remove(id);
+                        if let Some(c) = removed_cel.as_mut() {
+                            c.pack();
+                        }
+                        *slot = removed_cel;
                     }
                     for (id, slot) in give.iter_mut() {
                         if let Some(c) = slot.take() {
@@ -1863,7 +1952,9 @@ impl Document {
             }
             HistoryEntry::LayerAdded { index, mut layer } => {
                 if undoing {
-                    layer = Some(self.layers.remove(index));
+                    let mut l = self.layers.remove(index);
+                    pack_layer_for_history(&mut l);
+                    layer = Some(l);
                     self.active = self.active.min(self.layers.len().saturating_sub(1));
                 } else if let Some(l) = layer.take() {
                     self.layers.insert(index, l);
@@ -1879,7 +1970,9 @@ impl Document {
                         self.active = index;
                     }
                 } else {
-                    layer = Some(self.layers.remove(index));
+                    let mut l = self.layers.remove(index);
+                    pack_layer_for_history(&mut l);
+                    layer = Some(l);
                     self.active = self.active.min(self.layers.len().saturating_sub(1));
                 }
                 self.mark_all_dirty();
@@ -1887,13 +1980,16 @@ impl Document {
             }
             HistoryEntry::Merged { index, mut upper, mut other } => {
                 std::mem::swap(&mut self.layers[index - 1], &mut other);
+                pack_layer_for_history(&mut other);
                 if undoing {
                     if let Some(u) = upper.take() {
                         self.layers.insert(index, u);
                     }
                     self.active = index;
                 } else {
-                    upper = Some(self.layers.remove(index));
+                    let mut u = self.layers.remove(index);
+                    pack_layer_for_history(&mut u);
+                    upper = Some(u);
                     self.active = index - 1;
                 }
                 self.mark_all_dirty();
@@ -1905,6 +2001,9 @@ impl Document {
                     std::mem::swap(&mut self.meta.dpi, dpi);
                 }
                 std::mem::swap(&mut self.layers, &mut layers);
+                for l in &mut layers {
+                    pack_layer_for_history(l);
+                }
                 std::mem::swap(&mut self.width, &mut w);
                 std::mem::swap(&mut self.height, &mut h);
                 std::mem::swap(&mut self.selection, &mut selection);
@@ -2240,8 +2339,11 @@ impl Document {
 
     /// Prepara las cachés vectoriales de las capas con tween o deformación de huesos en `frame`.
     pub(crate) fn prepare_vector_frames(&mut self, frame: i32) {
+        if !self.layers.iter().any(|l| l.vector && l.visible) {
+            return;
+        }
         let (w, h) = (self.width, self.height);
-        let armatures = self.armatures.clone();
+        let armatures = &self.armatures;
         for l in &mut self.layers {
             if !l.vector || !l.visible {
                 continue;
@@ -2251,13 +2353,13 @@ impl Document {
                 continue;
             }
             let tween = l.vector_tween_at(frame);
-            let base_opt: Option<(u64, VectorDrawing)> = if let Some((ca, cb, t)) = tween {
+            let tween_sig: Option<(u32, u32, f32, u64)> = if let Some((ca, cb, t)) = tween {
                 let da = l.cels.get(&ca).and_then(|c| c.vector());
                 let db = l.cels.get(&cb).and_then(|c| c.vector());
                 match (da, db) {
                     (Some(a), Some(b)) => {
                         let sig = a.serial.wrapping_mul(31) ^ b.serial.wrapping_mul(17) ^ t.to_bits() as u64;
-                        Some((sig, vector_tween::interpolate_drawings(a, b, t)))
+                        Some((ca, cb, t, sig))
                     }
                     _ => None,
                 }
@@ -2271,25 +2373,49 @@ impl Document {
                 l.static_vector.as_ref()
             };
 
-            let active_arm = armatures.iter().find(|a| {
-                a.visible
-                    && bones::armature_has_pose_delta(a, frame)
-                    && base_opt
-                        .as_ref()
-                        .map(|(_, d)| d)
-                        .or(canonical)
-                        .is_some_and(|d| d.strokes.iter().any(|s| !s.bone_weights.is_empty()))
-            });
+            let has_weighted_strokes = if let Some((ca, cb, _, _)) = tween_sig {
+                l.cels.get(&ca).and_then(|c| c.vector()).is_some_and(|d| d.strokes.iter().any(|s| !s.bone_weights.is_empty()))
+                    || l.cels.get(&cb).and_then(|c| c.vector()).is_some_and(|d| d.strokes.iter().any(|s| !s.bone_weights.is_empty()))
+            } else {
+                canonical.is_some_and(|d| d.strokes.iter().any(|s| !s.bone_weights.is_empty()))
+            };
 
-            if base_opt.is_none() && active_arm.is_none() {
+            let active_arm = if has_weighted_strokes {
+                armatures.iter().find(|a| a.visible && bones::armature_has_pose_delta(a, frame))
+            } else {
+                None
+            };
+
+            if tween_sig.is_none() && active_arm.is_none() {
                 l.vector_cache = None;
                 continue;
             }
 
-            let (mut sig, mut draw) = match base_opt {
-                Some(pair) => pair,
+            let mut sig = match (tween_sig, canonical) {
+                (Some((_, _, _, s)), _) => s,
+                (None, Some(d)) => d.serial,
+                (None, None) => {
+                    l.vector_cache = None;
+                    continue;
+                }
+            };
+            if let Some(arm) = active_arm {
+                sig ^= arm.serial.wrapping_mul(131) ^ (arm.id as u64).wrapping_mul(977);
+            }
+
+            let fresh = l.vector_cache.as_ref().is_some_and(|(cf, s, _)| *cf == frame && *s == sig);
+            if fresh {
+                continue;
+            }
+
+            let mut draw = match tween_sig {
+                Some((ca, cb, t, _)) => {
+                    let a = l.cels.get(&ca).and_then(|c| c.vector()).unwrap();
+                    let b = l.cels.get(&cb).and_then(|c| c.vector()).unwrap();
+                    vector_tween::interpolate_drawings(a, b, t)
+                }
                 None => match canonical {
-                    Some(d) => (d.serial, d.clone()),
+                    Some(d) => d.clone(),
                     None => {
                         l.vector_cache = None;
                         continue;
@@ -2298,15 +2424,11 @@ impl Document {
             };
 
             if let Some(arm) = active_arm {
-                sig ^= arm.serial.wrapping_mul(131) ^ (arm.id as u64).wrapping_mul(977);
                 draw = bones::deform_vector_drawing(&draw, arm, frame);
             }
 
-            let fresh = l.vector_cache.as_ref().is_some_and(|(cf, s, _)| *cf == frame && *s == sig);
-            if !fresh {
-                let surf = vector::rasterize_vector_drawing(&draw, w, h);
-                l.vector_cache = Some((frame, sig, surf));
-            }
+            let surf = vector::rasterize_vector_drawing(&draw, w, h);
+            l.vector_cache = Some((frame, sig, surf));
         }
     }
 
@@ -2920,6 +3042,22 @@ impl RowState {
         s
     }
 
+    fn reset(&mut self, span: usize) {
+        self.span = span;
+        if self.lm.len() < span {
+            self.lm.resize(span, 1.0);
+        }
+        for i in 0..self.accs.len() {
+            if self.accs[i].len() < span {
+                self.accs[i].resize(span, [0.0; 4]);
+                self.bases[i].resize(span, 0.0);
+                self.unions[i].resize(span, 0.0);
+                self.masks[i].resize(span, 1.0);
+            }
+        }
+        self.ensure(0);
+    }
+
     fn ensure(&mut self, lvl: usize) {
         while self.accs.len() <= lvl {
             self.accs.push(vec![[0.0; 4]; self.span]);
@@ -2928,6 +3066,10 @@ impl RowState {
             self.masks.push(vec![1.0; self.span]);
         }
     }
+}
+
+thread_local! {
+    static ROW_STATE: std::cell::RefCell<RowState> = std::cell::RefCell::new(RowState::new(0));
 }
 
 impl RowEnv<'_> {
@@ -2942,7 +3084,7 @@ impl RowEnv<'_> {
             match node {
                 Node::Skip { clip } => {
                     if !*clip {
-                        st.bases[lvl].fill(0.0);
+                        st.bases[lvl][..st.span].fill(0.0);
                     }
                 }
                 Node::Leaf(i) => {
@@ -2951,36 +3093,42 @@ impl RowEnv<'_> {
                         if layer.visible {
                             let c = rgb_f(pc);
                             let sa = layer.opacity;
-                            let (acc, base) = (&mut st.accs[acc_lvl], &mut st.bases[lvl]);
-                            for (k, a) in acc.iter_mut().enumerate() {
-                                composite_px(a, BlendMode::Normal, c, sa);
-                                base[k] = sa;
+                            let (acc, base) = (&mut st.accs[acc_lvl][..st.span], &mut st.bases[lvl][..st.span]);
+                            if acc_lvl == 0 && sa >= 1.0 {
+                                acc.fill([c[0], c[1], c[2], 1.0]);
+                                base.fill(1.0);
+                            } else {
+                                for (k, a) in acc.iter_mut().enumerate() {
+                                    composite_px(a, BlendMode::Normal, c, sa);
+                                    base[k] = sa;
+                                }
                             }
                         }
                         // El papel cebolla se dibuja justo encima del papel.
                         if !st.onion_done && lvl == 0 {
                             st.onion_done = true;
-                            draw_onion(&mut st.accs[0], self.onion, y, x0, x1);
+                            draw_onion(&mut st.accs[0][..st.span], self.onion, y, x0, x1);
                         }
                         continue;
                     }
                     let clip = layer.clip_below;
                     let Some(surf) = layer.surface(self.frame) else {
                         if !clip {
-                            st.bases[lvl].fill(0.0);
+                            st.bases[lvl][..st.span].fill(0.0);
                         }
                         continue;
                     };
                     let lm_on = match self.masks[*i] {
                         Some(m) => {
-                            fill_mask_row(m, y, x0, x1, &mut st.lm);
+                            fill_mask_row(m, y, x0, x1, &mut st.lm[..st.span]);
                             true
                         }
                         None => false,
                     };
                     let op = layer.opacity * layer.motion_opacity(self.frame) * if clip { 1.0 } else { scale };
                     let mode = layer.blend.raster_mode();
-                    let (acc, base, union, cmask, lm) = (&mut st.accs[acc_lvl], &mut st.bases[lvl], &mut st.unions[lvl], &st.masks[lvl], &st.lm);
+                    let span = st.span;
+                    let (acc, base, union, cmask, lm) = (&mut st.accs[acc_lvl][..span], &mut st.bases[lvl][..span], &mut st.unions[lvl][..span], &st.masks[lvl][..span], &st.lm[..span]);
                     if let Some(xf) = self.xforms[*i] {
                         if xf.zero_scale || y < xf.bbox[1] || y >= xf.bbox[3] {
                             if !clip {
@@ -3066,45 +3214,45 @@ impl RowEnv<'_> {
                     let f = &self.layers[*idx];
                     let pass = f.blend == BlendMode::PassThrough && !f.clip_below;
                     let fm = self.masks[*idx];
+                    let span = st.span;
                     st.ensure(lvl + 1);
-                    st.bases[lvl + 1].fill(0.0);
+                    st.bases[lvl + 1][..span].fill(0.0);
                     if pass {
                         // Los hijos se componen directamente en el acumulador del padre.
-                        st.unions[lvl + 1].fill(0.0);
+                        st.unions[lvl + 1][..span].fill(0.0);
                         let new_cm = cm || fm.is_some();
                         if new_cm {
                             let (lo, hi) = st.masks.split_at_mut(lvl + 1);
-                            let dst = &mut hi[0];
+                            let dst = &mut hi[0][..span];
                             match fm {
                                 Some(m) => fill_mask_row(m, y, x0, x1, dst),
                                 None => dst.fill(1.0),
                             }
                             if cm {
-                                for (d, p) in dst.iter_mut().zip(lo[lvl].iter()) {
+                                for (d, p) in dst.iter_mut().zip(lo[lvl][..span].iter()) {
                                     *d *= *p;
                                 }
                             }
                         }
                         self.run(kids, st, y, x0, x1, lvl + 1, acc_lvl, scale * f.opacity * f.motion_opacity(self.frame), new_cm, true);
                         // La carpeta actúa de base de recorte con la cobertura de su contenido.
-                        st.bases[lvl].copy_from_slice(&st.unions[lvl + 1]);
+                        st.bases[lvl][..span].copy_from_slice(&st.unions[lvl + 1][..span]);
                         if track_union {
                             let (lo, hi) = st.unions.split_at_mut(lvl + 1);
-                            for (u, a) in lo[lvl].iter_mut().zip(hi[0].iter()) {
+                            for (u, a) in lo[lvl][..span].iter_mut().zip(hi[0][..span].iter()) {
                                 *u += *a - *u * *a;
                             }
                         }
                     } else {
-                        st.accs[lvl + 1].fill([0.0; 4]);
+                        st.accs[lvl + 1][..span].fill([0.0; 4]);
                         self.run(kids, st, y, x0, x1, lvl + 1, lvl + 1, 1.0, false, false);
                         if let Some(m) = fm {
-                            fill_mask_row(m, y, x0, x1, &mut st.lm);
+                            fill_mask_row(m, y, x0, x1, &mut st.lm[..span]);
                         }
                         let (clip, op, mode) = (f.clip_below, f.opacity * f.motion_opacity(self.frame), f.blend.raster_mode());
-                        let span = st.span;
                         let (lo, hi) = st.accs.split_at_mut(lvl + 1);
-                        let (child, parent) = (&hi[0], &mut lo[acc_lvl]);
-                        let (base, union, cmask, lm) = (&mut st.bases[lvl], &mut st.unions[lvl], &st.masks[lvl], &st.lm);
+                        let (child, parent) = (&hi[0][..span], &mut lo[acc_lvl][..span]);
+                        let (base, union, cmask, lm) = (&mut st.bases[lvl][..span], &mut st.unions[lvl][..span], &st.masks[lvl][..span], &st.lm[..span]);
                         for k in 0..span {
                             let c = &child[k];
                             let g = c[3];
@@ -3149,45 +3297,61 @@ fn render_rows(env: &RowEnv, plan: &[Node], rect: Rect, base: u32, buf: &mut [u8
     let w = env.width as usize;
     let [x0, y0, x1, y1] = rect;
     let span = (x1 - x0) as usize;
+    let rows = (y1 - y0) as usize;
+    let render_one = |st: &mut RowState, y: u32, row: &mut [u8]| {
+        st.accs[0][..span].fill([0.0; 4]);
+        st.bases[0][..span].fill(0.0);
+        // En gris / monocromo la conversión es solo del dibujo: el papel cebolla va
+        // después, o sus tintes se perderían (en monocromo quedarían blancos).
+        let onion_after = env.color_mode != ColorMode::Color;
+        st.onion_done = onion_after;
+        env.run(plan, st, y, x0, x1, 0, 0, 1.0, false, false);
+        if !st.onion_done {
+            draw_onion(&mut st.accs[0][..span], env.onion, y, x0, x1);
+        }
+
+        let out = &mut row[x0 as usize * 4..x1 as usize * 4];
+        for (i, a) in st.accs[0][..span].iter().enumerate() {
+            let o = &mut out[i * 4..i * 4 + 4];
+            if a[3] <= 0.0 {
+                o.copy_from_slice(&[0, 0, 0, 0]);
+            } else {
+                let inv = 1.0 / a[3];
+                o[0] = to_u8(a[0] * inv);
+                o[1] = to_u8(a[1] * inv);
+                o[2] = to_u8(a[2] * inv);
+                o[3] = to_u8(a[3]);
+            }
+        }
+        // En modo Color solo cuesta esta comparación por fila.
+        if onion_after {
+            env.color_mode.apply(out);
+            overlay_onion(out, env.onion, y, x0, x1);
+        }
+    };
+
+    if span * rows < 16_384 {
+        ROW_STATE.with(|cell| {
+            let mut st = cell.borrow_mut();
+            st.reset(span);
+            for (y, row) in buf.chunks_mut(w * 4).enumerate().skip((y0 - base) as usize).take(rows) {
+                render_one(&mut st, y as u32 + base, row);
+            }
+        });
+        return;
+    }
+
     buf.par_chunks_mut(w * 4)
         .enumerate()
         .skip((y0 - base) as usize)
-        .take((y1 - y0) as usize)
-        .for_each_init(
-            || RowState::new(span),
-            |st, (y, row)| {
-                let y = y as u32 + base;
-                st.accs[0].fill([0.0; 4]);
-                st.bases[0].fill(0.0);
-                // En gris / monocromo la conversión es solo del dibujo: el papel cebolla va
-                // después, o sus tintes se perderían (en monocromo quedarían blancos).
-                let onion_after = env.color_mode != ColorMode::Color;
-                st.onion_done = onion_after;
-                env.run(plan, st, y, x0, x1, 0, 0, 1.0, false, false);
-                if !st.onion_done {
-                    draw_onion(&mut st.accs[0], env.onion, y, x0, x1);
-                }
-
-                let out = &mut row[x0 as usize * 4..x1 as usize * 4];
-                for (i, a) in st.accs[0].iter().enumerate() {
-                    let o = &mut out[i * 4..i * 4 + 4];
-                    if a[3] <= 0.0 {
-                        o.copy_from_slice(&[0, 0, 0, 0]);
-                    } else {
-                        let inv = 1.0 / a[3];
-                        o[0] = to_u8(a[0] * inv);
-                        o[1] = to_u8(a[1] * inv);
-                        o[2] = to_u8(a[2] * inv);
-                        o[3] = to_u8(a[3]);
-                    }
-                }
-                // En modo Color solo cuesta esta comparación por fila.
-                if onion_after {
-                    env.color_mode.apply(out);
-                    overlay_onion(out, env.onion, y, x0, x1);
-                }
-            },
-        );
+        .take(rows)
+        .for_each(|(y, row)| {
+            ROW_STATE.with(|cell| {
+                let mut st = cell.borrow_mut();
+                st.reset(span);
+                render_one(&mut st, y as u32 + base, row);
+            });
+        });
 }
 
 #[inline(always)]
@@ -3302,8 +3466,13 @@ mod tests {
     fn undo_patch_is_one_tile() {
         let mut d = Document::new(512, 512);
         paint(&mut d, 10, 10, [0, 0, 0, 255]);
-        // Tesela antes = vacía (0 bytes) + después = 16 KB.
-        assert_eq!(d.history_bytes, TILE_BYTES);
+        // Before tile is empty (0 bytes); after undo/redo, swap holds at most one packed tile.
+        assert_eq!(d.history_bytes, 0);
+        assert!(d.undo());
+        assert!(d.history_bytes > 0 && d.history_bytes <= TILE_BYTES);
+        assert!(d.redo());
+        assert_eq!(d.history_bytes, 0);
+        assert_eq!(px(&d, 10, 10), [0, 0, 0, 255]);
     }
 
     #[test]

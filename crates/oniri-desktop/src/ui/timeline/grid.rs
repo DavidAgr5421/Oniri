@@ -239,18 +239,20 @@ impl OniriApp {
 
         // Corchetes del papel cebolla: siguen al cabezal y se ajustan a los inicios de dibujo de
         // la pista de referencia. Van arriba del todo (no tocan los tiradores del rango).
-        let (prev_starts, next_starts) = self.doc.onion_bracket_starts();
         let (cnt_prev, cnt_next) = (self.doc.onion.prev_count, self.doc.onion.next_count);
-        let prev_edge = match cnt_prev.min(prev_starts.len() as u8) {
-            0 => x_of(cur),
-            n => x_of(prev_starts[n as usize - 1]),
-        };
-        let next_edge = match cnt_next.min(next_starts.len() as u8) {
-            0 => x_of(cur.saturating_add(1)),
-            n => x_of(next_starts[n as usize - 1].saturating_add(1)),
-        };
+        let mut prev_edge = x_of(cur);
+        let mut next_edge = x_of(cur.saturating_add(1));
         let mut hot_bracket: Option<bool> = tl.onion_drag.map(|d| d.next);
+        let (prev_starts, next_starts) = if self.doc.onion.enabled { self.doc.onion_bracket_starts() } else { (Vec::new(), Vec::new()) };
         if self.doc.onion.enabled {
+            prev_edge = match cnt_prev.min(prev_starts.len() as u8) {
+                0 => x_of(cur),
+                n => x_of(prev_starts[n as usize - 1]),
+            };
+            next_edge = match cnt_next.min(next_starts.len() as u8) {
+                0 => x_of(cur.saturating_add(1)),
+                n => x_of(next_starts[n as usize - 1].saturating_add(1)),
+            };
             for (next, edge) in [(false, prev_edge), (true, next_edge)] {
                 let r = bracket_rect(ruler, next, edge).intersect(ruler);
                 if r.width() <= 0.0 {
@@ -457,8 +459,7 @@ impl OniriApp {
                     if b.width() >= 14.0 {
                         // Estilo Animate: punto relleno si tiene contenido, aro hueco si está vacío.
                         let has_content = layer.cel(span.cel).is_some_and(|c| {
-                            c.vector().is_some_and(|v| !v.strokes.is_empty())
-                                || c.to_hot().allocated_tiles() > 0
+                            c.vector().is_some_and(|v| !v.strokes.is_empty()) || !c.is_empty()
                         });
                         if has_content {
                             bp.circle_filled(pos2(b.min.x + 7.0, cy), 3.0, pal::CEL_DOT());

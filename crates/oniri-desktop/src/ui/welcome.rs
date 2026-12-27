@@ -173,8 +173,9 @@ struct TemplateItem {
     stem: &'static str,
 }
 
-fn build_templates() -> Vec<TemplateItem> {
-    vec![
+fn build_templates() -> &'static [TemplateItem] {
+    static TEMPLATES: std::sync::OnceLock<Vec<TemplateItem>> = std::sync::OnceLock::new();
+    TEMPLATES.get_or_init(|| vec![
         TemplateItem {
             title: "Animación Full HD",
             subtitle: "1920 × 1080 px · 24 fps · 48 frames",
@@ -255,7 +256,7 @@ fn build_templates() -> Vec<TemplateItem> {
             spec: preset_by_name("800 × 20000"),
             stem: "Webtoon",
         },
-    ]
+    ])
 }
 
 pub(crate) struct WelcomeUi {
@@ -711,6 +712,7 @@ impl OniriApp {
     pub(crate) fn record_recent(&mut self, path: &Path) {
         push_recent(&mut self.ui.welcome.recent, path);
         self.ui.welcome.thumbs.remove(path);
+        self.ui.welcome.thumbs.retain(|p, _| self.ui.welcome.recent.iter().any(|r| same_path(r, p)));
         if let Some(cfg) = &self.ui.welcome.recent_path {
             save_recent_state(cfg, &self.ui.welcome.recent, self.ui.welcome.show_on_startup);
         }
@@ -723,9 +725,7 @@ impl OniriApp {
         let handle = load_oniri_preview_image(path).map(|img| {
             ctx.load_texture(format!("welcome_thumb_{}", path.display()), img, egui::TextureOptions::LINEAR)
         });
-        if self.ui.welcome.thumbs.len() >= MAX_RECENT {
-            self.ui.welcome.thumbs.clear();
-        }
+        self.ui.welcome.thumbs.retain(|p, _| self.ui.welcome.recent.iter().any(|r| same_path(r, p)));
         self.ui.welcome.thumbs.insert(path.to_path_buf(), handle.clone());
         handle
     }
@@ -811,6 +811,7 @@ impl OniriApp {
             || self.new_doc_open()
             || self.subtool_dialog_open()
             || self.workspace_dialog_open()
+            || self.recovery_open()
             || self.confirm_open();
         if !other_modal && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
             self.ui.welcome.open = false;
@@ -1228,9 +1229,11 @@ impl OniriApp {
                 }
                 WelcomeAction::GoToCanvas => {
                     self.ui.welcome.open = false;
+                    self.ui.welcome.thumbs.clear();
                 }
                 WelcomeAction::OpenShading => {
                     self.ui.welcome.open = false;
+                    self.ui.welcome.thumbs.clear();
                     self.ui.shading.open = true;
                 }
                 WelcomeAction::OpenMcp => {

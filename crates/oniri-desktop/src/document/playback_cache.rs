@@ -28,6 +28,8 @@ pub struct PlaybackCache {
     entries: HashMap<CacheKey, CachedFrame>,
     total_bytes: usize,
     tick: u64,
+    last_serial: u64,
+    scratch: Vec<u8>,
 }
 
 impl Default for PlaybackCache {
@@ -39,6 +41,8 @@ impl Default for PlaybackCache {
             entries: HashMap::new(),
             total_bytes: 0,
             tick: 0,
+            last_serial: 0,
+            scratch: Vec::new(),
         }
     }
 }
@@ -48,9 +52,15 @@ impl PlaybackCache {
         Self { budget_bytes, ..Self::default() }
     }
 
+    pub fn set_budget(&mut self, bytes: usize) {
+        self.budget_bytes = bytes;
+        self.evict_to_budget();
+    }
+
     pub fn clear(&mut self) {
         self.entries.clear();
         self.total_bytes = 0;
+        self.scratch = Vec::new();
     }
 
     pub fn stats(&self) -> (usize, usize, usize) {
@@ -58,6 +68,10 @@ impl PlaybackCache {
     }
 
     pub fn prune_stale(&mut self, current_serial: u64) {
+        if current_serial == self.last_serial {
+            return;
+        }
+        self.last_serial = current_serial;
         let mut freed = 0usize;
         self.entries.retain(|k, v| {
             let keep = k.serial == current_serial;
@@ -69,6 +83,17 @@ impl PlaybackCache {
         self.total_bytes = self.total_bytes.saturating_sub(freed);
     }
 
+    fn evict_to_budget(&mut self) {
+        while self.total_bytes > self.budget_bytes {
+            let Some(oldest) = self.entries.iter().min_by_key(|(_, v)| v.tick).map(|(k, _)| *k) else {
+                break;
+            };
+            if let Some(evicted) = self.entries.remove(&oldest) {
+                self.total_bytes = self.total_bytes.saturating_sub(evicted.lz4_data.len());
+            }
+        }
+    }
+
     pub fn get(&mut self, key: CacheKey, out_rgba: &mut [u8], doc_w: u32, doc_h: u32) -> bool {
         if !self.enabled || out_rgba.len() != (doc_w as usize * doc_h as usize * 4) {
             return false;
@@ -78,22 +103,27 @@ impl PlaybackCache {
         let Some(entry) = self.entries.get_mut(&key) else {
             return false;
         };
-        entry.tick = tick;
-        let Ok(raw) = lz4_flex::decompress_size_prepended(&entry.lz4_data) else {
+        if entry.lz4_data.len() < 4 {
             return false;
-        };
+        }
+        entry.tick = tick;
+        let expected = u32::from_le_bytes([entry.lz4_data[0], entry.lz4_data[1], entry.lz4_data[2], entry.lz4_data[3]]) as usize;
         if entry.w == doc_w && entry.h == doc_h {
-            if raw.len() != out_rgba.len() {
+            if expected != out_rgba.len() {
                 return false;
             }
-            out_rgba.copy_from_slice(&raw);
-            return true;
+            return lz4_flex::block::decompress_into(&entry.lz4_data[4..], out_rgba).is_ok_and(|n| n == out_rgba.len());
         }
-        // Proxy 1/2 resolución: reescalado rápido 2x al búfer de salida.
+        // Proxy 1/2 resolución: descomprime en scratch reutilizable y reescala rápido 2x.
         let (sw, sh) = (entry.w as usize, entry.h as usize);
-        if raw.len() != sw * sh * 4 || sw == 0 || sh == 0 {
+        if expected != sw * sh * 4 || sw == 0 || sh == 0 {
             return false;
         }
+        self.scratch.resize(expected, 0);
+        if !lz4_flex::block::decompress_into(&entry.lz4_data[4..], &mut self.scratch[..expected]).is_ok_and(|n| n == expected) {
+            return false;
+        }
+        let raw = &self.scratch[..expected];
         let dw = doc_w as usize;
         for y in 0..doc_h as usize {
             let sy = (y / 2).min(sh - 1);
@@ -116,25 +146,26 @@ impl PlaybackCache {
         if rgba.len() != doc_w as usize * doc_h as usize * 4 {
             return;
         }
-        let (cw, ch, src): (u32, u32, std::borrow::Cow<'_, [u8]>) = if key.half_res && doc_w >= 2 && doc_h >= 2 {
+        let (cw, ch, src): (u32, u32, &[u8]) = if key.half_res && doc_w >= 2 && doc_h >= 2 {
             let hw = doc_w.div_ceil(2);
             let hh = doc_h.div_ceil(2);
-            let mut down = vec![0u8; (hw as usize) * (hh as usize) * 4];
+            let down_len = (hw as usize) * (hh as usize) * 4;
+            self.scratch.resize(down_len, 0);
             for y in 0..hh as usize {
                 let sy = (y * 2).min(doc_h as usize - 1);
                 for x in 0..hw as usize {
                     let sx = (x * 2).min(doc_w as usize - 1);
                     let si = (sy * doc_w as usize + sx) * 4;
                     let di = (y * hw as usize + x) * 4;
-                    down[di..di + 4].copy_from_slice(&rgba[si..si + 4]);
+                    self.scratch[di..di + 4].copy_from_slice(&rgba[si..si + 4]);
                 }
             }
-            (hw, hh, std::borrow::Cow::Owned(down))
+            (hw, hh, &self.scratch[..down_len])
         } else {
-            (doc_w, doc_h, std::borrow::Cow::Borrowed(rgba))
+            (doc_w, doc_h, rgba)
         };
 
-        let lz4_data = lz4_flex::compress_prepend_size(&src);
+        let lz4_data = lz4_flex::compress_prepend_size(src);
         let sz = lz4_data.len();
         if sz > self.budget_bytes {
             return;
@@ -143,17 +174,10 @@ impl PlaybackCache {
             self.total_bytes = self.total_bytes.saturating_sub(old.lz4_data.len());
         }
         self.tick += 1;
+        self.last_serial = key.serial;
         self.total_bytes += sz;
         self.entries.insert(key, CachedFrame { lz4_data, w: cw, h: ch, tick: self.tick });
-
-        while self.total_bytes > self.budget_bytes {
-            let Some(oldest) = self.entries.iter().min_by_key(|(_, v)| v.tick).map(|(k, _)| *k) else {
-                break;
-            };
-            if let Some(evicted) = self.entries.remove(&oldest) {
-                self.total_bytes = self.total_bytes.saturating_sub(evicted.lz4_data.len());
-            }
-        }
+        self.evict_to_budget();
     }
 }
 
@@ -204,5 +228,8 @@ mod tests {
         let mut out = vec![0u8; frame_a.len()];
         assert!(!cache.get(key(1, 1, false), &mut out, w, h));
         assert!(cache.get(key(2, 1, false), &mut out, w, h));
+        cache.set_budget(0);
+        assert_eq!(cache.stats().0, 0);
+        assert_eq!(cache.stats().1, 0);
     }
 }

@@ -19,6 +19,8 @@ use super::*;
 /// cambiadas (para el historial).
 pub(super) fn bake_mask_patches(surf: &mut TiledSurface, mask: &TiledSurface) -> Vec<TilePatch> {
     let mut out = Vec::new();
+    let max = lz4_flex::block::get_maximum_output_size(TILE_BYTES);
+    let mut scratch = vec![0u8; max];
     let tiles: Vec<usize> = mask.allocated_indices().collect();
     for t in tiles {
         if surf.tile(t).is_none() {
@@ -31,9 +33,9 @@ pub(super) fn bake_mask_patches(surf: &mut TiledSurface, mask: &TiledSurface) ->
             p[3] = ((p[3] as u32 * (255 - m[3] as u32) + 127) / 255) as u8;
         }
         surf.compact_tile(t);
-        let after = surf.clone_tile(t);
-        if before != after {
-            out.push(TilePatch { t, before, after });
+        let after = surf.tile(t);
+        if before.as_deref() != after {
+            out.push(TilePatch::from_before(t, before, &mut scratch));
         }
     }
     out
@@ -94,6 +96,8 @@ impl Document {
         let sel = self.selection.as_ref();
         let mask = self.layers[idx].mask.as_mut().unwrap();
         let mut patches = Vec::new();
+        let max = lz4_flex::block::get_maximum_output_size(TILE_BYTES);
+        let mut scratch = vec![0u8; max];
         if let Some(r) = rect_clamp(region, w, h) {
             for ty in r[1] / TILE..=(r[3] - 1) / TILE {
                 for tx in r[0] / TILE..=(r[2] - 1) / TILE {
@@ -115,9 +119,9 @@ impl Document {
                         }
                     }
                     mask.compact_tile(t);
-                    let after = mask.clone_tile(t);
-                    if before != after {
-                        patches.push(TilePatch { t, before, after });
+                    let after = mask.tile(t);
+                    if before.as_deref() != after {
+                        patches.push(TilePatch::from_before(t, before, &mut scratch));
                     }
                 }
             }

@@ -45,6 +45,42 @@ impl FilterKind {
 impl Document {
     /// Aplica `kind` al cel/capa activo dentro de la selección (o a todo el lienzo).
     pub fn apply_filter(&mut self, kind: FilterKind) -> Result<(), &'static str> {
+        let is_pointwise = matches!(
+            kind,
+            FilterKind::Invert
+                | FilterKind::BrightnessContrast { .. }
+                | FilterKind::HueSatVal { .. }
+                | FilterKind::Binarize { .. }
+                | FilterKind::ExtractLineart { .. }
+        );
+        if is_pointwise {
+            let region = self.selection.as_ref().map_or([0, 0, self.width, self.height], |s| s.bounds);
+            self.begin_stroke_for(StrokeIntent::Modify)?;
+            if let Some(mut c) = self.stroke_canvas() {
+                c.for_each_chunk_mut(region, false, &mut |d, stride, _ox, _oy, a| {
+                    let rw = (a[2] - a[0]) as usize;
+                    for y in a[1]..a[3] {
+                        let start = ((y % crate::tiles::TILE) as usize * stride + (a[0] % crate::tiles::TILE) as usize) * 4;
+                        let slice = &mut d[start..start + rw * 4];
+                        match kind {
+                            FilterKind::Invert => FilterCore::invert_colors(slice),
+                            FilterKind::BrightnessContrast { brightness, contrast } => {
+                                FilterCore::adjust_brightness_contrast(slice, brightness, contrast);
+                            }
+                            FilterKind::HueSatVal { hue, sat, val } => FilterCore::adjust_hsv(slice, hue, sat, val),
+                            FilterKind::Binarize { threshold } => FilterCore::binarize(slice, threshold),
+                            FilterKind::ExtractLineart { darkness, threshold } => {
+                                FilterCore::extract_lineart_transparent(slice, darkness, threshold);
+                            }
+                            _ => unreachable!(),
+                        }
+                    }
+                });
+            }
+            self.after_stamp(region);
+            self.end_stroke();
+            return Ok(());
+        }
         self.apply_filter_with(|rgba, w, h| kind.run(rgba, w, h))
     }
 
