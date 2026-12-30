@@ -289,7 +289,7 @@ pub struct Layout {
     pub shadows: bool,
     pub show_watermark: bool,
     /// Barra de título integrada: sin barra del sistema, la barra de menús ocupa su lugar
-    /// (arrastre, doble clic para maximizar y botones de ventana), como Clip Studio.
+    /// (arrastre, doble clic para maximizar y botones de ventana).
     pub custom_title_bar: bool,
 }
 

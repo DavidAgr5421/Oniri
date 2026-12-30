@@ -10,9 +10,11 @@
 //! * En la misma pista se reutiliza el cel (cel vinculado); en otra pista se copian sus píxeles.
 //! * Cada operación es un solo paso de historial; si no cambia nada, no deja rastro.
 
-use super::{motion, Cel, Document, HistoryEntry, Layer, MotionMap, MAX_FRAME, MIN_START_FRAME};
+use super::{motion, Cel, Document, HistoryEntry, Layer, MotionMap, MAX_FRAME, MAX_MOTION_KEYS, MIN_START_FRAME};
 use crate::tiles::TiledSurface;
 use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Fin de un intervalo sin límite.
 pub const OPEN: i32 = i32::MAX;
@@ -138,20 +140,98 @@ pub enum Edge {
     Right,
 }
 
-/// Cels copiados de la línea de tiempo, con posiciones relativas a la esquina superior izquierda.
-pub(super) struct FrameClip {
-    items: Vec<ClipItem>,
-    pub(super) w: u32,
-    pub(super) h: u32,
+/// Genera un id de portapapeles único entre procesos y copias consecutivas.
+fn next_clip_id() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos() as u64;
+    let seq = NEXT.fetch_add(1, Ordering::Relaxed);
+    nanos ^ seq.rotate_left(23) ^ (std::process::id() as u64).rotate_left(41)
 }
 
-struct ClipItem {
-    row: usize,
-    start: i32,
-    end: i32,
-    layer: u32,
-    cel_id: u32,
-    cel: Cel,
+/// Metadatos y curvas de una pista copiada (se usan al pegar entre documentos o crear pistas faltantes).
+#[derive(Clone, Debug)]
+pub struct ClipTrackMeta {
+    pub name: String,
+    pub vector: bool,
+    pub opacity: f32,
+    pub blend: super::BlendMode,
+    pub clip_below: bool,
+    pub lock_alpha: bool,
+    pub reference: bool,
+    pub draft: bool,
+    pub color_tag: Option<[u8; 3]>,
+    /// Claves de movimiento dentro del rango copiado, relativas a `f0` (`frame - f0`).
+    pub motion: MotionMap,
+    /// Curvas de interpolación vectorial que empiezan en tramos copiados, relativas a `f0`.
+    pub vector_tween: BTreeMap<i32, super::Ease>,
+}
+
+/// Cel copiado de la línea de tiempo, con posición relativa a la esquina superior izquierda.
+#[derive(Clone, Debug)]
+pub struct ClipItem {
+    pub row: usize,
+    pub start: i32,
+    pub end: i32,
+    pub layer: u32,
+    pub cel_id: u32,
+    pub cel: Cel,
+}
+
+/// Grupo de cels copiados de la línea de tiempo (multi-pista, con toda su información).
+#[derive(Clone, Debug)]
+pub struct FrameClip {
+    pub clip_id: u64,
+    /// `Document::doc_uid()` de origen (`0` si proviene de otro proceso / archivo en disco).
+    pub src_doc: u64,
+    pub w: u32,
+    pub h: u32,
+    /// Metadatos por pista relativa `0..tracks.len()`.
+    pub tracks: Vec<ClipTrackMeta>,
+    pub items: Vec<ClipItem>,
+}
+
+/// Opciones al pegar un grupo de cels en la línea de tiempo.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PasteFrameOptions {
+    /// Crea las pistas faltantes debajo de la activa (o en el nivel actual si no es animada).
+    pub create_missing_tracks: bool,
+    /// Inserta desplazando los frames/claves posteriores en lugar de sobrescribir.
+    pub insert: bool,
+    /// Nunca reutiliza cels existentes de la pista de destino (siempre crea copias independientes).
+    pub force_unique: bool,
+}
+
+/// Adapta un cel a un lienzo de destino (centrando raster y vectores si cambia el tamaño).
+fn adapt_cel_to_canvas(cel: &Cel, src_w: u32, src_h: u32, dst_w: u32, dst_h: u32, strip_vector: bool) -> Cel {
+    if src_w == dst_w && src_h == dst_h {
+        let mut out = cel.clone();
+        if strip_vector && out.vector().is_some() {
+            out.set_vector(None);
+        }
+        return out;
+    }
+    let ox = ((dst_w as i64 - src_w as i64) / 2) as i32;
+    let oy = ((dst_h as i64 - src_h as i64) / 2) as i32;
+    let surf = super::canvas_ops::translate_surface(&cel.to_hot(), dst_w, dst_h, ox, oy);
+    let mut out = Cel::new(cel.name.clone(), surf);
+    if !strip_vector {
+        if let Some(mut vd) = cel.vector().cloned() {
+            let (fx, fy) = (ox as f32, oy as f32);
+            for s in &mut vd.strokes {
+                for p in &mut s.points {
+                    p.pos[0] += fx;
+                    p.pos[1] += fy;
+                    p.handle_in[0] += fx;
+                    p.handle_in[1] += fy;
+                    p.handle_out[0] += fx;
+                    p.handle_out[1] += fy;
+                }
+            }
+            out.set_vector(Some(vd));
+        }
+    }
+    out.pack();
+    out
 }
 
 /// Un tramo que hay que colocar en una pista.
@@ -162,6 +242,7 @@ struct Place<'a> {
     src_layer: u32,
     src_cel: u32,
     cel: &'a Cel,
+    strip_vector: bool,
 }
 
 /// Cambios preparados sobre una pista; no tocan el documento hasta `commit_tracks`.
@@ -170,20 +251,30 @@ struct TrackPlan {
     sheet: Sheet,
     /// Claves de movimiento de la pista: insertar y quitar frames las desplaza con la hoja.
     motion: MotionMap,
+    /// Curvas de interpolación vectorial de la pista: se desplazan y recortan con la hoja.
+    vector_tween: BTreeMap<i32, super::Ease>,
     cels: Vec<(u32, Cel)>,
     next_cel: u32,
 }
 
 impl TrackPlan {
     fn new(idx: usize, l: &Layer) -> Self {
-        Self { idx, sheet: l.exposure.clone(), motion: l.motion.clone(), cels: Vec::new(), next_cel: l.next_cel }
+        Self {
+            idx,
+            sheet: l.exposure.clone(),
+            motion: l.motion.clone(),
+            vector_tween: l.vector_tween.clone(),
+            cels: Vec::new(),
+            next_cel: l.next_cel,
+        }
     }
 
-    /// Abre `d` frames desde `from` en la hoja y en las claves de movimiento.
+    /// Abre `d` frames desde `from` en la hoja, claves de movimiento e interpolaciones vectoriales.
     fn shift(&mut self, from: i32, d: i32) -> Result<(), &'static str> {
         room_for(&self.sheet, from, d)?;
         self.shift_motion(from, d)?;
         shift_keys(&mut self.sheet, from, d);
+        shift_vector_tweens(&mut self.vector_tween, from, d);
         Ok(())
     }
 
@@ -195,20 +286,32 @@ impl TrackPlan {
         }
     }
 
-    /// Quita los frames `a..b` de la hoja y de las claves de movimiento (un tramo abierto solo vacía la hoja).
+    /// Quita los frames `a..b` de la hoja, claves de movimiento e interpolaciones vectoriales.
     fn remove(&mut self, a: i32, b: i32) {
         remove_range(&mut self.sheet, a, b);
         if b != OPEN {
             motion::remove_range(&mut self.motion, a, b);
         }
+        remove_vector_tweens(&mut self.vector_tween, a, b);
     }
 
-    /// Reserva un cel nuevo (un dibujo distinto, que entra comprimido). Conserva `prefer` como nombre si está libre; si no, el número siguiente.
+    /// Reserva un cel nuevo (un dibujo distinto, que entra comprimido). Conserva `prefer` como nombre si está libre;
+    /// si es un nombre personalizado repetido añade sufijo (`"Nombre 2"`), y si es numérico busca el siguiente libre.
     fn add_cel(&mut self, l: &Layer, mut cel: Cel, prefer: Option<&str>) -> u32 {
         let taken = |n: &str, planned: &[(u32, Cel)]| l.cels.values().chain(planned.iter().map(|c| &c.1)).any(|c| c.name == n);
-        cel.name = match prefer.filter(|n| !taken(n, &self.cels)) {
-            Some(n) => n.to_string(),
-            None => {
+        cel.name = match prefer.filter(|n| !n.is_empty()) {
+            Some(n) if !taken(n, &self.cels) => n.to_string(),
+            Some(n) if n.chars().any(|c| !c.is_ascii_digit()) => {
+                let mut k = 2usize;
+                loop {
+                    let cand = format!("{n} {k}");
+                    if !taken(&cand, &self.cels) {
+                        break cand;
+                    }
+                    k += 1;
+                }
+            }
+            _ => {
                 let mut k = l.cels.len() + self.cels.len() + 1;
                 while taken(&k.to_string(), &self.cels) {
                     k += 1;
@@ -223,6 +326,35 @@ impl TrackPlan {
         self.next_cel += 1;
         self.cels.push((id, cel));
         id
+    }
+}
+
+fn shift_vector_tweens(map: &mut BTreeMap<i32, super::Ease>, from: i32, d: i32) {
+    if d == 0 || map.is_empty() {
+        return;
+    }
+    let tail = map.split_off(&from);
+    for (k, v) in tail {
+        let nk = k.saturating_add(d);
+        if nk <= MAX_FRAME {
+            map.insert(nk, v);
+        }
+    }
+}
+
+fn remove_vector_tweens(map: &mut BTreeMap<i32, super::Ease>, a: i32, b: i32) {
+    if map.is_empty() {
+        return;
+    }
+    if b == OPEN {
+        let _ = map.split_off(&a);
+        return;
+    }
+    let tail = map.split_off(&b);
+    let _ = map.split_off(&a);
+    let d = b - a;
+    for (k, v) in tail {
+        map.insert(k - d, v);
     }
 }
 
@@ -402,6 +534,18 @@ impl Document {
 
     /// Aplica los cambios preparados como un solo paso de historial. `false`: nada cambió.
     fn commit_tracks(&mut self, plans: Vec<TrackPlan>) -> bool {
+        let entries = self.collect_track_entries(plans);
+        let entry = match entries.len() {
+            0 => return false,
+            1 => entries.into_iter().next().unwrap(),
+            _ => HistoryEntry::Batch(entries),
+        };
+        self.push_history(entry);
+        self.mark_all_dirty();
+        true
+    }
+
+    fn collect_track_entries(&mut self, plans: Vec<TrackPlan>) -> Vec<HistoryEntry> {
         let mut entries = Vec::new();
         for mut p in plans {
             let l = &mut self.layers[p.idx];
@@ -415,7 +559,16 @@ impl Document {
                 let before = std::mem::replace(&mut l.motion, p.motion.clone());
                 entries.push(HistoryEntry::Motion { layer_id: l.id, before, after: p.motion });
             }
-            if l.exposure == before && p.cels.is_empty() {
+            let tween_changed = l.vector_tween != p.vector_tween;
+            if tween_changed {
+                let before_tw = std::mem::replace(&mut l.vector_tween, p.vector_tween.clone());
+                entries.push(HistoryEntry::VectorTween { layer_id: l.id, before: before_tw, after: p.vector_tween });
+            }
+            let exp_changed = l.exposure != before || !p.cels.is_empty();
+            if exp_changed || tween_changed {
+                l.vector_cache = None;
+            }
+            if !exp_changed {
                 continue;
             }
             l.next_cel = l.next_cel.max(p.next_cel);
@@ -425,19 +578,22 @@ impl Document {
             }
             entries.push(HistoryEntry::Anim { layer_id: l.id, before, after: l.exposure.clone(), added, removed: Vec::new() });
         }
-        let entry = match entries.len() {
-            0 => return false,
-            1 => entries.pop().unwrap(),
-            _ => HistoryEntry::Batch(entries),
-        };
-        self.push_history(entry);
-        self.mark_all_dirty();
-        true
+        entries
     }
 
     /// Calcula las hojas resultantes de vaciar `clear` (pista, inicio, fin) y colocar `places`.
     /// `insert`: `(punto, longitud)` que se abre en cada pista de destino antes de colocar.
-    fn plan_places(&self, clear: &[(usize, i32, i32)], places: &[Place], insert: Option<(i32, i32)>) -> Result<(Vec<TrackPlan>, FrameSel), &'static str> {
+    fn plan_places(
+        &self,
+        clear: &[(usize, i32, i32)],
+        places: &[Place],
+        insert: Option<(i32, i32)>,
+        same_doc: bool,
+        force_unique: bool,
+        src_size: (u32, u32),
+    ) -> Result<(BTreeMap<usize, TrackPlan>, FrameSel), &'static str> {
+        let (dst_w, dst_h) = (self.width, self.height);
+        let size_matches = src_size == (dst_w, dst_h);
         let mut plans: BTreeMap<usize, TrackPlan> = BTreeMap::new();
         for &(idx, a, b) in clear {
             let p = plans.entry(idx).or_insert_with(|| TrackPlan::new(idx, &self.layers[idx]));
@@ -457,8 +613,9 @@ impl Document {
             if has {
                 p.shift(at, len)?;
                 p.sheet.entry(at + len).or_insert(resume);
-            } else if p.motion.range(at..).next().is_some() {
+            } else if p.motion.range(at..).next().is_some() || p.vector_tween.range(at..).next().is_some() {
                 p.shift_motion(at, len)?;
+                shift_vector_tweens(&mut p.vector_tween, at, len);
             }
         }
         let mut ids: HashMap<(usize, u32, u32), u32> = HashMap::new();
@@ -468,12 +625,20 @@ impl Document {
             for pl in places.iter().filter(|p| (p.end == OPEN) == open_pass) {
                 let l = &self.layers[pl.dest];
                 let p = plans.get_mut(&pl.dest).unwrap();
-                // El id solo vale si sigue siendo el mismo dibujo (deshacer puede repartirlo otra vez).
-                let same = l.id == pl.src_layer && l.cels.get(&pl.src_cel).is_some_and(|c| c.serial() == pl.cel.serial());
+                // El id solo vale si es el mismo documento y sigue siendo el mismo dibujo.
+                let same = same_doc
+                    && !force_unique
+                    && size_matches
+                    && !pl.strip_vector
+                    && l.id == pl.src_layer
+                    && l.cels.get(&pl.src_cel).is_some_and(|c| c.serial() == pl.cel.serial());
                 let id = if same {
                     pl.src_cel
                 } else {
-                    *ids.entry((pl.dest, pl.src_layer, pl.src_cel)).or_insert_with(|| p.add_cel(l, pl.cel.clone(), Some(&pl.cel.name)))
+                    *ids.entry((pl.dest, pl.src_layer, pl.src_cel)).or_insert_with(|| {
+                        let adapted = adapt_cel_to_canvas(pl.cel, src_size.0, src_size.1, dst_w, dst_h, pl.strip_vector);
+                        p.add_cel(l, adapted, Some(&pl.cel.name))
+                    })
                 };
                 let mut end = pl.end;
                 if end == OPEN {
@@ -486,7 +651,7 @@ impl Document {
                 out.add(l.id, pl.start, end);
             }
         }
-        Ok((plans.into_values().collect(), out))
+        Ok((plans, out))
     }
 
     /// Mueve o copia la selección `df` frames y `dr` pistas (hacia abajo). Devuelve la selección en
@@ -519,11 +684,12 @@ impl Document {
                     src_layer: from.id,
                     src_cel: p.cel,
                     cel: &from.cels[&p.cel],
+                    strip_vector: false,
                 }
             })
             .collect();
-        let (plans, out) = self.plan_places(&clear, &places, insert)?;
-        Ok(self.commit_tracks(plans).then_some(out))
+        let (plans, out) = self.plan_places(&clear, &places, insert, true, false, (self.width, self.height))?;
+        Ok(self.commit_tracks(plans.into_values().collect()).then_some(out))
     }
 
     /// Redimensiona el tramo que empieza en `start` (ver `resize_target`). `false`: sin cambios.
@@ -691,25 +857,90 @@ impl Document {
         self.frame_clipboard.is_some()
     }
 
-    /// Copia los cels de la selección (con su separación) al portapapeles de frames.
-    pub fn anim_copy_frames(&mut self, sel: &FrameSel) -> Result<(), &'static str> {
+    pub fn frame_clipboard(&self) -> Option<&FrameClip> {
+        self.frame_clipboard.as_ref()
+    }
+
+    pub fn set_frame_clipboard(&mut self, clip: FrameClip) {
+        self.frame_clipboard = Some(clip);
+    }
+
+    /// Construye un paquete autocontenido con los cels, nombres, trazos vectoriales, claves de
+    /// movimiento, tweens vectoriales y metadatos de pista dentro de `sel`.
+    pub fn build_frame_clip(&self, sel: &FrameSel) -> Result<FrameClip, &'static str> {
         let pieces = self.selected_pieces(sel);
         if pieces.is_empty() {
             return Err("No hay cels en los frames seleccionados");
         }
         let tracks = self.anim_tracks();
         let row0 = pieces.iter().map(|p| p.row).min().unwrap();
+        let row_max = pieces.iter().map(|p| p.row).max().unwrap();
         let f0 = pieces.iter().map(|p| p.start).min().unwrap();
+        let mut track_metas = Vec::with_capacity(row_max - row0 + 1);
+        for r in row0..=row_max {
+            let l = &self.layers[tracks[r]];
+            let mut copied_motion = MotionMap::new();
+            for (&k, &mk) in &l.motion {
+                let covered = sel.ranges(l.id).iter().any(|&(a, b)| {
+                    let end = if b == OPEN { self.open_shown_end(a) } else { b };
+                    k >= a && k < end
+                });
+                if covered {
+                    copied_motion.insert(k.saturating_sub(f0), mk.sanitized());
+                }
+            }
+            let mut copied_tweens = BTreeMap::new();
+            if l.vector {
+                for p in pieces.iter().filter(|p| p.row == r) {
+                    if let Some(&ease) = l.vector_tween.get(&p.start) {
+                        copied_tweens.insert(p.start.saturating_sub(f0), ease.sanitized());
+                    }
+                }
+            }
+            track_metas.push(ClipTrackMeta {
+                name: l.name.clone(),
+                vector: l.vector,
+                opacity: l.opacity,
+                blend: l.blend.raster_mode(),
+                clip_below: l.clip_below,
+                lock_alpha: l.lock_alpha,
+                reference: l.reference,
+                draft: l.draft,
+                color_tag: l.color_tag,
+                motion: copied_motion,
+                vector_tween: copied_tweens,
+            });
+        }
         let items = pieces
             .iter()
             .map(|p| {
                 let l = &self.layers[tracks[p.row]];
                 let mut cel = l.cels[&p.cel].clone();
                 cel.pack();
-                ClipItem { row: p.row - row0, start: p.start - f0, end: if p.end == OPEN { OPEN } else { p.end - f0 }, layer: l.id, cel_id: p.cel, cel }
+                ClipItem {
+                    row: p.row - row0,
+                    start: p.start - f0,
+                    end: if p.end == OPEN { OPEN } else { p.end - f0 },
+                    layer: l.id,
+                    cel_id: p.cel,
+                    cel,
+                }
             })
             .collect();
-        self.frame_clipboard = Some(FrameClip { items, w: self.width, h: self.height });
+        Ok(FrameClip {
+            clip_id: next_clip_id(),
+            src_doc: self.doc_uid,
+            w: self.width,
+            h: self.height,
+            tracks: track_metas,
+            items,
+        })
+    }
+
+    /// Copia los cels de la selección (con su separación y metadatos) al portapapeles de frames.
+    pub fn anim_copy_frames(&mut self, sel: &FrameSel) -> Result<(), &'static str> {
+        let clip = self.build_frame_clip(sel)?;
+        self.frame_clipboard = Some(clip);
         Ok(())
     }
 
@@ -728,28 +959,258 @@ impl Document {
         self.anim_clear_frames(&targets).map(|_| ())
     }
 
+    /// Pega un `FrameClip` arbitrario (propio, de otra pestaña o de otro proceso) en `frame`.
+    pub fn anim_paste_clip(&mut self, clip: &FrameClip, frame: i32, opts: PasteFrameOptions) -> Result<Option<FrameSel>, &'static str> {
+        self.can_edit_frames()?;
+        if clip.items.is_empty() {
+            return Ok(None);
+        }
+        let needed_rows = clip.tracks.len().max(clip.items.iter().map(|i| i.row + 1).max().unwrap_or(0));
+        let tracks = self.anim_tracks();
+        let (top_opt, existing_take) = match tracks.iter().position(|&i| i == self.active) {
+            Some(top) => {
+                let take = (tracks.len() - top).min(needed_rows);
+                (Some(top), take)
+            }
+            None => {
+                if !opts.create_missing_tracks {
+                    return Err("La capa activa no es una capa de animación");
+                }
+                (None, 0)
+            }
+        };
+        let missing = needed_rows - existing_take;
+        if missing > 0 && !opts.create_missing_tracks {
+            return Err("No hay suficientes pistas debajo de la activa");
+        }
+        // Validar pistas de destino existentes antes de modificar nada.
+        if let Some(top) = top_opt {
+            for r in 0..existing_take {
+                let dest = tracks[top + r];
+                if self.is_locked(dest) {
+                    return Err("La pista de destino está bloqueada");
+                }
+                let src_is_vec = clip.tracks.get(r).is_some_and(|t| t.vector);
+                let has_items = clip.items.iter().any(|it| it.row == r);
+                if has_items && self.layers[dest].vector && !src_is_vec {
+                    return Err("No se pueden pegar cels raster en una pista vectorial");
+                }
+            }
+        }
+        let frame = frame.clamp(MIN_START_FRAME, MAX_FRAME);
+        let insert = opts.insert.then(|| {
+            let max_end = clip
+                .items
+                .iter()
+                .map(|it| {
+                    if it.end == OPEN {
+                        self.open_shown_end(frame.saturating_add(it.start)).saturating_sub(frame)
+                    } else {
+                        it.end
+                    }
+                })
+                .max()
+                .unwrap_or(1)
+                .max(1);
+            (frame, max_end)
+        });
+        let (ox, oy) = if (clip.w, clip.h) != (self.width, self.height) {
+            (((self.width as i64 - clip.w as i64) / 2) as i32, ((self.height as i64 - clip.h as i64) / 2) as i32)
+        } else {
+            (0, 0)
+        };
+        let same_doc = clip.src_doc != 0 && clip.src_doc == self.doc_uid;
+        let mut places = Vec::new();
+        if let Some(top) = top_opt {
+            for it in &clip.items {
+                if it.row >= existing_take {
+                    continue;
+                }
+                let dest = tracks[top + it.row];
+                let start = frame.saturating_add(it.start);
+                if start > MAX_FRAME {
+                    continue;
+                }
+                let end = if it.end == OPEN { OPEN } else { frame.saturating_add(it.end).min(MAX_FRAME + 1) };
+                let strip_vector = !self.layers[dest].vector && it.cel.vector().is_some();
+                places.push(Place { dest, start, end, src_layer: it.layer, src_cel: it.cel_id, cel: &it.cel, strip_vector });
+            }
+        }
+        let (mut plans, mut out) = self.plan_places(&[], &places, insert, same_doc, opts.force_unique, (clip.w, clip.h))?;
+
+        // Mezclar claves de movimiento y tweens vectoriales en las pistas existentes.
+        if let Some(top) = top_opt {
+            for r in 0..existing_take {
+                let Some(meta) = clip.tracks.get(r) else { continue };
+                let dest = tracks[top + r];
+                let is_vec = self.layers[dest].vector;
+                if meta.motion.is_empty() && (!is_vec || meta.vector_tween.is_empty()) {
+                    continue;
+                }
+                let p = plans.entry(dest).or_insert_with(|| TrackPlan::new(dest, &self.layers[dest]));
+                for (&rel_f, &mk) in &meta.motion {
+                    let tf = frame.saturating_add(rel_f);
+                    if tf < MIN_START_FRAME || tf > MAX_FRAME {
+                        continue;
+                    }
+                    let mut m = mk.sanitized();
+                    m.anchor[0] += ox as f32;
+                    m.anchor[1] += oy as f32;
+                    if p.motion.len() < MAX_MOTION_KEYS || p.motion.contains_key(&tf) {
+                        p.motion.insert(tf, m.sanitized());
+                    }
+                }
+                if is_vec {
+                    for (&rel_f, &ease) in &meta.vector_tween {
+                        let tf = frame.saturating_add(rel_f);
+                        if (MIN_START_FRAME..=MAX_FRAME).contains(&tf) {
+                            p.vector_tween.insert(tf, ease.sanitized());
+                        }
+                    }
+                }
+            }
+        }
+
+        // Aplicar cambios de las pistas existentes antes de insertar nuevas (para mantener índices válidos).
+        let track_entries = self.collect_track_entries(plans.into_values().collect());
+        let mut batch = Vec::with_capacity(track_entries.len() + 1);
+
+        // Crear pistas faltantes si procede.
+        if missing > 0 {
+            let tree_before = self.metas();
+            let active_before = self.active;
+            let (insert_idx, parent) = if let Some(top) = top_opt {
+                let anchor_idx = tracks[top + existing_take - 1];
+                let paper_count = self.layers.iter().take_while(|l| l.paper.is_some()).count();
+                (anchor_idx.max(paper_count), self.layers[anchor_idx].parent)
+            } else {
+                self.new_layer_slot()
+            };
+            let (dst_w, dst_h) = (self.width, self.height);
+            let mut new_layers: Vec<Layer> = Vec::with_capacity(missing);
+            // `new_layers` en orden visual de abajo arriba (`r = needed_rows - 1` abajo, `existing_take` arriba).
+            for r in (existing_take..needed_rows).rev() {
+                let id = self.alloc_id();
+                let meta = clip.tracks.get(r);
+                let name = meta
+                    .map(|m| m.name.trim())
+                    .filter(|n| !n.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("Animación {id}"));
+                let mut layer = Layer::new(id, name, true);
+                layer.parent = parent;
+                if let Some(m) = meta {
+                    layer.vector = m.vector;
+                    layer.opacity = if m.opacity.is_finite() { m.opacity.clamp(0.0, 1.0) } else { 1.0 };
+                    layer.blend = m.blend.raster_mode();
+                    layer.clip_below = m.clip_below;
+                    layer.lock_alpha = m.lock_alpha;
+                    layer.reference = m.reference;
+                    layer.draft = m.draft;
+                    layer.color_tag = m.color_tag;
+                    for (&rel_f, &mk) in &m.motion {
+                        let tf = frame.saturating_add(rel_f);
+                        if (MIN_START_FRAME..=MAX_FRAME).contains(&tf) && layer.motion.len() < MAX_MOTION_KEYS {
+                            let mut mk = mk.sanitized();
+                            mk.anchor[0] += ox as f32;
+                            mk.anchor[1] += oy as f32;
+                            layer.motion.insert(tf, mk.sanitized());
+                        }
+                    }
+                    if layer.vector {
+                        for (&rel_f, &ease) in &m.vector_tween {
+                            let tf = frame.saturating_add(rel_f);
+                            if (MIN_START_FRAME..=MAX_FRAME).contains(&tf) {
+                                layer.vector_tween.insert(tf, ease.sanitized());
+                            }
+                        }
+                    }
+                }
+                let mut row_items: Vec<&ClipItem> = clip.items.iter().filter(|it| it.row == r).collect();
+                // Los tramos abiertos van al final para que se detengan en el siguiente cel colocado.
+                row_items.sort_by_key(|it| (it.end == OPEN, it.start));
+                let mut ids: HashMap<(u32, u32), u32> = HashMap::new();
+                let mut next_cel = 1u32;
+                let mut taken_names: std::collections::HashSet<String> = std::collections::HashSet::new();
+                for it in row_items {
+                    let start = frame.saturating_add(it.start);
+                    if start > MAX_FRAME {
+                        continue;
+                    }
+                    let cid = *ids.entry((it.layer, it.cel_id)).or_insert_with(|| {
+                        let mut adapted = adapt_cel_to_canvas(&it.cel, clip.w, clip.h, dst_w, dst_h, !layer.vector);
+                        let prefer = adapted.name.trim().to_string();
+                        adapted.name = if !prefer.is_empty() && !taken_names.contains(&prefer) {
+                            prefer
+                        } else if !prefer.is_empty() && prefer.chars().any(|c| !c.is_ascii_digit()) {
+                            let mut k = 2usize;
+                            loop {
+                                let cand = format!("{prefer} {k}");
+                                if !taken_names.contains(&cand) {
+                                    break cand;
+                                }
+                                k += 1;
+                            }
+                        } else {
+                            let mut k = layer.cels.len() + 1;
+                            while taken_names.contains(&k.to_string()) {
+                                k += 1;
+                            }
+                            k.to_string()
+                        };
+                        taken_names.insert(adapted.name.clone());
+                        adapted.renew_serial();
+                        adapted.pack();
+                        let cid = next_cel;
+                        next_cel += 1;
+                        layer.cels.insert(cid, adapted);
+                        cid
+                    });
+                    let end = if it.end == OPEN {
+                        layer.exposure.range(start + 1..).find(|(_, v)| v.is_some()).map_or(OPEN, |(k, _)| *k)
+                    } else {
+                        frame.saturating_add(it.end).min(MAX_FRAME + 1)
+                    };
+                    paint(&mut layer.exposure, start, end, Some(cid));
+                    out.add(id, start, end);
+                }
+                layer.next_cel = next_cel;
+                layer.normalize_exposure();
+                new_layers.push(layer);
+            }
+            let top_new_idx = insert_idx + new_layers.len() - 1;
+            self.layers.splice(insert_idx..insert_idx, new_layers);
+            if top_opt.is_none() {
+                self.active = top_new_idx;
+            }
+            batch.push(HistoryEntry::Tree {
+                before: tree_before,
+                after: self.metas(),
+                active_before,
+                active_after: self.active,
+                spare: Vec::new(),
+            });
+        }
+        batch.extend(track_entries);
+        match batch.len() {
+            0 => Ok(None),
+            1 => {
+                self.push_history(batch.pop().unwrap());
+                self.mark_all_dirty();
+                Ok(Some(out))
+            }
+            _ => {
+                self.push_history(HistoryEntry::Batch(batch));
+                self.mark_all_dirty();
+                Ok(Some(out))
+            }
+        }
+    }
+
     /// Pega los frames copiados (sobrescribiendo) en `frame`, desde la pista activa hacia abajo.
     pub fn anim_paste_frames(&mut self, frame: i32) -> Result<Option<FrameSel>, &'static str> {
-        self.can_edit_frames()?;
-        let tracks = self.anim_tracks();
-        let top = tracks.iter().position(|&i| i == self.active).ok_or("La capa activa no es una capa de animación")?;
-        let clip = self.frame_clipboard.as_ref().ok_or("El portapapeles de frames está vacío")?;
-        let frame = frame.clamp(MIN_START_FRAME, MAX_FRAME);
-        let mut places = Vec::new();
-        for it in &clip.items {
-            let dest = *tracks.get(top + it.row).ok_or("No hay suficientes pistas debajo de la activa")?;
-            if self.is_locked(dest) {
-                return Err("La pista de destino está bloqueada");
-            }
-            let start = frame.saturating_add(it.start);
-            if start > MAX_FRAME {
-                continue;
-            }
-            let end = if it.end == OPEN { OPEN } else { frame.saturating_add(it.end).min(MAX_FRAME + 1) };
-            places.push(Place { dest, start, end, src_layer: it.layer, src_cel: it.cel_id, cel: &it.cel });
-        }
-        let (plans, out) = self.plan_places(&[], &places, None)?;
-        Ok(self.commit_tracks(plans).then_some(out))
+        let clip = self.frame_clipboard.clone().ok_or("El portapapeles de frames está vacío")?;
+        self.anim_paste_clip(&clip, frame, PasteFrameOptions::default())
     }
 }
 

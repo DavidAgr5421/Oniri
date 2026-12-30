@@ -1,6 +1,6 @@
 //! Borde acuoso: tras acabar el trazo se calcula, a partir de la cobertura acumulada, un mapa de
 //! "borde" (alta cerca del contorno del trazo, 0 en el interior) que al componer refuerza la
-//! opacidad y oscurece el color en el contorno, como las acuarelas CSP.
+//! opacidad y oscurece el color en el contorno para lograr un borde acuoso.
 
 use super::params::WaterEdge;
 use super::stroke_buf::{StrokeBuf, TS};

@@ -1,8 +1,8 @@
-//! Herramienta de corrección vectorial estilo Clip Studio Paint y opciones de pincel/borrador vectorial.
+//! Herramienta de corrección vectorial y opciones de pincel/borrador vectorial.
 //!
 //! Incluye:
 //! - Objeto vectorial (seleccionar, mover, escalar, editar pincel/tamaño/color/opacidad/cierre/relleno)
-//! - Punto de control (7 modos CSP: mover, añadir, eliminar, esquina/curva, ancho, opacidad, dividir)
+//! - Punto de control (7 modos: mover, añadir, eliminar, esquina/curva, ancho, opacidad, dividir)
 //! - Pellizcar línea, Simplificar línea, Conectar líneas y Corregir ancho de línea
 //! - Opciones de pincel vectorial (tolerancia de ajuste, imán vectorial) y borrador vectorial (3 modos)
 

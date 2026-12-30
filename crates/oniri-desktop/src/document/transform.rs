@@ -193,7 +193,7 @@ impl Document {
                     }
                 });
             }
-            // La selección se transforma con el contenido en CSP; aquí se descarta (sin enmascarar
+            // Al confirmar la transformación se descarta la selección (sin enmascarar
             // la escritura del resultado ni aplicar lock_alpha contra el estado previo del cel).
             let sel = self.selection.take();
             if let Some(s) = self.stroke.as_mut() {

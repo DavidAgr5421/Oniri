@@ -8,7 +8,7 @@
 //! Con `Document::edit_mask = true` y una capa activa con máscara (`editing_mask()`), el trazo
 //! (`begin_stroke` → `stroke_canvas` → `after_stamp` → `end_stroke`), los filtros, el relleno y
 //! "borrar" actúan sobre la máscara. El pincel escribe RGBA normalmente, de modo que, para que
-//! pintar con el pincel REVELE y la goma OCULTE (convención de CSP), la UI debe INTERCAMBIAR el
+//! pintar con el pincel REVELE y la goma OCULTE, la UI debe INTERCAMBIAR el
 //! modo de borrado mientras `editing_mask()` sea `true`: pincel normal ⇒ se aplica como GOMA
 //! (quita alfa = revela); goma ⇒ se aplica como pincel (suma alfa = oculta; el color da igual).
 //! El bloqueo de alfa NO se aplica a la máscara; la selección sí limita la pintura.
@@ -148,7 +148,7 @@ impl Document {
 
     /// Añade una máscara vacía (todo visible) a la capa / carpeta activa y pasa a editarla. Con
     /// selección se crea "enmascarando fuera de la selección" (ocultación = 255 − selección),
-    /// como en CSP. Deshacible.
+    /// Deshacible.
     pub fn add_mask(&mut self) -> Result<(), &'static str> {
         let idx = self.mask_target()?;
         if self.layers[idx].mask.is_some() {

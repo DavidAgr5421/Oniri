@@ -6,12 +6,11 @@
 //!    viñetas de cómic/manga y tira vertical de webtoon).
 //! 3. Tarjetas de proyectos recientes con miniaturas reales extraídas de `preview.png` dentro del
 //!    archivo `.oniri`, estado vacío ilustrado y búsqueda en vivo.
-//! 4. Pestaña «Novedades» con accesos directos a Pincel normal/vectorial, Huesos 2D, Sombreado CSP
+//! 4. Pestaña «Novedades» con accesos directos a Pincel normal/vectorial, Huesos 2D, Asistente de sombreado
 //!    y Puente IA (MCP), más preferencia persistida «Mostrar al iniciar».
 
 use super::new_doc::{builtin_presets, quick_animation_spec, quick_illustration_spec, DocSpec};
 use super::prelude::*;
-use super::session::PendingAction;
 use crate::document::DocKind;
 use egui::{pos2, vec2, Align2, Color32, CornerRadius, FontId, Painter, Rect, Sense, Stroke, StrokeKind, Vec2};
 use serde::{Deserialize, Serialize};
@@ -1150,7 +1149,7 @@ impl OniriApp {
                                     1,
                                 ),
                                 (
-                                    "Asistente de sombreado CSP",
+                                    "Asistente de sombreado",
                                     "Capa › Sombreado",
                                     "Genera sombras cel o suaves en modo Multiplicar recortadas a la base y separa automáticamente la línea de sombra del color plano.",
                                     Some("Abrir asistente"),
@@ -1190,9 +1189,7 @@ impl OniriApp {
             match act {
                 WelcomeAction::Quick(spec, name) => {
                     self.ui.welcome.error = None;
-                    if self.has_unsaved_changes() {
-                        self.request(PendingAction::QuickNew(Box::new((spec, name.to_string()))));
-                    } else if let Err(e) = self.create_quick_doc(spec, name) {
+                    if let Err(e) = self.create_quick_doc(spec, name) {
                         self.ui.welcome.error = Some(e);
                     }
                 }
@@ -1202,15 +1199,11 @@ impl OniriApp {
                 }
                 WelcomeAction::OpenPick => {
                     self.ui.welcome.error = None;
-                    self.request(PendingAction::Open);
+                    self.io_open_pick();
                 }
                 WelcomeAction::OpenPath(path) => {
                     self.ui.welcome.error = None;
-                    if self.has_unsaved_changes() {
-                        self.request(PendingAction::OpenPath(path));
-                    } else {
-                        self.io_open_path(path);
-                    }
+                    self.io_open_path(path);
                 }
                 WelcomeAction::RemoveRecent(idx) => {
                     if idx < self.ui.welcome.recent.len() {

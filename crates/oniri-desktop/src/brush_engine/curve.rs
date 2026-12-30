@@ -1,4 +1,4 @@
-//! Curvas lineales a trozos y efectores (presión / inclinación / velocidad / aleatorio) del motor CSP.
+//! Curvas lineales a trozos y efectores (presión / inclinación / velocidad / aleatorio) del motor de pincel.
 
 use serde::{Deserialize, Serialize};
 

@@ -16,6 +16,8 @@ pub(crate) enum PendingAction {
     ImportClip,
     /// Una importación terminada cuando había cambios sin guardar.
     ApplyClip(Box<ClipDone>),
+    /// Cierre de una pestaña con cambios sin guardar (`doc_id`).
+    CloseTab(u64),
     Quit,
 }
 
@@ -29,8 +31,8 @@ enum Choice {
 /// Estado del contenido en un instante (hash streaming sin reservas de heap).
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct DocStamp {
-    serial: u64,
-    hash: u128,
+    pub(super) serial: u64,
+    pub(super) hash: u128,
 }
 
 #[derive(Default)]
@@ -48,11 +50,23 @@ pub(crate) struct SessionUi {
     quit_sent: bool,
     /// Nombre del documento sin archivo (título y nombre sugerido al guardar).
     pub doc_name: Option<String>,
+    /// Cola de pestañas sucias pendientes de confirmar cierre (`Close Others` / `Close All` / `Quit`).
+    close_queue: Vec<u64>,
+    /// Si `true`, al vaciar `close_queue` se cierra la aplicación.
+    close_then_quit: bool,
 }
 
 impl SessionUi {
     pub(super) fn is_saved_stamp(&self, stamp: &DocStamp) -> bool {
         self.saved.as_ref() == Some(stamp)
+    }
+
+    pub(super) fn saved_stamp(&self) -> Option<DocStamp> {
+        self.saved
+    }
+
+    pub(super) fn set_saved_stamp(&mut self, stamp: Option<DocStamp>) {
+        self.saved = stamp;
     }
 }
 
@@ -154,7 +168,84 @@ impl OniriApp {
     }
 
     pub(crate) fn request_new_document(&mut self) {
-        self.request(PendingAction::New);
+        self.open_new_doc_dialog();
+    }
+
+    pub(crate) fn request_close_active_tab(&mut self) {
+        self.request_close_tab(self.active_tab_index());
+    }
+
+    pub(crate) fn request_close_tab(&mut self, idx: usize) {
+        if self.ui.session.confirm.is_some() || idx >= self.tab_count() {
+            return;
+        }
+        let doc_id = self.ui.tabs.slots[idx].id();
+        self.ui.session.close_queue.clear();
+        self.ui.session.close_then_quit = false;
+        if self.tab_is_dirty(idx) {
+            self.switch_tab(idx);
+            self.end_interactions();
+            self.ui.session.confirm = Some(PendingAction::CloseTab(doc_id));
+        } else {
+            self.close_tab_immediate(idx);
+        }
+    }
+
+    pub(crate) fn request_close_other_tabs(&mut self, keep_idx: usize) {
+        if self.ui.session.confirm.is_some() || keep_idx >= self.tab_count() {
+            return;
+        }
+        let keep_id = self.ui.tabs.slots[keep_idx].id();
+        let ids: Vec<u64> = self
+            .ui
+            .tabs
+            .slots
+            .iter()
+            .map(|s| s.id())
+            .filter(|&id| id != keep_id)
+            .collect();
+        self.ui.session.close_queue = ids;
+        self.ui.session.close_then_quit = false;
+        self.advance_close_queue();
+    }
+
+    pub(crate) fn request_close_all_tabs(&mut self) {
+        if self.ui.session.confirm.is_some() {
+            return;
+        }
+        let ids: Vec<u64> = self.ui.tabs.slots.iter().map(|s| s.id()).collect();
+        self.ui.session.close_queue = ids;
+        self.ui.session.close_then_quit = false;
+        self.advance_close_queue();
+    }
+
+    fn advance_close_queue(&mut self) {
+        while !self.ui.session.close_queue.is_empty() {
+            let id = self.ui.session.close_queue[0];
+            let Some(idx) = self.tab_index_by_id(id) else {
+                self.ui.session.close_queue.remove(0);
+                continue;
+            };
+            if !self.tab_is_dirty(idx) {
+                self.ui.session.close_queue.remove(0);
+                if !self.ui.session.close_then_quit {
+                    self.close_tab_immediate(idx);
+                }
+                continue;
+            }
+            self.switch_tab(idx);
+            self.end_interactions();
+            self.ui.session.confirm = Some(if self.ui.session.close_then_quit {
+                PendingAction::Quit
+            } else {
+                PendingAction::CloseTab(id)
+            });
+            return;
+        }
+        if self.ui.session.close_then_quit {
+            self.ui.session.close_then_quit = false;
+            self.ui.session.quit = true;
+        }
     }
 
     fn run_action(&mut self, action: PendingAction) {
@@ -170,7 +261,26 @@ impl OniriApp {
             PendingAction::OpenPath(path) => self.io_open_path(path),
             PendingAction::ImportClip => self.io_open_clip(None),
             PendingAction::ApplyClip(done) => self.apply_clip(*done),
-            PendingAction::Quit => self.ui.session.quit = true,
+            PendingAction::CloseTab(doc_id) => {
+                if let Some(idx) = self.tab_index_by_id(doc_id) {
+                    self.close_tab_immediate(idx);
+                }
+                self.ui.session.close_queue.retain(|&id| id != doc_id);
+                if !self.ui.session.close_queue.is_empty() {
+                    self.advance_close_queue();
+                }
+            }
+            PendingAction::Quit => {
+                let active_id = self.active_doc_id();
+                self.ui.session.close_queue.retain(|&id| id != active_id);
+                if !self.ui.session.close_queue.is_empty() {
+                    self.ui.session.close_then_quit = true;
+                    self.advance_close_queue();
+                } else {
+                    self.ui.session.close_then_quit = false;
+                    self.ui.session.quit = true;
+                }
+            }
         }
     }
 
@@ -193,30 +303,42 @@ impl OniriApp {
                     self.ui.session.discard_ok = None;
                 }
             }
-            Choice::Cancel => match self.ui.session.confirm.take() {
-                Some(PendingAction::ApplyClip(_)) => {
-                    self.status_msg = "Importación descartada: se conserva el documento actual".into();
+            Choice::Cancel => {
+                self.ui.session.close_queue.clear();
+                self.ui.session.close_then_quit = false;
+                match self.ui.session.confirm.take() {
+                    Some(PendingAction::ApplyClip(_)) => {
+                        self.status_msg = "Importación descartada: se conserva el documento actual".into();
+                    }
+                    Some(PendingAction::Quit) => {
+                        self.ui.session.confirm = self.ui.session.held_import.take().map(PendingAction::ApplyClip);
+                    }
+                    _ => {}
                 }
-                Some(PendingAction::Quit) => {
-                    self.ui.session.confirm = self.ui.session.held_import.take().map(PendingAction::ApplyClip);
-                }
-                _ => {}
-            },
+            }
         }
     }
 
-    /// Cierre de la ventana (botón, Alt+F4, "Salir"): se detiene si hay cambios sin guardar.
+    /// Cierre de la ventana (botón, Alt+F4, "Salir"): se detiene si hay cambios sin guardar en alguna pestaña.
     pub(crate) fn handle_close_request(&mut self, ctx: &egui::Context) {
         if !ctx.input(|i| i.viewport().close_requested()) || self.bench.is_some() {
             return;
         }
-        if self.ui.session.quit || !self.has_unsaved_changes() {
+        if self.ui.session.quit || !self.any_tab_dirty() {
             return;
         }
         ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
         self.end_interactions();
+        let dirty_ids = self.dirty_tab_ids();
+        if let Some(&first_id) = dirty_ids.first() {
+            if let Some(idx) = self.tab_index_by_id(first_id) {
+                self.switch_tab(idx);
+            }
+        }
+        self.ui.session.close_queue = dirty_ids;
+        self.ui.session.close_then_quit = true;
         if let Some(PendingAction::ApplyClip(done)) = self.ui.session.confirm.replace(PendingAction::Quit) {
             self.ui.session.held_import = Some(done);
         }
@@ -247,14 +369,16 @@ impl OniriApp {
             PendingAction::Open | PendingAction::OpenPath(_) => "abrir otro documento",
             PendingAction::ImportClip => "importar un archivo",
             PendingAction::ApplyClip(_) => "mostrar el archivo importado",
+            PendingAction::CloseTab(_) => "cerrar esta pestaña",
             PendingAction::Quit => "salir",
         };
+        let doc_label = self.tab_title(self.active_tab_index());
         let mut choice = None;
         egui::Modal::new(egui::Id::new("oniri_unsaved")).show(ctx, |ui| {
             ui.set_width(380.0);
             ui.label(egui::RichText::new("Hay cambios sin guardar").strong().size(15.0).color(pal::ACCENT_LAVENDER()));
             ui.add_space(4.0);
-            ui.label(format!("¿Guardar los cambios antes de {what}?"));
+            ui.label(format!("¿Guardar los cambios de «{doc_label}» antes de {what}?"));
             if self.status_msg.starts_with("Error al guardar") {
                 ui.label(egui::RichText::new(&self.status_msg).color(pal::DANGER()));
             }
@@ -280,9 +404,9 @@ impl OniriApp {
         }
     }
 
-    /// Única vía para cambiar de documento: restablece todo el estado ligado al anterior
-    /// (las preferencias de herramientas se conservan) y lo da por guardado.
-    pub(super) fn replace_document(&mut self, doc: Document, fps: u32, range: FrameRange, path: Option<PathBuf>, name: Option<String>) {
+    /// Instala `doc` como documento activo sin tocar el slot de autosave (compartido por
+    /// `replace_document` y `open_document_in_tab`).
+    pub(super) fn install_fresh_document(&mut self, doc: Document, fps: u32, range: FrameRange, path: Option<PathBuf>, name: Option<String>) {
         self.stroke_tracker.reset();
         self.pen_stroke = Default::default();
         self.brush_resize = None;
@@ -304,6 +428,7 @@ impl OniriApp {
         self.viewport_initialized = false;
 
         self.ui.io.current_path = path;
+        self.ui.tabs.pristine_startup = false;
         // Una importación pendiente era para la sesión anterior: no debe pisar este documento.
         self.ui.io.clip_job = None;
         self.ui.session.doc_name = name;
@@ -329,8 +454,14 @@ impl OniriApp {
         self.ui.motion.reset_document();
         self.ui.graph.reset_document();
 
-        self.clear_session_autosave();
         self.mark_saved();
+    }
+
+    /// Única vía para cambiar de documento en la pestaña actual: restablece todo el estado ligado
+    /// al anterior (las preferencias de herramientas se conservan) y lo da por guardado.
+    pub(super) fn replace_document(&mut self, doc: Document, fps: u32, range: FrameRange, path: Option<PathBuf>, name: Option<String>) {
+        self.install_fresh_document(doc, fps, range, path, name);
+        self.clear_session_autosave();
     }
 }
 
@@ -458,9 +589,8 @@ mod tests {
         assert!(a.new_doc_open() && a.doc.can_undo() && a.has_unsaved_changes());
     }
 
-    /// La aprobación de "No guardar" no sobrevive a la acción: una importación pendiente sigue
-    /// preguntando aunque luego se cancele el diálogo "Nuevo" (igual con el selector o una carga
-    /// fallida, que también vuelven de `run_action` sin sustituir el documento).
+    /// Con pestañas múltiples, una importación terminada se abre en su propia pestaña sin
+    /// descartar el documento activo ni consumir la aprobación de cierre/nuevo.
     #[test]
     fn discard_approval_does_not_outlive_its_action() {
         let (mut a, ctx) = (app(), egui::Context::default());
@@ -471,7 +601,9 @@ mod tests {
         assert!(a.ui.session.discard_ok.is_none() && a.new_doc_open());
         a.ui.new_doc = Default::default(); // "Cancelar" en el diálogo
         a.io_poll_clip(&ctx);
-        assert!(matches!(a.ui.session.confirm, Some(PendingAction::ApplyClip(_))));
+        assert_eq!(a.tab_count(), 2);
+        assert_eq!(a.doc.width, 40);
+        a.switch_tab(0);
         assert!(a.doc.width == 1920 && a.doc.can_undo());
     }
 
@@ -481,16 +613,18 @@ mod tests {
         paint(&mut a);
         a.ui.io.clip_job = Some(super::super::io_ui::ClipJob::finished(Document::new(40, 20)));
         a.io_poll_clip(&ctx);
+        assert_eq!(a.tab_count(), 2);
+        assert_eq!(a.doc.width, 40);
         let mut input = egui::RawInput::default();
         input.viewports.entry(egui::ViewportId::ROOT).or_default().events.push(egui::ViewportEvent::Close);
         for _ in 0..2 {
             let _ = ctx.run(input.clone(), |ctx| a.handle_close_request(ctx));
             assert!(matches!(a.ui.session.confirm, Some(PendingAction::Quit)));
         }
+        // La pestaña sucia (tab 0) fue activada para confirmar el cierre.
+        assert_eq!(a.active_tab_index(), 0);
         a.resolve_prompt(Choice::Cancel);
-        assert!(matches!(a.ui.session.confirm, Some(PendingAction::ApplyClip(_))));
-        a.resolve_prompt(Choice::Discard);
-        assert_eq!(a.doc.width, 40);
+        assert!(!a.ui.session.quit && a.tab_count() == 2);
     }
 
     #[test]

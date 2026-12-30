@@ -1,5 +1,5 @@
 //! Selección: máscara 0..255 del tamaño del documento que limita pincel, relleno, filtros y
-//! borrado (se aplica en `after_stamp`). Modos como en Clip Studio: nueva, añadir, restar,
+//! borrado (se aplica en `after_stamp`). Modos: nueva, añadir, restar,
 //! intersecar. Todos los cambios se pueden deshacer.
 
 use super::*;

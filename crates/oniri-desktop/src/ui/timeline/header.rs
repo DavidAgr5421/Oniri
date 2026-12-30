@@ -142,15 +142,19 @@ impl OniriApp {
         }
     }
 
-    pub(super) fn timeline_header(&mut self, ui: &mut egui::Ui, tl: &mut TimelineUi) {
+    pub(crate) fn timeline_header(&mut self, ui: &mut egui::Ui, tl: &mut TimelineUi) {
         let rect = Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), HEADER_H));
         ui.allocate_rect(rect, Sense::hover());
         ui.painter().rect_filled(rect, 0.0, pal::BG_SECTION_HEADER());
         ui.painter().hline(rect.x_range(), rect.max.y - 0.5, Stroke::new(1.0_f32, pal::BORDER()));
         let inner = rect.shrink2(vec2(8.0, 0.0));
 
-        // Derecha: rango de reproducción, fps y salida (el primero añadido queda más a la derecha).
-        ui.scope_builder(UiBuilder::new().max_rect(inner).layout(Layout::right_to_left(Align::Center)), |ui| {
+        // Reservar primero el ancho de los controles derechos para evitar solapamientos.
+        let right_w = 276.0_f32.min((inner.width() * 0.45).max(160.0));
+        let right_rect = Rect::from_min_max(pos2((inner.max.x - right_w).max(inner.min.x), inner.min.y), inner.max);
+        let left_rect = Rect::from_min_max(inner.min, pos2((right_rect.min.x - 6.0).max(inner.min.x), inner.max.y));
+
+        ui.scope_builder(UiBuilder::new().max_rect(right_rect).layout(Layout::right_to_left(Align::Center)), |ui| {
             let ranges = self.doc.ranges();
             if let Some(playback) = range_fields(ui, ranges.playback, true) {
                 self.doc.edit_ranges(Ranges { playback, ..ranges });
@@ -165,12 +169,18 @@ impl OniriApp {
                 .on_hover_text("Rango que exportan la secuencia PNG y el GIF");
         });
 
-        // Izquierda: transporte, contador, cebolla, zoom.
-        ui.scope_builder(UiBuilder::new().max_rect(inner).layout(Layout::left_to_right(Align::Center)), |ui| {
-            ui.spacing_mut().item_spacing.x = 3.0;
+        // Izquierda: transporte, contador, cebolla, zoom dentro de ScrollArea horizontal.
+        ui.scope_builder(UiBuilder::new().max_rect(left_rect).layout(Layout::left_to_right(Align::Center)), |ui| {
+            egui::ScrollArea::horizontal()
+                .id_salt("timeline_header_left_scroll")
+                .auto_shrink([false, true])
+                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                .show(ui, |ui| {
+                    ui.horizontal_centered(|ui| {
+                        ui.spacing_mut().item_spacing.x = 3.0;
             let cur = self.doc.frame;
             let range = self.frame_range();
-            // Cápsula de transporte agrupada estilo Procreate Dreams / Blender.
+            // Cápsula de transporte agrupada.
             let t_start = ui.cursor().min;
             egui::Frame::new()
                 .fill(pal::BG_INPUT())
@@ -325,6 +335,8 @@ impl OniriApp {
                 tl.cell_w = (tl.cell_w + 4.0).min(64.0);
             }
             ui.label(egui::RichText::new(format!("{}px", tl.cell_w.round() as i32)).monospace().size(10.0).color(pal::TEXT_DIM()));
+                    });
+                });
         });
     }
 }

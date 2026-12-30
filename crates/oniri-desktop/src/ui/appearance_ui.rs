@@ -17,6 +17,7 @@ pub(crate) enum AppearanceTab {
     Typography,
     Layout,
     Updates,
+    Diagnostics,
 }
 
 #[derive(Default)]
@@ -64,11 +65,14 @@ impl OniriApp {
         let before = self.appearance.clone();
         let mut open = true;
         let mut close = false;
+        let max_h = (ctx.screen_rect().height() - 60.0).max(300.0);
         egui::Window::new("Apariencia")
             .open(&mut open)
             .resizable(true)
             .collapsible(false)
-            .default_size(vec2(560.0, 520.0))
+            .min_width(580.0_f32.min((ctx.screen_rect().width() - 40.0).max(320.0)))
+            .default_size(vec2(580.0, 520.0_f32.min(max_h)))
+            .max_height(max_h)
             .show(ctx, |ui| {
                 let a_idx = match self.ui.appearance.tab {
                     AppearanceTab::Theme => 0,
@@ -76,14 +80,16 @@ impl OniriApp {
                     AppearanceTab::Typography => 2,
                     AppearanceTab::Layout => 3,
                     AppearanceTab::Updates => 4,
+                    AppearanceTab::Diagnostics => 5,
                 };
-                if let Some(pick) = super::widgets::segmented_tabs(ui, &["Tema", "Colores", "Tipografía", "Disposición", "Actualizaciones"], a_idx) {
+                if let Some(pick) = super::widgets::segmented_tabs(ui, &["Tema", "Colores", "Tipografía", "Disposición", "Actualizaciones", "Diagnóstico"], a_idx) {
                     self.ui.appearance.tab = match pick {
                         0 => AppearanceTab::Theme,
                         1 => AppearanceTab::Colors,
                         2 => AppearanceTab::Typography,
                         3 => AppearanceTab::Layout,
-                        _ => AppearanceTab::Updates,
+                        4 => AppearanceTab::Updates,
+                        _ => AppearanceTab::Diagnostics,
                     };
                 }
                 ui.add_space(4.0);
@@ -97,6 +103,7 @@ impl OniriApp {
                     AppearanceTab::Typography => self.tab_typography(ui),
                     AppearanceTab::Layout => self.tab_layout(ui),
                     AppearanceTab::Updates => self.tab_updates(ui),
+                    AppearanceTab::Diagnostics => self.tab_diagnostics(ui),
                 });
             });
         if self.appearance != before {

@@ -1,4 +1,4 @@
-//! Barra de título integrada (estilo Clip Studio / Adobe): la ventana se crea sin la
+//! Barra de título integrada: la ventana se crea sin la
 //! barra del sistema y la barra de menús de Oniri ocupa su lugar. El espacio libre de la
 //! barra de menús arrastra la ventana (doble clic = maximizar) y a la derecha van los
 //! botones minimizar / maximizar / cerrar. Los bordes permiten redimensionar.

@@ -133,12 +133,15 @@ impl OniriApp {
                 (C::Unique, "Duplicar dibujo (copia independiente)", Some(Action::UniqueCel), ""),
             ],
             &[
-                (C::Cut, "Cortar frames", None, "Ctrl+X"),
-                (C::Copy, "Copiar frames", None, "Ctrl+C"),
-                (C::Paste, "Pegar frames", None, "Ctrl+V"),
+                (C::Cut, "Cortar grupo de cels", Some(Action::CutFrames), ""),
+                (C::Copy, "Copiar grupo de cels", Some(Action::CopyFrames), ""),
+                (C::Paste, "Pegar grupo de cels", Some(Action::PasteFrames), ""),
+                (C::PasteInsert, "Pegar grupo de cels (insertar)", Some(Action::PasteFramesInsert), ""),
+                (C::PasteUnique, "Pegar cels (copias independientes)", None, ""),
                 (C::Clear, "Vaciar frames", None, ""),
             ],
         ];
+        let has_group = self.has_any_frame_clipboard();
         for (i, group) in groups.iter().enumerate() {
             if i > 0 {
                 ui.separator();
@@ -149,12 +152,49 @@ impl OniriApp {
                 if !sc.is_empty() {
                     b = b.shortcut_text(egui::RichText::new(sc).color(pal::TEXT_DIM()));
                 }
-                if ui.add_enabled(cmd != C::Paste || self.doc.has_frame_clipboard(), b).clicked() {
+                let is_paste = matches!(cmd, C::Paste | C::PasteInsert | C::PasteUnique);
+                if ui.add_enabled(!is_paste || has_group, b).clicked() {
                     out = Some(cmd);
                 }
             }
         }
         out
+    }
+
+    /// Menú contextual al hacer clic derecho en una zona vacía de la rejilla (p. ej. sin pistas animadas).
+    pub(super) fn empty_timeline_menu(&mut self, ui: &mut egui::Ui, tl: &mut TimelineUi, frame: i32) {
+        if self.doc.is_stroking() {
+            ui.close_menu();
+            return;
+        }
+        let has_group = self.has_any_frame_clipboard();
+        let mut chosen = None;
+        for (cmd, label, action) in [
+            (FrameCmd::Paste, "Pegar grupo de cels", Some(Action::PasteFrames)),
+            (FrameCmd::PasteInsert, "Pegar grupo de cels (insertar)", Some(Action::PasteFramesInsert)),
+            (FrameCmd::PasteUnique, "Pegar cels (copias independientes)", None),
+        ] {
+            let sc = action.map_or_else(String::new, |a| self.sc(a));
+            let mut b = egui::Button::new(label);
+            if !sc.is_empty() {
+                b = b.shortcut_text(egui::RichText::new(sc).color(pal::TEXT_DIM()));
+            }
+            if ui.add_enabled(has_group, b).clicked() {
+                chosen = Some(cmd);
+            }
+        }
+        ui.separator();
+        let new_track = ui.button("Nueva capa de animación").clicked();
+        if let Some(cmd) = chosen {
+            ui.close_menu();
+            std::mem::swap(tl, &mut self.ui.timeline);
+            self.set_frame(frame);
+            self.frame_command(cmd);
+            std::mem::swap(tl, &mut self.ui.timeline);
+        } else if new_track {
+            ui.close_menu();
+            self.doc.add_layer(true);
+        }
     }
 
     pub(super) fn timeline_menu(&mut self, ui: &mut egui::Ui, tl: &mut TimelineUi, idx: usize, frame: i32) {
@@ -172,7 +212,7 @@ impl OniriApp {
         let is_vec_anim = layer.vector && layer.animated;
         let has_vec_tween = layer.vector_tween_at(frame).is_some();
         let cur_tween_ease = span.and_then(|s| layer.vector_tween.get(&s.start).copied());
-        let has_clip = self.doc.has_cel_clipboard();
+        let has_clip = self.doc.has_cel_clipboard() || self.ui.shared_clip.single_cel.is_some();
         let mut act: Option<Act> = None;
         // Las órdenes de frames trabajan sobre el estado del panel, que aquí está en `tl`.
         std::mem::swap(tl, &mut self.ui.timeline);
@@ -311,10 +351,25 @@ impl OniriApp {
         let res = match act {
             Act::New => self.doc.anim_new_cel(frame),
             Act::Clear => self.doc.anim_clear_span(frame),
-            Act::Copy => self.doc.anim_copy(frame),
-            Act::Paste => self.doc.anim_paste(frame),
+            Act::Copy => {
+                let r = self.doc.anim_copy(frame);
+                if r.is_ok() {
+                    self.ui.shared_clip.single_cel = self.doc.cel_clipboard().cloned();
+                }
+                r
+            }
+            Act::Paste => {
+                if let Some(surf) = self.ui.shared_clip.single_cel.clone() {
+                    self.doc.anim_paste_surface(&surf, frame)
+                } else {
+                    self.doc.anim_paste(frame)
+                }
+            }
             Act::Dup => match span {
-                Some(_) => self.doc.anim_copy(frame).and_then(|_| self.doc.anim_paste(end.unwrap_or(frame))),
+                Some(_) => self.doc.anim_copy(frame).and_then(|_| {
+                    self.ui.shared_clip.single_cel = self.doc.cel_clipboard().cloned();
+                    self.doc.anim_paste(end.unwrap_or(frame))
+                }),
                 None => Ok(()),
             },
             Act::Assign(id) => self.doc.anim_expose(frame, id),

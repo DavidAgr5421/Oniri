@@ -1,7 +1,7 @@
 //! Mezcla de color y herramientas de difuminado como ganchos (`DabHook`) del motor de trazo.
 //!
-//! * `MixHook`: depósito de color del pincel (CSP "Mezcla de color / Cantidad de pintura / Estiramiento
-//!   de color"). Cada sello muestrea el lienzo bajo su huella (15 puntos ponderados por alfa), lo
+//! * `MixHook`: depósito de color del pincel (mezcla de color, cantidad de pintura y estiramiento
+//!   de color). Cada sello muestrea el lienzo bajo su huella (15 puntos ponderados por alfa), lo
 //!   promedia y lo integra en un depósito que persiste a lo largo del trazo. Se mezcla en **OkLab**
 //!   (espacio perceptual: el azul sobre rojo da púrpura y no un gris sucio como en sRGB directo);
 //!   `perceptual = false` mezcla en sRGB directo.

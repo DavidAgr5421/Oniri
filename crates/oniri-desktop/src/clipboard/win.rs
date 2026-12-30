@@ -20,7 +20,10 @@ pub fn on_key_message(msg: &MSG) {
     }
     // SAFETY: GetKeyState solo consulta el estado de las teclas.
     let down = |vk: u16| unsafe { GetKeyState(vk as i32) < 0 };
-    if super::is_paste_chord(msg.wParam as u32, down(VK_CONTROL), down(VK_SHIFT), down(VK_MENU)) {
+    let (ctrl, shift, alt) = (down(VK_CONTROL), down(VK_SHIFT), down(VK_MENU));
+    if let Some(req) = super::frame_clip_chord(msg.wParam as u32, ctrl, shift, alt) {
+        super::request_frame_clip(req);
+    } else if super::is_paste_chord(msg.wParam as u32, ctrl, shift, alt) {
         super::request_paste();
     }
 }

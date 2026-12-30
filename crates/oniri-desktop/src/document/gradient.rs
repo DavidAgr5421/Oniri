@@ -2,7 +2,7 @@
 //!
 //! La aplicación pasa por la sesión de trazo (`begin_stroke` → `stroke_canvas` → `after_stamp` →
 //! `end_stroke`), de modo que selección, bloqueo de alfa, edición de máscara e historial
-//! funcionan igual que con el pincel. El degradado se evalúa en sRGB (como CSP) mediante una
+//! funcionan igual que con el pincel. El degradado se evalúa en sRGB mediante una
 //! tabla (LUT) de 1024 entradas, por filas en paralelo (rayon) y con tramado Bayer 4×4 opcional.
 
 use super::*;

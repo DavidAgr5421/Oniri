@@ -208,7 +208,7 @@ impl StrokeStabilizerCore {
         self.delay_active
     }
 
-    /// Procesa una muestra aplicando el círculo de zona muerta estilo Krita antes del suavizado.
+    /// Procesa una muestra aplicando el círculo de zona muerta antes del suavizado.
     #[allow(clippy::too_many_arguments)]
     pub fn add_raw_point_with_delay(
         &mut self,

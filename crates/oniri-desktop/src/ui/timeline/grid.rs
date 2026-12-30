@@ -291,6 +291,9 @@ impl OniriApp {
         if let Some(context) = input.context {
             tl.ctx = context;
         }
+        if let Some(ec) = input.empty_context {
+            tl.empty_ctx = ec;
+        }
         let hover = match tl.gesture {
             Gesture::Idle if !self.doc.is_stroking() => gr.hover_pos().and_then(|p| hit_test(&self.doc, &geom, p)),
             _ => None,
@@ -457,7 +460,7 @@ impl OniriApp {
                     }
                     let mut label_end = b.min.x + 4.0;
                     if b.width() >= 14.0 {
-                        // Estilo Animate: punto relleno si tiene contenido, aro hueco si está vacío.
+                        // Indicador de cel: punto relleno si tiene contenido, aro hueco si está vacío.
                         let has_content = layer.cel(span.cel).is_some_and(|c| {
                             c.vector().is_some_and(|v| !v.strokes.is_empty()) || !c.is_empty()
                         });
@@ -652,6 +655,8 @@ impl OniriApp {
             gr.context_menu(|ui| self.key_menu(ui, tl, layer, frame));
         } else if let Some((idx, frame)) = tl.ctx {
             gr.context_menu(|ui| self.timeline_menu(ui, tl, idx, frame));
+        } else if let Some(frame) = tl.empty_ctx {
+            gr.context_menu(|ui| self.empty_timeline_menu(ui, tl, frame));
         }
     }
 }

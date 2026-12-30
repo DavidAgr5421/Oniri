@@ -21,3 +21,11 @@ release-artifacts/
 # Planes internos de desarrollo
 PLAN_*.md
 OPTIMIZACION_Y_MIGRACION_NATIVA.md
+
+# Local tooling / REA & third-party app study files
+.mcp.json
+*study*.md
+*estudio*.md
+*_REA*.md
+scratch/
+scratchpad/

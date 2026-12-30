@@ -125,6 +125,7 @@ pub(crate) struct RecoveryEntry {
 }
 
 struct AutosaveJob {
+    session_id: String,
     rx: Receiver<Result<(DocStamp, f32), String>>,
     cancelled: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
@@ -344,9 +345,49 @@ fn entry_title(meta: &RecoveryMeta) -> String {
         .unwrap_or_else(|| "Sin título".into())
 }
 
+pub(super) fn new_autosave_session_id() -> String {
+    new_session_id()
+}
+
 impl OniriApp {
     pub(crate) fn init_autosave(&mut self) {
+        self.init_autosave_with_recovery_prompt(true);
+    }
+
+    pub(crate) fn init_autosave_with_recovery_prompt(&mut self, show_recovery_prompt: bool) {
         self.init_autosave_at(AutosavePrefs::default_path(), AutosavePrefs::recovery_default_dir());
+        if !show_recovery_prompt {
+            self.ui.autosave.recovery_modal_open = false;
+        }
+    }
+
+    pub(super) fn take_autosave_slot(&mut self) -> (String, Option<DocStamp>, Option<Instant>) {
+        let sid = std::mem::replace(&mut self.ui.autosave.session_id, new_session_id());
+        let last = self.ui.autosave.last_autosaved.take();
+        let dirty_since = self.ui.autosave.dirty_since.take();
+        self.ui.autosave.last_save_attempt = None;
+        self.ui.autosave.last_saved_at = None;
+        self.ui.autosave.last_error = None;
+        (sid, last, dirty_since)
+    }
+
+    pub(super) fn restore_autosave_slot(&mut self, session_id: String, last: Option<DocStamp>, dirty_since: Option<Instant>) {
+        self.ui.autosave.session_id = session_id;
+        self.ui.autosave.last_autosaved = last;
+        self.ui.autosave.dirty_since = dirty_since;
+        self.ui.autosave.last_save_attempt = None;
+        self.ui.autosave.last_saved_at = None;
+        self.ui.autosave.last_error = None;
+    }
+
+    pub(super) fn remove_autosave_session(&self, session_id: &str) {
+        if let Some(dir) = &self.ui.autosave.recovery_dir {
+            remove_session_files(dir, session_id);
+        }
+    }
+
+    pub(super) fn current_autosave_session_id(&self) -> String {
+        self.ui.autosave.session_id.clone()
     }
 
     pub(crate) fn init_autosave_at(&mut self, prefs_path: PathBuf, recovery_dir: PathBuf) {
@@ -426,6 +467,7 @@ impl OniriApp {
         let repaint = ctx.cloned();
         self.ui.autosave.last_save_attempt = Some(Instant::now());
 
+        let job_sid = session_id.clone();
         let handle = std::thread::Builder::new()
             .name("oniri-autosave".into())
             .spawn(move || {
@@ -455,7 +497,7 @@ impl OniriApp {
             .ok();
 
         if handle.is_some() {
-            self.ui.autosave.in_flight = Some(AutosaveJob { rx, cancelled, handle });
+            self.ui.autosave.in_flight = Some(AutosaveJob { session_id: job_sid, rx, cancelled, handle });
         } else {
             self.ui.autosave.last_error = Some("No se pudo iniciar el hilo de respaldo".into());
         }
@@ -481,10 +523,14 @@ impl OniriApp {
                     if let Some(h) = job.handle.take() {
                         let _ = h.join();
                     }
-                    self.ui.autosave.last_autosaved = Some(stamp);
-                    self.ui.autosave.last_saved_at = Some(Instant::now());
-                    self.ui.autosave.last_error = None;
-                    self.ui.autosave.dirty_since = None;
+                    if job.session_id == self.ui.autosave.session_id {
+                        self.ui.autosave.last_autosaved = Some(stamp);
+                        self.ui.autosave.last_saved_at = Some(Instant::now());
+                        self.ui.autosave.last_error = None;
+                        self.ui.autosave.dirty_since = None;
+                    } else {
+                        self.record_background_tab_autosave(&job.session_id, stamp);
+                    }
                 }
                 Ok(Err(e)) => {
                     if let Some(h) = job.handle.take() {
@@ -580,6 +626,9 @@ impl OniriApp {
         }
         if let Some(dir) = &self.ui.autosave.recovery_dir {
             remove_session_files(dir, &self.ui.autosave.session_id);
+            for sid in self.all_tab_autosave_sessions() {
+                remove_session_files(dir, &sid);
+            }
         }
     }
 

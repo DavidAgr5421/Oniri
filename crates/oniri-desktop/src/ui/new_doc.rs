@@ -368,7 +368,7 @@ pub(super) fn animation(w: f64, h: f64) -> DocSpec {
     }
 }
 
-/// Manga B4 y Doujinshi B5 reproducen medidas comprobadas en archivos de CSP; los demás
+/// Manga B4 y Doujinshi B5 usan dimensiones estándar de impresión japonesa; los demás
 /// tamaños de cómic y todos los márgenes de seguridad son valores propios de Oniri.
 pub(crate) fn builtin_presets() -> Vec<(&'static str, DocSpec)> {
     use ColorMode::{Color, Mono};
@@ -784,12 +784,12 @@ impl OniriApp {
         self.create_document(plan, name)
     }
 
-    /// Crea el documento y sustituye al actual.
+    /// Crea el documento y lo abre en una nueva pestaña (o reemplaza la única pestaña intacta).
     fn create_document(&mut self, plan: Plan, name: &str) -> Result<(), String> {
         let doc = Document::with_settings(&plan.settings)?;
         let (w, h) = (plan.settings.width, plan.settings.height);
         let name = Some(clean_name(name)).filter(|n| !n.is_empty());
-        self.replace_document(doc, plan.fps, FrameRange::new(1, plan.frames), None, name);
+        self.open_document_in_tab(doc, plan.fps, FrameRange::new(1, plan.frames), None, name);
         self.status_msg = format!("Nuevo documento: {w}×{h} px");
         Ok(())
     }

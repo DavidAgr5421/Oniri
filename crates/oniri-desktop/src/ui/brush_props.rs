@@ -1,4 +1,4 @@
-//! Propiedad de herramienta del pincel: secciones avanzadas del motor CSP (punta, textura, efectos,
+//! Propiedad de herramienta del pincel: secciones avanzadas del motor de pincel (punta, textura, efectos,
 //! borde acuoso, espray, pincel doble) y editor de curvas de efectores.
 use super::prelude::*;
 use super::widgets;

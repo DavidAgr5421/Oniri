@@ -116,23 +116,24 @@ impl OniriApp {
                     ui.label(egui::RichText::new("Oniri Studio").size(20.0).strong().color(pal::ACCENT_LAVENDER()));
                     ui.add_space(2.0);
                     ui.horizontal(|ui| {
-                        let pad = if crate::updater::is_dev_build() { 10.0 } else { 34.0 };
-                        ui.add_space(pad);
-                        super::widgets::pill_badge(
-                            ui,
-                            &crate::updater::display_version(),
-                            pal::ACCENT_LAVENDER(),
-                            pal::ACTIVE_FILL(),
-                        );
-                        if crate::updater::is_dev_build() {
-                            super::widgets::pill_badge(ui, "DEV", pal::HIGHLIGHT(), pal::BG_INPUT());
-                        }
+                        ui.with_layout(egui::Layout::top_down(egui::Align::Center), |ui| {
+                            ui.horizontal(|ui| {
+                                super::widgets::pill_badge(
+                                    ui,
+                                    &crate::updater::display_version(),
+                                    pal::ACCENT_LAVENDER(),
+                                    pal::ACTIVE_FILL(),
+                                );
+                                if crate::updater::is_dev_build() {
+                                    super::widgets::pill_badge(ui, "DEV", pal::HIGHLIGHT(), pal::BG_INPUT());
+                                }
+                            });
+                        });
                     });
                     ui.add_space(6.0);
                     ui.label(egui::RichText::new("Estudio nativo de ilustración y animación 2D").size(12.0).color(pal::TEXT_DIM()));
                     ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        ui.add_space(34.0);
+                    ui.horizontal_wrapped(|ui| {
                         super::widgets::pill_badge(ui, "Rust", pal::TEXT(), pal::BG_INPUT());
                         super::widgets::pill_badge(ui, "egui", pal::ACCENT_BLUE(), pal::BG_INPUT());
                         super::widgets::pill_badge(ui, "wgpu", pal::HIGHLIGHT(), pal::BG_INPUT());
@@ -140,9 +141,17 @@ impl OniriApp {
                     ui.add_space(10.0);
                     super::widgets::separator(ui);
                     ui.add_space(8.0);
-                    if super::widgets::primary_button(ui, "Cerrar").clicked() {
-                        cerrar = true;
-                    }
+                    ui.horizontal(|ui| {
+                        if ui.button("Reportar un error…").clicked() {
+                            cerrar = true;
+                            self.open_bug_report(crate::telemetry::BugCategory::Other);
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if super::widgets::primary_button(ui, "Cerrar").clicked() {
+                                cerrar = true;
+                            }
+                        });
+                    });
                     ui.add_space(4.0);
                 });
             });
@@ -161,6 +170,10 @@ impl OniriApp {
             if menu_item(ui, "Nuevo", &self.sc(Action::New), true).clicked() {
                 ui.close_menu();
                 self.request_new_document();
+            }
+            if menu_item(ui, "Nueva ventana", &self.sc(Action::NewWindow), true).clicked() {
+                ui.close_menu();
+                self.spawn_new_app_window(None);
             }
             self.menu_file_project(ui);
             self.menu_autosave(ui, ctx);
@@ -398,7 +411,19 @@ impl OniriApp {
                 self.trigger_update_check(true, Some(&ui_ctx));
                 ui.close_menu();
             }
-            disabled_items(ui, &[("Documentación", "")]);
+            if menu_item(ui, "Reportar error / Diagnóstico…", "", true).clicked() {
+                self.open_bug_report(crate::telemetry::BugCategory::Other);
+                ui.close_menu();
+            }
+            if menu_item(ui, "Documentación (GitHub)", "", true).clicked() {
+                crate::updater::open_url_in_browser(&format!(
+                    "https://github.com/{}/{}",
+                    crate::updater::REPO_OWNER,
+                    crate::updater::REPO_NAME
+                ));
+                ui.close_menu();
+            }
+            ui.separator();
             if menu_item(ui, "Acerca de Oniri", "", true).clicked() {
                 self.ui.menubar.about_open = true;
                 ui.close_menu();
@@ -504,11 +529,67 @@ impl OniriApp {
             .stroke(egui::Stroke::new(1.0_f32, pal::BORDER().gamma_multiply(0.6)));
         let h = (22.0 * self.bar_scale()).round();
         egui::TopBottomPanel::bottom("status_bar").exact_height(h).frame(frame).show(ctx, |ui| {
-            ui.horizontal_centered(|ui| {
+            let full = ui.available_rect_before_wrap();
+            let right_w = 460.0_f32.min((full.width() * 0.56).max(200.0));
+            let right_rect = egui::Rect::from_min_max(egui::pos2((full.max.x - right_w).max(full.min.x), full.min.y), full.max);
+            let left_rect = egui::Rect::from_min_max(full.min, egui::pos2((right_rect.min.x - 6.0).max(full.min.x), full.max.y));
+            let mut open_crash_report = false;
+
+            ui.scope_builder(egui::UiBuilder::new().max_rect(right_rect).layout(egui::Layout::right_to_left(egui::Align::Center)), |ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                let rev = self.doc.revision;
+                let stale = self.ui.menubar.cached_mem.as_ref().is_none_or(|(at, r, _)| {
+                    *r != rev || at.elapsed() >= std::time::Duration::from_millis(250)
+                });
+                if stale {
+                    let (lb, hb) = self.doc.memory_bytes();
+                    let (cel_hot, cel_packed) = self.doc.cel_memory();
+                    let text = if cel_packed > 0 {
+                        format!(
+                            "capas {:.1} MB ({:.0}+{:.0}) · hist {:.1} MB · RAM {:.0} MB",
+                            lb as f32 / 1048576.0,
+                            cel_hot as f32 / 1048576.0,
+                            cel_packed as f32 / 1048576.0,
+                            hb as f32 / 1048576.0,
+                            self.metrics.ram_mb()
+                        )
+                    } else {
+                        format!(
+                            "capas {:.1} MB · hist {:.1} MB · RAM {:.0} MB",
+                            lb as f32 / 1048576.0,
+                            hb as f32 / 1048576.0,
+                            self.metrics.ram_mb()
+                        )
+                    };
+                    self.ui.menubar.cached_mem = Some((std::time::Instant::now(), rev, text));
+                }
+                let mem = self.ui.menubar.cached_mem.as_ref().unwrap().2.as_str();
+                super::widgets::info_chip(ui, mem, pal::ACCENT_BLUE());
+                self.autosave_status_chip(ui);
+                if self.pen_active {
+                    let src = crate::pen::diagnostics().active_source.short_label();
+                    super::widgets::pill_badge(ui, src, pal::HIGHLIGHT(), pal::BG_INPUT());
+                }
+                super::widgets::info_chip(
+                    ui,
+                    &format!("{:.0} px", self.brush_settings.size),
+                    pal::TEXT(),
+                );
+                ui.label(egui::RichText::new(self.brush_settings.preset.name()).size(10.5).color(pal::TEXT_DIM()));
+            });
+
+            ui.scope_builder(egui::UiBuilder::new().max_rect(left_rect).layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| {
+                ui.set_clip_rect(left_rect);
                 ui.spacing_mut().item_spacing.x = 5.0;
                 let (g, _) = ui.allocate_exact_size(vec2(12.0, 12.0), Sense::hover());
                 theme::paint_onigiri_with(ui.painter(), g, pal::TEXT_DIM(), 1.0);
-                ui.label(egui::RichText::new(&self.status_msg).size(10.5).color(pal::TEXT_DIM()));
+                if self.ui.bug_report.telemetry.unseen_crash.is_some()
+                    && super::widgets::status_dot_pill(ui, "Error anterior · Reportar", pal::DANGER(), true)
+                        .on_hover_text("Se detectó un cierre inesperado anterior; haz clic para revisarlo o reportarlo")
+                        .clicked()
+                {
+                    open_crash_report = true;
+                }
                 if self.doc.editing_mask() {
                     super::widgets::pill_badge(ui, "MÁSCARA", pal::ACCENT_LAVENDER(), pal::ACTIVE_FILL());
                 }
@@ -521,45 +602,11 @@ impl OniriApp {
                 if self.transparent_ink {
                     super::widgets::pill_badge(ui, "TRANSPARENTE", pal::DANGER(), pal::BG_INPUT());
                 }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 5.0;
-                    let rev = self.doc.revision;
-                    let stale = self.ui.menubar.cached_mem.as_ref().is_none_or(|(at, r, _)| {
-                        *r != rev || at.elapsed() >= std::time::Duration::from_millis(250)
-                    });
-                    if stale {
-                        let (lb, hb) = self.doc.memory_bytes();
-                        let (cel_hot, cel_packed) = self.doc.cel_memory();
-                        let text = if cel_packed > 0 {
-                            format!(
-                                "capas {:.1} MB ({:.0}+{:.0}) · hist {:.1} MB · RAM {:.0} MB",
-                                lb as f32 / 1048576.0,
-                                cel_hot as f32 / 1048576.0,
-                                cel_packed as f32 / 1048576.0,
-                                hb as f32 / 1048576.0,
-                                self.metrics.ram_mb()
-                            )
-                        } else {
-                            format!(
-                                "capas {:.1} MB · hist {:.1} MB · RAM {:.0} MB",
-                                lb as f32 / 1048576.0,
-                                hb as f32 / 1048576.0,
-                                self.metrics.ram_mb()
-                            )
-                        };
-                        self.ui.menubar.cached_mem = Some((std::time::Instant::now(), rev, text));
-                    }
-                    let mem = self.ui.menubar.cached_mem.as_ref().unwrap().2.as_str();
-                    super::widgets::info_chip(ui, mem, pal::ACCENT_BLUE());
-                    self.autosave_status_chip(ui);
-                    super::widgets::info_chip(
-                        ui,
-                        &format!("{:.0} px", self.brush_settings.size),
-                        pal::TEXT(),
-                    );
-                    ui.label(egui::RichText::new(self.brush_settings.preset.name()).size(10.5).color(pal::TEXT_DIM()));
-                });
+                ui.add(egui::Label::new(egui::RichText::new(&self.status_msg).size(10.5).color(pal::TEXT_DIM())).truncate());
             });
+            if open_crash_report {
+                self.open_bug_report(crate::telemetry::BugCategory::Crash);
+            }
         });
     }
 }

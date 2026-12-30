@@ -5,10 +5,13 @@ Estudio nativo en **Rust** (`egui` + `wgpu`) para ilustración y animación 2D t
 ## Características principales
 
 - **Animación tradicional frame a frame**: hoja de exposición, papel cebolla configurable, mesa de luz, rangos de reproducción/exportación, claves de movimiento y editor de gráficas de 6 canales.
-- **Animación vectorial híbrida y herramientas estilo CSP**: pinceles normales y vectoriales, curvas Bézier cúbicas rasterizadas con el motor real de pinceles, edición de puntos de control, borrador vectorial hasta la intersección, pellizco, simplificación, conexión e interpolación vectorial (Point / Shape Tween).
+- **Animación vectorial híbrida y herramientas vectoriales**: pinceles normales y vectoriales, curvas Bézier cúbicas rasterizadas con el motor real de pinceles, edición de puntos de control, borrador vectorial hasta la intersección, pellizco, simplificación, conexión e interpolación vectorial (Point / Shape Tween).
 - **Huesos 2D y cinemática**: armaduras con FK, IK analítico de 2 huesos, CCD y skinning LBS para trazos vectoriales o capas vinculadas.
 - **Cámara 2D y composición GPU**: emparentado de capas, previsualización de cámara y caché de reproducción LZ4.
 - **Asistente de sombreado (Shading Assist)**: generación de sombras (`Cel` / `Smooth`) y separación de líneas de sombra respecto al color base.
+- **Multi-documento y portapapeles de cels entre archivos**: pestañas, vista dividida y ventanas independientes con copia/pegado de grupos de cels (con sus pistas, vectores, claves de movimiento y metadatos) separado de la copia/pegado de dibujo.
+- **Lápiz y tableta**: soporte dual en Windows (**Windows Ink** y **Wintab `wintab32.dll`** en vivo con diagnóstico) y protocolo nativo `zwp_tablet_v2` en Linux/Wayland.
+- **Diagnóstico y reporte de errores**: telemetría estrictamente local (sin envíos automáticos), registro de fallos con contexto reciente y ventana de reporte (GitHub Issues, Markdown y exportación JSON).
 - **Formatos y flujo de trabajo**: archivos nativos `.oniri`, importación de `.clip`, pantalla de inicio con plantillas y proyectos recientes, y puente MCP opcional para asistentes de IA (ver [README_MCP.md](README_MCP.md)).
 
 ---

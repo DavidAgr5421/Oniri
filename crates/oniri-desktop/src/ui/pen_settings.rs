@@ -7,7 +7,8 @@
 use super::brush_props::curve_editor_sized;
 use super::prelude::*;
 use crate::brush_engine::Curve;
-use crate::pen::{PenSample, PenSettings, TILT_MIN};
+use crate::pen::{self, PenSample, PenSettings, TabletApi, TILT_MIN};
+use crate::telemetry::BugCategory;
 use egui::{vec2, Pos2, Rect, Sense, Stroke, Ui, Vec2};
 use std::collections::VecDeque;
 
@@ -122,12 +123,19 @@ struct PadPoint {
     eraser: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PadSource {
+    Touch(egui::TouchId),
+    PenMouse,
+    Mouse,
+}
+
 struct Dialog {
     /// Ajustes al abrir (para "Cancelar").
     backup: PenSettings,
     pad: VecDeque<PadPoint>,
-    /// Trazo de prueba en curso: `Some(Some(id))` con lápiz/dedo, `Some(None)` con ratón.
-    drawing: Option<Option<egui::TouchId>>,
+    /// Trazo de prueba en curso.
+    drawing: Option<PadSource>,
     next_is_start: bool,
     hist: [u32; BINS],
     strokes: u32,
@@ -260,7 +268,9 @@ impl OniriApp {
         let Some(d) = self.ui.pen.dialog.take() else { return };
         if !accept {
             self.pen_settings = d.backup;
+            pen::apply_settings(&self.pen_settings);
         } else if self.pen_settings != d.backup {
+            pen::apply_settings(&self.pen_settings);
             self.status_msg = match self.pen_settings.save() {
                 Ok(()) => "Ajustes del lápiz guardados".into(),
                 Err(e) => format!("No se pudieron guardar los ajustes del lápiz: {e}"),
@@ -282,6 +292,8 @@ impl OniriApp {
         let mut open = true;
         let mut result: Option<bool> = None;
         let max_h = (ctx.screen_rect().height() - 70.0).max(200.0);
+        let content_w = (ctx.screen_rect().width() - 48.0).clamp(360.0, 580.0);
+        let mut open_bug = false;
         egui::Window::new("Lápiz y tableta")
             .open(&mut open)
             .collapsible(false)
@@ -290,16 +302,18 @@ impl OniriApp {
             .default_pos(ctx.screen_rect().center())
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical().max_height(max_h - 40.0).drag_to_scroll(false).show(ui, |ui| {
-                    ui.set_width(530.0);
+                    ui.set_width(content_w);
                     ui.horizontal_top(|ui| {
+                        let left_w = (content_w * 0.51).floor();
+                        let right_w = (content_w - left_w - 14.0).max(200.0);
                         ui.vertical(|ui| {
-                            ui.set_width(265.0);
-                            self.pen_live_ui(ui, fresh);
+                            ui.set_width(left_w);
+                            open_bug = self.pen_live_ui(ui, fresh);
                         });
                         // Sin separador vertical: ocuparía todo el alto disponible.
                         ui.add_space(10.0);
                         ui.vertical(|ui| {
-                            ui.set_width(240.0);
+                            ui.set_width(right_w);
                             // Alto fijo: la zona de prueba no se mueve al aparecer avisos.
                             ui.set_min_height(COLUMN_HEIGHT);
                             self.pen_curve_ui(ui, &mut d, fresh);
@@ -331,9 +345,14 @@ impl OniriApp {
             self.close_pen_dialog(accept);
             ctx.request_repaint();
         }
+        if open_bug {
+            self.open_bug_report(BugCategory::Tablet);
+        }
     }
 
-    fn pen_live_ui(&mut self, ui: &mut Ui, fresh: bool) {
+    fn pen_live_ui(&mut self, ui: &mut Ui, fresh: bool) -> bool {
+        let mut open_bug = false;
+        let diag = pen::diagnostics();
         heading(ui, "Estado en vivo");
         let sample = self.pen_live;
         let (status, color) = match sample {
@@ -342,10 +361,32 @@ impl OniriApp {
             Some(s) if s.in_contact => ("Lápiz detectado · tocando", pal::ACCENT_BLUE()),
             Some(_) => ("Lápiz detectado · flotando", pal::ACCENT_BLUE()),
         };
-        ui.label(egui::RichText::new(status).size(11.5).strong().color(color));
+        ui.horizontal_wrapped(|ui| {
+            ui.label(egui::RichText::new(status).size(11.5).strong().color(color));
+            super::widgets::pill_badge(ui, diag.active_source.short_label(), pal::HIGHLIGHT(), pal::BG_INPUT());
+        });
+        if let Some(name) = &diag.device_name {
+            let levels = if diag.pressure_levels > 0 {
+                format!(" · {} niveles", diag.pressure_levels)
+            } else {
+                String::new()
+            };
+            note(ui, &format!("Dispositivo: {name}{levels}"));
+        }
+        if cfg!(windows) {
+            note(
+                ui,
+                &format!(
+                    "wintab32.dll: {} · paquetes Ink {} / Wintab {}",
+                    if diag.wintab_dll_found { "detectada" } else { "no instalada" },
+                    diag.winink_packets,
+                    diag.wintab_packets
+                ),
+            );
+        }
         if sample.is_none() {
             if cfg!(windows) {
-                note(ui, "Acerca el lápiz a la tableta (con Windows Ink activado en su controlador). Con ratón la presión es siempre del 100 % y la curva no le afecta.");
+                note(ui, "Acerca el lápiz a la tableta. En modo Automático se usa Windows Ink o Wintab (Gaomon, Huion, Wacom, XP-Pen).");
             } else if cfg!(target_os = "linux") {
                 note(ui, "Acerca el lápiz a la tableta (Wayland tablet-v2). Con ratón la presión es siempre del 100 % y la curva no le afecta.");
             } else {
@@ -383,11 +424,30 @@ impl OniriApp {
             None => "sin datos",
         };
         note(ui, &format!("Borrador: {} · Botón lateral: {}", yes_no(sample.map(|s| s.eraser)), yes_no(sample.map(|s| s.barrel))));
-        note(ui, "0° = derecha, 90° = abajo. Un valor fijo en 0 puede indicar que la tableta no lo informa.");
         ui.add_space(4.0);
         heading(ui, "Opciones");
+        if cfg!(windows) {
+            let prev = self.pen_settings.tablet_api;
+            egui::ComboBox::from_id_salt("tablet_api_combo")
+                .selected_text(self.pen_settings.tablet_api.label())
+                .width(ui.available_width().max(180.0))
+                .show_ui(ui, |ui| {
+                    for api in [TabletApi::Auto, TabletApi::Wintab, TabletApi::WindowsInk] {
+                        ui.selectable_value(&mut self.pen_settings.tablet_api, api, api.label());
+                    }
+                });
+            if self.pen_settings.tablet_api != prev {
+                pen::apply_settings(&self.pen_settings);
+                self.ui.bug_report.telemetry.record("tablet", format!("modo cambiado a {:?}", self.pen_settings.tablet_api));
+            }
+        }
         ui.checkbox(&mut self.pen_settings.use_tilt, "Usar la inclinación del lápiz");
         ui.checkbox(&mut self.pen_settings.eraser_end, "El extremo borrador borra");
+        ui.add_space(2.0);
+        if ui.small_button("Reportar problema de tableta…").clicked() {
+            open_bug = true;
+        }
+        open_bug
     }
 
     fn pen_curve_ui(&mut self, ui: &mut Ui, d: &mut Dialog, fresh: bool) {
@@ -497,25 +557,34 @@ impl OniriApp {
                 match ev {
                     egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, .. } => {
                         if d.drawing.is_none() && response.hovered() {
-                            d.drawing = Some(start.map(|k| self.touch_points[k].id));
-                            d.next_is_start = true;
-                            d.stroke_samples = 0;
-                            first_touch = start.unwrap_or(0);
-                            if start.is_none() {
+                            if let Some(k) = start {
+                                d.drawing = Some(PadSource::Touch(self.touch_points[k].id));
+                                first_touch = k;
+                            } else if !self.pen_frame.is_empty() || self.mouse_pen_sample(0, 1).is_some() {
+                                d.drawing = Some(PadSource::PenMouse);
+                                moves.push(*pos);
+                            } else {
+                                d.drawing = Some(PadSource::Mouse);
                                 moves.push(*pos);
                             }
+                            d.next_is_start = true;
+                            d.stroke_samples = 0;
                         }
                     }
                     egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed: false, .. } => released = true,
-                    egui::Event::PointerMoved(pos) if d.drawing == Some(None) => moves.push(*pos),
+                    egui::Event::PointerMoved(pos) if matches!(d.drawing, Some(PadSource::Mouse | PadSource::PenMouse)) => moves.push(*pos),
                     _ => {}
                 }
             }
             i.pointer.primary_down()
         });
-        let Some(source) = d.drawing else { return };
+        let Some(mut source) = d.drawing else { return };
+        if source == PadSource::Mouse && !self.pen_frame.is_empty() {
+            source = PadSource::PenMouse;
+            d.drawing = Some(source);
+        }
         match source {
-            Some(id) => {
+            PadSource::Touch(id) => {
                 for t in self.touch_points.iter().skip(first_touch).filter(|t| t.id == id) {
                     if matches!(t.phase, egui::TouchPhase::End | egui::TouchPhase::Cancel) {
                         released = true;
@@ -529,7 +598,21 @@ impl OniriApp {
                     }
                 }
             }
-            None => {
+            PadSource::PenMouse => {
+                let n = moves.len();
+                for (k, pos) in moves.into_iter().enumerate() {
+                    if let Some(s) = self.mouse_pen_sample(k, n) {
+                        let eraser = s.eraser && self.pen_settings.eraser_end;
+                        d.push(pos, s.pressure, true, eraser);
+                        if !s.eraser {
+                            d.record(s.pressure);
+                        }
+                    } else {
+                        d.push(pos, self.pen_pressure, true, false);
+                    }
+                }
+            }
+            PadSource::Mouse => {
                 for pos in moves {
                     d.push(pos, 1.0, false, false);
                 }
@@ -692,5 +775,68 @@ mod tests {
         let center = app.last_canvas_rect.center();
         drag(&mut app, &ctx, center);
         assert!(app.doc.can_undo());
+    }
+
+    #[test]
+    fn mouse_coupled_wintab_stroke_uses_pen_pressure_not_constant_one() {
+        let ctx = egui::Context::default();
+        let mut app = OniriApp::new(None, crate::appearance::Appearance::default());
+        app.open_pen_dialog();
+        for _ in 0..4 {
+            frame(&mut app, &ctx, Vec::new());
+        }
+        let pad = app.ui.pen.dialog.as_ref().unwrap().pad_rect;
+        let mouse_ev = |pos: Pos2, phase: u8| {
+            let button = |pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            };
+            match phase {
+                0 => vec![egui::Event::PointerMoved(pos), button(true)],
+                1 => vec![egui::Event::PointerMoved(pos)],
+                _ => vec![button(false), egui::Event::PointerGone],
+            }
+        };
+        let pressures = [0.22_f32, 0.35, 0.58, 0.81, 0.40];
+        for (k, &p) in pressures.iter().enumerate() {
+            pen::push_test_entry(pen::PenEntry {
+                pointer_id: pen::WINTAB_POINTER_ID,
+                sample: pen::PenSample { pressure: p, in_contact: true, ..Default::default() },
+            });
+            let phase = if k == 0 { 0 } else if k + 1 == pressures.len() { 2 } else { 1 };
+            frame(&mut app, &ctx, mouse_ev(pad.center() + vec2(k as f32 * 6.0, 0.0), phase));
+        }
+        let d = app.ui.pen.dialog.as_ref().unwrap();
+        assert!(
+            d.pad.iter().any(|pt| pt.pen && pt.raw < 0.9),
+            "expected variable pen pressure in test pad: {:?}",
+            d.pad.iter().map(|pt| (pt.pen, pt.raw)).collect::<Vec<_>>()
+        );
+        assert!(d.samples() >= 3, "expected calibration histogram samples from Wintab mouse-coupled stroke, got {}", d.samples());
+
+        // Control: cerrar y hacer un trazo solo de ratón (sin muestras nuevas y fuera de la ventana reciente).
+        app.close_pen_dialog(true);
+        app.pen_last_at = None;
+        app.pen_live = None;
+        frame(&mut app, &ctx, Vec::new());
+        let center = app.last_canvas_rect.center();
+        for k in 0..4 {
+            let phase = if k == 0 { 0 } else if k == 3 { 2 } else { 1 };
+            frame(&mut app, &ctx, mouse_ev(center + vec2(k as f32 * 6.0, 0.0), phase));
+        }
+        assert!(!app.pen_stroke.pen_mouse);
+        assert!(app.doc.can_undo());
+
+        // En el lienzo, un trazo Wintab acoplado al ratón usa la presión real y marca pen_mouse.
+        pen::push_test_entry(pen::PenEntry {
+            pointer_id: pen::WINTAB_POINTER_ID,
+            sample: pen::PenSample { pressure: 0.25, in_contact: true, ..Default::default() },
+        });
+        frame(&mut app, &ctx, mouse_ev(center + vec2(0.0, 20.0), 0));
+        assert!(app.pen_stroke.pen_mouse);
+        assert!((app.pen_pressure - app.pen_settings.map_pressure(0.25)).abs() < 1e-4);
+        frame(&mut app, &ctx, mouse_ev(center + vec2(12.0, 20.0), 2));
     }
 }

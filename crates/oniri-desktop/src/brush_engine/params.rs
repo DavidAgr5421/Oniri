@@ -1,4 +1,4 @@
-//! `BrushParams`: modelo de pincel estilo Clip Studio Paint (serializable para ficheros de preset).
+//! `BrushParams`: modelo de pincel de Oniri (serializable para ficheros de preset).
 
 use super::curve::Effector;
 use super::decoration::{DecoParams, PatternTip};
@@ -299,20 +299,20 @@ pub struct BrushParams {
     // --- Principales ---
     pub size: f32,
     pub opacity: f32,
-    /// Densidad por sello (CSP "Density").
+    /// Densidad por sello.
     pub flow: f32,
     pub hardness: f32,
     /// Intervalo: fracción del tamaño (0.1 = 10 %) o px según `interval_mode`.
     pub interval: f32,
     pub interval_mode: IntervalMode,
     pub stabilization: f32,
-    /// Retraso de línea estilo Krita (círculo de zona muerta).
+    /// Retraso de línea (círculo de zona muerta).
     #[serde(default)]
     pub delay_enabled: bool,
     /// Radio del círculo de retraso en píxeles de pantalla (5..=200 px).
     #[serde(default = "default_delay_radius")]
     pub delay_radius: f32,
-    /// Al soltar el trazo, completar la línea hasta el cursor (como "Finish line" de Krita).
+    /// Al soltar el trazo, completar la línea hasta el cursor.
     #[serde(default = "default_true")]
     pub finish_line: bool,
     pub taper_start: f32,

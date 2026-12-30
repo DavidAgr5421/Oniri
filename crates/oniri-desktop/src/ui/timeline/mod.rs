@@ -63,6 +63,8 @@ pub(crate) struct TimelineUi {
     onion_drag: Option<OnionDrag>,
     /// Capa y frame bajo el último clic derecho (para el menú contextual).
     ctx: Option<(usize, i32)>,
+    /// Frame bajo el último clic derecho en zona vacía de la línea de tiempo.
+    empty_ctx: Option<i32>,
     /// Claves de movimiento seleccionadas, la última pulsada y el gesto en curso sobre su fila.
     ksel: MotionSel,
     kprimary: Option<(u32, i32)>,
@@ -107,7 +109,7 @@ impl TimelineUi {
         (self.home, self.last_frame) = (true, None);
         self.counts.clear();
         self.counts_t = f64::NEG_INFINITY;
-        (self.range_drag, self.ctx) = (None, None);
+        (self.range_drag, self.ctx, self.empty_ctx) = (None, None, None);
         self.gesture = Default::default();
         self.clear_selection();
         self.clear_keys();
@@ -139,6 +141,7 @@ impl Default for TimelineUi {
             range_drag: None,
             onion_drag: None,
             ctx: None,
+            empty_ctx: None,
             ksel: MotionSel::default(),
             kprimary: None,
             kgesture: Default::default(),
@@ -220,6 +223,10 @@ impl OniriApp {
     /// Panel "Línea de tiempo".
     pub(super) fn timeline_panel(&mut self, ui: &mut egui::Ui) {
         let mut tl = std::mem::take(&mut self.ui.timeline);
+        let panel_rect = ui.available_rect_before_wrap();
+        if ui.rect_contains_pointer(panel_rect) {
+            tl.hover_pass = Some(ui.ctx().cumulative_pass_nr());
+        }
         ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
         self.timeline_header(ui, &mut tl);
         self.timeline_body(ui, &mut tl);

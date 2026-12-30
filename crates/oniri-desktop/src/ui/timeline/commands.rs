@@ -5,8 +5,10 @@
 //! mano (recuadro, Mayús o Ctrl), actúan sobre todo el rango.
 use super::select::Gesture;
 use super::TimelineUi;
-use crate::document::FrameSel;
+use crate::clipboard::cels;
+use crate::document::{FrameClip, FrameSel, PasteFrameOptions};
 use crate::ui::prelude::*;
+use std::sync::Arc;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum FrameCmd {
@@ -19,6 +21,8 @@ pub(crate) enum FrameCmd {
     Copy,
     Cut,
     Paste,
+    PasteInsert,
+    PasteUnique,
 }
 
 impl TimelineUi {
@@ -87,6 +91,67 @@ impl OniriApp {
         }
     }
 
+    fn publish_frame_clip(&mut self, clip: FrameClip) -> Option<String> {
+        let clip_id = clip.clip_id;
+        let disk_err = self
+            .ui
+            .shared_clip
+            .disk_path
+            .as_deref()
+            .and_then(|path| cels::write_clip_file(path, &clip).err());
+        if let Some(err) = &disk_err {
+            self.ui.bug_report.telemetry.record("clipboard", format!("error guardando portapapeles de cels: {err}"));
+        }
+        self.ui.shared_clip.last_disk_id = Some(clip_id);
+        self.ui.shared_clip.frames = Some(Arc::new(clip.clone()));
+        self.doc.set_frame_clipboard(clip);
+        let mark = (self.ui.timeline.probe)();
+        self.ui.timeline.frame_mark = mark;
+        self.ui.shared_clip.frames_mark = mark;
+        disk_err
+    }
+
+    fn refresh_external_frame_clip(&mut self) {
+        let Some(path) = self.ui.shared_clip.disk_path.clone() else { return };
+        let Some(disk_id) = cels::peek_clip_id(&path) else { return };
+        if self.ui.shared_clip.last_disk_id == Some(disk_id)
+            || self.ui.shared_clip.frames.as_ref().is_some_and(|c| c.clip_id == disk_id)
+        {
+            return;
+        }
+        match cels::read_clip_file(&path) {
+            Ok(Some(clip)) => {
+                self.ui.shared_clip.last_disk_id = Some(clip.clip_id);
+                self.ui.shared_clip.frames = Some(Arc::new(clip));
+                let mark = (self.ui.timeline.probe)();
+                self.ui.timeline.frame_mark = mark;
+                self.ui.shared_clip.frames_mark = mark;
+            }
+            Ok(None) => {}
+            Err(e) => {
+                self.ui.bug_report.telemetry.record("clipboard", format!("error leyendo portapapeles de cels: {e}"));
+                if self.ui.shared_clip.frames.is_none() {
+                    self.status_msg = format!("Error leyendo portapapeles de cels: {e}");
+                }
+            }
+        }
+    }
+
+    pub(crate) fn has_any_frame_clipboard(&self) -> bool {
+        self.doc.has_frame_clipboard()
+            || self.ui.shared_clip.frames.is_some()
+            || self.ui.shared_clip.disk_path.as_deref().and_then(cels::peek_clip_id).is_some()
+    }
+
+    fn active_frame_clip(&mut self) -> Option<Arc<FrameClip>> {
+        self.refresh_external_frame_clip();
+        self.ui
+            .shared_clip
+            .frames
+            .clone()
+            .or_else(|| self.doc.frame_clipboard().cloned().map(Arc::new))
+    }
+
     pub(crate) fn frame_command(&mut self, cmd: FrameCmd) {
         use FrameCmd as C;
         if self.ui.timeline.gesture.dragging() {
@@ -123,31 +188,59 @@ impl OniriApp {
             }
             C::Copy => {
                 let s = self.selection_or_span();
-                self.doc.anim_copy_frames(&s).map(|_| "Frames copiados")
+                match self.doc.build_frame_clip(&s) {
+                    Ok(clip) => {
+                        if self.publish_frame_clip(clip).is_some() {
+                            Ok("Grupo de cels copiado (no se pudo sincronizar con otras ventanas)")
+                        } else {
+                            Ok("Grupo de cels copiado")
+                        }
+                    }
+                    Err(e) => Err(e),
+                }
             }
             C::Cut => {
                 let s = self.selection_or_span();
                 let r = self.doc.anim_cut_frames(&s);
+                let mut disk_warn = false;
                 if r.is_ok() {
+                    if let Some(clip) = self.doc.frame_clipboard().cloned() {
+                        disk_warn = self.publish_frame_clip(clip).is_some();
+                    }
                     self.ui.timeline.clear_selection();
                 }
-                r.map(|_| "Frames cortados")
-            }
-            C::Paste => {
-                let at = self.doc.frame;
-                self.doc.anim_paste_frames(at).map(|sel| match sel {
-                    Some(sel) => {
-                        self.ui.timeline.sel = sel;
-                        self.ui.timeline.sel_range = false;
-                        "Frames pegados"
+                r.map(|_| {
+                    if disk_warn {
+                        "Grupo de cels cortado (no se pudo sincronizar con otras ventanas)"
+                    } else {
+                        "Grupo de cels cortado"
                     }
-                    None => "No había nada que cambiar",
                 })
             }
+            C::Paste | C::PasteInsert | C::PasteUnique => {
+                let at = self.doc.frame;
+                let opts = PasteFrameOptions {
+                    create_missing_tracks: true,
+                    insert: cmd == C::PasteInsert,
+                    force_unique: cmd == C::PasteUnique,
+                };
+                match self.active_frame_clip() {
+                    Some(clip) => self.doc.anim_paste_clip(&clip, at, opts).map(|sel| match sel {
+                        Some(sel) => {
+                            self.ui.timeline.sel = sel;
+                            self.ui.timeline.sel_range = false;
+                            match cmd {
+                                C::PasteInsert => "Grupo de cels insertado",
+                                C::PasteUnique => "Grupo de cels pegado (copias independientes)",
+                                _ => "Grupo de cels pegado",
+                            }
+                        }
+                        None => "No había nada que cambiar",
+                    }),
+                    None => Err("El portapapeles de grupo de cels está vacío"),
+                }
+            }
         };
-        if matches!(cmd, C::Copy | C::Cut) && r.is_ok() {
-            self.ui.timeline.frame_mark = (self.ui.timeline.probe)();
-        }
         self.ui.timeline.remember(&self.doc);
         self.status_msg = match r {
             Ok(m) | Err(m) => m.into(),
@@ -172,12 +265,20 @@ impl OniriApp {
         true
     }
 
-    /// Ctrl+V es para los frames copiados si la capa activa admite pegarlos y no se ha copiado
-    /// nada después en el portapapeles del sistema (donde el sistema permita saberlo).
+    /// Ctrl+V es para los frames copiados si no se ha copiado nada después en el portapapeles
+    /// del sistema (salvo que haya un grupo más reciente en disco). Funciona incluso si la capa
+    /// activa no es animada porque `FrameCmd::Paste` crea las pistas faltantes.
     fn frames_are_pastable(&self) -> bool {
-        let tl = &self.ui.timeline;
-        let newer = matches!((tl.frame_mark, (tl.probe)()), (Some(then), Some(now)) if then != now);
-        self.doc.has_frame_clipboard() && self.doc.active_layer().is_some_and(|l| l.animated) && !newer
+        let external_newer = self
+            .ui
+            .shared_clip
+            .disk_path
+            .as_deref()
+            .and_then(cels::peek_clip_id)
+            .is_some_and(|id| self.ui.shared_clip.last_disk_id != Some(id));
+        let mark = self.ui.shared_clip.frames_mark.or(self.ui.timeline.frame_mark);
+        let os_newer = !external_newer && matches!((mark, (self.ui.timeline.probe)()), (Some(then), Some(now)) if then != now);
+        self.has_any_frame_clipboard() && !os_newer
     }
 
     /// Esc en pleno arrastre lo cancela (va antes que las teclas de las herramientas).

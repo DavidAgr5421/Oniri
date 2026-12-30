@@ -1,9 +1,8 @@
 //! Modelo de documento de Oniri: pila de capas raster, modos de fusión, composición por
 //! regiones sucias e historial de deshacer por parches.
 //!
-//! Diseño inspirado en el sistema de capas de Clip Studio Paint (estudiado desde sus tablas de
-//! cadenas: 26 modos de fusión, "Clip to Layer Below", "Lock transparent pixels", capas de
-//! referencia y de borrador, color de capa), simplificado para Oniri.
+//! Sistema de capas de Oniri: 28 modos de fusión, "Clip to Layer Below", "Lock transparent pixels",
+//! capas de referencia y de borrador, y color de etiqueta de capa.
 //!
 //! Reglas de rendimiento:
 //! - Solo se recompone el rectángulo sucio (filas en paralelo con rayon).
@@ -58,7 +57,7 @@ pub use onion::{bracket_count, OnionCel, OnionColor, OnionSkin, MAX_ONION};
 use onion::OnionEntry;
 pub(crate) use anim::PendingCel;
 pub use anim::{AnimPrefs, AutoCel, CelLength, CelSpan, FrameRange, HeldFrame, Ranges, StrokeIntent, MAX_FRAME, MIN_START_FRAME};
-pub use anim_move::{resize_target, DropMode, Edge, FrameSel, OPEN};
+pub use anim_move::{resize_target, ClipItem, ClipTrackMeta, DropMode, Edge, FrameClip, FrameSel, PasteFrameOptions, OPEN};
 pub use cel::{Cel, DEFAULT_CEL_BUDGET};
 #[allow(unused_imports)] // API para el diálogo "Nuevo"
 pub use meta::{
@@ -180,7 +179,7 @@ impl BlendMode {
         }
     }
 
-    /// Orden igual al de la lista de Clip Studio (+ Luminosidad y Dividir al final).
+    /// Catálogo ordenado de los 28 modos de fusión raster.
     pub const ALL: [BlendMode; 28] = [
         BlendMode::Normal,
         BlendMode::Darken,
@@ -494,7 +493,7 @@ pub struct Layer {
     /// Capa de papel: color sólido sin superficie de píxeles.
     pub paper: Option<[u8; 3]>,
     /// Capa animada (carpeta de animación): cels con nombre + hoja de exposición
-    /// (frame → cel o vacío), como en Clip Studio / Flash. Si es `false`, una única superficie.
+    /// (frame → cel o vacío). Si es `false`, una única superficie.
     pub animated: bool,
     /// Carpeta (grupo): sin superficie de píxeles; sus hijos son las capas contiguas justo
     /// DEBAJO de ella en `Document::layers` (ver `tree.rs`).
@@ -524,7 +523,7 @@ pub struct Layer {
     pub(crate) next_cel: u32,
     /// Capa de texto editable: los píxeles de `static_surf` se regeneran desde estos datos.
     pub text: Option<TextData>,
-    /// Capa vectorial híbrida estilo CSP: trazos Bézier con pincel real rasterizados en la superficie.
+    /// Capa vectorial híbrida: trazos Bézier con pincel real rasterizados en la superficie.
     pub vector: bool,
     /// Dibujo vectorial si la capa es estática y `vector == true`.
     pub(crate) static_vector: Option<VectorDrawing>,
@@ -991,7 +990,14 @@ impl Canvas for StrokeCanvas<'_> {
     }
 }
 
+/// Siguiente identificador de instancia de documento en este proceso.
+fn next_doc_uid() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 pub struct Document {
+    doc_uid: u64,
     pub width: u32,
     pub height: u32,
     /// De abajo hacia arriba.
@@ -1076,6 +1082,7 @@ pub struct Document {
 impl Document {
     pub fn new(width: u32, height: u32) -> Self {
         let mut doc = Self {
+            doc_uid: next_doc_uid(),
             width,
             height,
             layers: Vec::new(),
@@ -1134,6 +1141,11 @@ impl Document {
         doc.active = 1;
         doc.mark_all_dirty();
         doc
+    }
+
+    /// Identificador único de esta instancia de documento en memoria (no se guarda en archivo).
+    pub fn doc_uid(&self) -> u64 {
+        self.doc_uid
     }
 
     /// Reconstruye un documento a partir de capas cargadas (E/S de proyectos).
@@ -1385,7 +1397,7 @@ impl Document {
 
     /// Recompone el rectángulo sucio en `self.composite` y lo devuelve (para subirlo a GPU).
     ///
-    /// Semántica de carpetas (como CSP / Photoshop): una carpeta oculta oculta todo su contenido;
+    /// Semántica de carpetas: una carpeta oculta oculta todo su contenido;
     /// "Pasar a través" compone los hijos directamente sobre lo de abajo (la opacidad y la
     /// máscara de la carpeta multiplican a los hijos); cualquier otro modo compone los hijos en
     /// un grupo aislado que luego se fusiona con el modo, opacidad y máscara de la carpeta. El
@@ -2695,7 +2707,7 @@ impl Document {
 // Relleno (cubo de pintura)
 // ---------------------------------------------------------------------------
 
-/// Qué capas delimitan el relleno ("Referencia múltiple" en Clip Studio).
+/// Qué capas delimitan el relleno (referencia múltiple).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FillReference {
     /// Solo la capa que se edita.
@@ -2726,7 +2738,7 @@ pub struct FillOptions {
     pub close_gap: i32,
     /// Escalado de área en px (+ expande bajo la línea, − contrae).
     pub area_scaling: i32,
-    /// Excluir capas borrador de la referencia (por defecto en Clip Studio).
+    /// Excluir capas borrador de la referencia.
     pub exclude_draft: bool,
 }
 

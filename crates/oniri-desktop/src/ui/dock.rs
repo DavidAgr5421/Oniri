@@ -314,7 +314,7 @@ impl OniriApp {
         }
     }
 
-    /// Subherramientas del relleno: presets de referencia (como en Clip Studio).
+    /// Subherramientas del relleno: presets de referencia.
     fn fill_subtools(&mut self, ui: &mut Ui) {
         use super::tool_select::FillKind;
         use crate::document::FillReference;
@@ -575,15 +575,15 @@ impl OniriApp {
             s.interval = (ipct / 100.0).max(0.01);
         }
 
-        // (f) Estabilización y retraso de línea estilo Krita.
+        // (f) Estabilización y retraso de línea con zona muerta.
         if widgets::num_slider(ui, "Estabilización", &mut s.stabilization, 0.0..=40.0, "", 1).changed() {
             s.stabilization = (s.stabilization * 2.0).round() / 2.0;
         }
         widgets::check(ui, &mut s.delay_enabled, "Retraso de línea (círculo)")
-            .on_hover_text("Círculo de zona muerta estilo Krita: el trazo espera hasta salir del radio");
+            .on_hover_text("Círculo de zona muerta: el trazo espera hasta salir del radio");
         if s.delay_enabled {
             ui.horizontal(|ui| {
-                // Mini vista previa proporcional del círculo de zona muerta estilo Krita.
+                // Mini vista previa proporcional del círculo de zona muerta.
                 let (dr, _) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::hover());
                 let dp = ui.painter();
                 dp.rect_filled(dr, 4.0, pal::BG_INPUT());
@@ -600,7 +600,7 @@ impl OniriApp {
                 .on_hover_text("Al levantar el lápiz, completa el trazo hasta la posición del cursor");
         }
 
-        // (f2) Inicio y fin (afinado inicial, como "Starting and ending" de Clip Studio).
+        // (f2) Inicio y fin (afinado inicial).
         widgets::section(ui, "Inicio y fin");
         let mut taper_on = s.taper_start > 0.0;
         if widgets::check(ui, &mut taper_on, "Afinar el inicio del trazo").changed() {
@@ -666,7 +666,7 @@ fn cell_colors(active: bool, hovered: bool) -> (Color32, Color32) {
     }
 }
 
-/// Tamaños rápidos estilo CSP: puntos proporcionales + etiqueta de diámetro.
+/// Tamaños rápidos: puntos proporcionales + etiqueta de diámetro.
 fn quick_sizes(ui: &mut Ui, size: &mut f32) {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing = Vec2::new(2.0, 0.0);

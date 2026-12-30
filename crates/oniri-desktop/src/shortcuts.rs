@@ -1,8 +1,8 @@
 //! Atajos de teclado: registro único de acciones, asignaciones editables y su archivo
 //! (`%APPDATA%\Oniri\controls.json`), más conjuntos con nombre (`%APPDATA%\Oniri\atajos\*.json`)
-//! que se guardan, cambian, importan y exportan como en CSP.
+//! que se guardan, cambian, importan y exportan en archivos locales.
 //!
-//! - Cada acción tiene hasta DOS asignaciones (como CSP permite varias). Las de fábrica están en la
+//! - Cada acción tiene hasta DOS asignaciones. Las de fábrica están en la
 //!   tabla `INFO`; el archivo guarda solo lo que el usuario cambió (suele ser < 1 KB).
 //! - `poll` consume las teclas en orden de más a menos específico: `Ctrl+Mayús+S` se resuelve antes
 //!   que `Ctrl+S` (egui admite Mayús/Alt de más en un atajo).
@@ -77,9 +77,13 @@ macro_rules! actions {
 
 actions! {
     New, "file.new", "Nuevo…", File, ["Ctrl+N"], 0;
+    NewWindow, "file.new_window", "Nueva ventana", File, ["Ctrl+Shift+N"], 0;
     Open, "file.open", "Abrir…", File, ["Ctrl+O"], 0;
     Save, "file.save", "Guardar", File, ["Ctrl+S"], 0;
     SaveAs, "file.save_as", "Guardar como…", File, ["Ctrl+Shift+S"], 0;
+    CloseTab, "file.close_tab", "Cerrar pestaña", File, ["Ctrl+W"], 0;
+    NextTab, "file.next_tab", "Pestaña siguiente", File, ["Ctrl+Tab"], 0;
+    PrevTab, "file.prev_tab", "Pestaña anterior", File, ["Ctrl+Shift+Tab"], 0;
 
     Undo, "edit.undo", "Deshacer", Edit, ["Ctrl+Z"], 0;
     Redo, "edit.redo", "Rehacer", Edit, ["Ctrl+Y", "Ctrl+Shift+Z"], 0;
@@ -146,6 +150,10 @@ actions! {
     KeyCel, "anim.key_cel", "Cel nuevo como copia en el cabezal", Anim, ["F6"], 0;
     BlankCel, "anim.blank_cel", "Cel nuevo vacío en el cabezal", Anim, ["F7"], 0;
     UniqueCel, "anim.unique_cel", "Duplicar dibujo (copia independiente)", Anim, [], 0;
+    CopyFrames, "anim.copy_frames", "Copiar grupo de cels / frames", Anim, ["Ctrl+Alt+C"], 0;
+    CutFrames, "anim.cut_frames", "Cortar grupo de cels / frames", Anim, ["Ctrl+Alt+X"], 0;
+    PasteFrames, "anim.paste_frames", "Pegar grupo de cels / frames", Anim, ["Ctrl+Alt+V"], 0;
+    PasteFramesInsert, "anim.paste_frames_insert", "Pegar grupo de cels (insertar)", Anim, ["Ctrl+Shift+Alt+V"], 0;
     AddMotionKey, "anim.motion_key", "Clave de movimiento en el cabezal", Anim, ["F8"], 0;
 }
 

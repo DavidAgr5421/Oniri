@@ -596,16 +596,33 @@ impl Document {
         self.cel_clipboard.is_some()
     }
 
-    /// Pega el portapapeles como un cel nuevo de 1 frame en `frame`.
-    pub fn anim_paste(&mut self, frame: i32) -> Result<(), &'static str> {
-        let clip = self.cel_clipboard.clone().ok_or("El portapapeles de cels está vacío")?;
+    pub fn cel_clipboard(&self) -> Option<&TiledSurface> {
+        self.cel_clipboard.as_ref()
+    }
+
+    /// Pega una superficie cualquiera como un cel nuevo de 1 frame en `frame` (centrada si cambia el tamaño).
+    pub fn anim_paste_surface(&mut self, clip: &TiledSurface, frame: i32) -> Result<(), &'static str> {
+        let (dw, dh) = (self.width, self.height);
+        let surf = if clip.w == dw && clip.h == dh {
+            clip.clone()
+        } else {
+            let ox = ((dw as i64 - clip.w as i64) / 2) as i32;
+            let oy = ((dh as i64 - clip.h as i64) / 2) as i32;
+            super::canvas_ops::translate_surface(clip, dw, dh, ox, oy)
+        };
         self.anim_edit(|l, w, h, added, _| {
             let id = l.create_cel(w, h);
-            l.cels.get_mut(&id).unwrap().set_surf(clip);
+            l.cels.get_mut(&id).unwrap().set_surf(surf);
             l.expose_one(frame, Some(id));
             added.push((id, None));
             Ok(())
         })
+    }
+
+    /// Pega el portapapeles como un cel nuevo de 1 frame en `frame`.
+    pub fn anim_paste(&mut self, frame: i32) -> Result<(), &'static str> {
+        let clip = self.cel_clipboard.clone().ok_or("El portapapeles de cels está vacío")?;
+        self.anim_paste_surface(&clip, frame)
     }
 
     /// Expone un cel existente de la carpeta en `frame` (1 frame).

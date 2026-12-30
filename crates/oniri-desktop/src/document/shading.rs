@@ -1,4 +1,4 @@
-//! Asistente de sombreado estilo Clip Studio Paint y separación de líneas de sombra.
+//! Asistente de sombreado automático y separación de líneas de sombra.
 //!
 //! * `apply_shading_assist`: calcula un mapa de sombras direccional dentro de la silueta de la
 //!   capa activa (opcionalmente usando capas de referencia como obstáculos de línea), genera una
@@ -333,7 +333,7 @@ impl Document {
         layer
     }
 
-    /// Ejecuta el asistente de sombreado estilo CSP sobre la capa activa.
+    /// Ejecuta el asistente de sombreado sobre la capa activa.
     /// Devuelve `(índice_capa_sombra, opción_índice_capa_línea)`.
     pub fn apply_shading_assist(&mut self, cfg: &ShadingConfig) -> Result<(usize, Option<usize>), &'static str> {
         let (w, h) = (self.width, self.height);

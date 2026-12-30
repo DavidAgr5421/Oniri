@@ -1,4 +1,4 @@
-//! Componentes comunes de los paneles de herramienta (estilo CSP / Adobe): secciones con
+//! Componentes comunes de los paneles de herramienta: secciones con
 //! separador, filas "rótulo + control", deslizador numérico en barra con campo y flechas,
 //! casillas cuadradas, botoneras y combos.
 #![allow(dead_code)]
@@ -337,7 +337,7 @@ fn slider_impl(ui: &mut Ui, label: &str, v: &mut f32, range: RangeInclusive<f32>
     .inner
 }
 
-/// Fila CSP: rótulo, barra, valor y flechas.
+/// Fila de deslizador: rótulo, barra, valor y flechas.
 pub(super) fn num_slider(ui: &mut Ui, label: &str, v: &mut f32, range: RangeInclusive<f32>, suffix: &str, decimals: usize) -> Response {
     slider_impl(ui, label, v, range, suffix, decimals, false)
 }

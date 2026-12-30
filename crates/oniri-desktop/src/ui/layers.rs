@@ -299,7 +299,7 @@ impl OniriApp {
                             changed |= ui.selectable_value(&mut l.blend, m, m.name()).changed();
                         }
                     });
-                // Slider de opacidad estilo barra rellena CSP (74 px).
+                // Slider de opacidad de barra rellena (74 px).
                 let (rect, resp) = ui.allocate_exact_size(egui::vec2(74.0, 18.0), egui::Sense::click_and_drag());
                 if resp.dragged() || resp.clicked() {
                     if let Some(pp) = resp.interact_pointer_pos() {
@@ -517,7 +517,7 @@ impl OniriApp {
                     // Indicador lateral izquierdo en la capa activa.
                     p.rect_filled(egui::Rect::from_min_size(row.min, egui::vec2(3.0, row.height())), 0.0, pal::ACTIVE_BORDER());
                 }
-                // Guías de anidación estilo Krita (líneas verticales + conector en L).
+                // Guías de anidación (líneas verticales + conector en L).
                 let depth = doc.depth(i);
                 for d in 0..depth {
                     let x = row.min.x + 36.0 + d as f32 * INDENT;
@@ -655,7 +655,7 @@ impl OniriApp {
                     mask_hot = ui.rect_contains_pointer(mr);
                 }
 
-                // Marca de recorte CSP (barra vertical + flecha descendente).
+                // Marca de recorte (barra vertical + flecha descendente).
                 if l.clip_below {
                     let bx = right_x + 3.0;
                     p.rect_filled(egui::Rect::from_min_size(egui::pos2(bx, thumb.min.y), egui::vec2(3.5, 22.0)), 1.5, pal::CLIP_MARK());
@@ -1311,8 +1311,13 @@ impl OniriApp {
                 Act::CelCopy(i, f) => {
                     if i < self.doc.layers.len() {
                         self.doc.active = i;
-                        if let Err(e) = self.doc.anim_copy(f) {
-                            self.status_msg = e.into();
+                        match self.doc.anim_copy(f) {
+                            Ok(()) => {
+                                self.ui.shared_clip.single_cel = self.doc.cel_clipboard().cloned();
+                            }
+                            Err(e) => {
+                                self.status_msg = e.into();
+                            }
                         }
                     }
                 }

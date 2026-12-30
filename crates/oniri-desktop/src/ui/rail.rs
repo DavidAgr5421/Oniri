@@ -378,7 +378,7 @@ fn rail_button(ui: &mut egui::Ui, icon: ToolIcon, active: bool, enabled: bool, t
         if active {
             p.rect_filled(rect, r, pal::ACTIVE_FILL());
             p.rect_stroke(rect, r, Stroke::new(1.0, pal::ACTIVE_BORDER()), egui::StrokeKind::Inside);
-            // Barra de acento lateral izquierda estilo CSP/Figma.
+            // Barra de acento lateral izquierda.
             let bar = Rect::from_min_size(pos2(rect.left() - 1.0, rect.top() + 4.0), vec2(3.0, rect.height() - 8.0));
             p.rect_filled(bar, CornerRadius::same(2), pal::ACCENT_LAVENDER());
         } else if hovered {

@@ -1,4 +1,4 @@
-//! Modelo vectorial híbrido estilo Clip Studio Paint / Adobe Animate.
+//! Modelo vectorial híbrido de Oniri.
 //!
 //! Los trazos vectoriales guardan curvas Bézier cúbicas con ancho y opacidad por punto de control,
 //! y se rasterizan usando el **motor real de pinceles (`StrokeEngine`)** de Oniri: la línea se ve
@@ -59,7 +59,7 @@ impl VectorPoint {
     }
 }
 
-/// Trazo vectorial con estética de pincel CSP y relleno cerrado opcional estilo Animate.
+/// Trazo vectorial con estética de pincel y relleno cerrado opcional.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct VectorStroke {
     pub id: u64,
@@ -175,12 +175,12 @@ impl VectorDrawing {
     }
 }
 
-/// Modos del borrador vectorial estilo CSP.
+/// Modos del borrador vectorial.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum VectorEraserMode {
     /// Borra solo el tramo tocado por el borrador.
     Touched,
-    /// Borra el tramo desde el toque hasta las intersecciones más cercanas (firma de CSP).
+    /// Borra el tramo desde el toque hasta las intersecciones más cercanas.
     #[default]
     UpToIntersection,
     /// Borra la línea entera al tocarla.
@@ -626,7 +626,7 @@ pub fn try_vector_magnet(drawing: &mut VectorDrawing, stroke: &mut VectorStroke,
 }
 
 // ---------------------------------------------------------------------------
-// Rasterizador estilo CSP (sella pinceles reales sobre la curva aplanada)
+// Rasterizador vectorial (sella pinceles reales sobre la curva aplanada)
 // ---------------------------------------------------------------------------
 
 fn fill_polygon_scanline(surf: &mut TiledSurface, poly: &[[f32; 2]], color: [u8; 4]) {
@@ -741,7 +741,7 @@ pub fn rasterize_vector_drawing(drawing: &VectorDrawing, w: u32, h: u32) -> Tile
 }
 
 // ---------------------------------------------------------------------------
-// Hit-testing y operaciones vectoriales CSP
+// Hit-testing y operaciones vectoriales
 // ---------------------------------------------------------------------------
 
 /// Busca el punto de control más cercano dentro de `radius`: `(stroke_idx, point_idx)`.
@@ -970,7 +970,7 @@ pub fn split_stroke_at(drawing: &mut VectorDrawing, stroke_idx: usize, seg_idx: 
     true
 }
 
-/// Pellizca un trazo vectorial dentro de `radius` con caída coseno suave (como "Pinch" de CSP).
+/// Pellizca un trazo vectorial dentro de `radius` con caída coseno suave.
 pub fn pinch_stroke(stroke: &mut VectorStroke, origin: [f32; 2], delta: [f32; 2], radius: f32, fix_ends: bool) {
     if radius <= 0.1 {
         return;
@@ -1124,7 +1124,7 @@ pub fn apply_width_brush(drawing: &mut VectorDrawing, pos: [f32; 2], radius: f32
 }
 
 // ---------------------------------------------------------------------------
-// Borrador vectorial estilo CSP (Área tocada, Hasta la intersección, Línea entera)
+// Borrador vectorial (Área tocada, Hasta la intersección, Línea entera)
 // ---------------------------------------------------------------------------
 
 /// Intersección exacta entre dos segmentos `(a, b)` y `(c, d)`. Devuelve `(t_ab, t_cd)` en `0..=1`.

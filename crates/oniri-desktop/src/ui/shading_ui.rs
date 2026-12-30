@@ -1,4 +1,4 @@
-//! Ventana del Asistente de Sombreado estilo CSP y Separación de líneas de sombra.
+//! Ventana del Asistente de Sombreado y Separación de líneas de sombra.
 
 use super::prelude::*;
 use super::widgets;
@@ -47,7 +47,7 @@ fn light_compass(ui: &mut egui::Ui, angle_deg: &mut f32) {
     }
     let rad = angle_deg.to_radians();
     let p = ui.painter();
-    // Esfera 3D sombreada estilo CSP: base oscura + brillo desplazado hacia la luz.
+    // Esfera 3D sombreada: base oscura + brillo desplazado hacia la luz.
     p.circle_filled(c, r, Color32::from_rgb(38, 34, 54));
     let lit = pos2(c.x + rad.cos() * r * 0.34, c.y + rad.sin() * r * 0.34);
     p.circle_filled(lit, r * 0.62, pal::ACCENT_LAVENDER().gamma_multiply(0.22));
@@ -67,16 +67,19 @@ impl OniriApp {
             return;
         }
         let mut open = self.ui.shading.open;
+        let max_h = (ctx.screen_rect().height() - 60.0).max(240.0);
         egui::Window::new("Asistente de sombreado")
             .open(&mut open)
             .resizable(false)
             .default_width(310.0)
+            .max_height(max_h)
             .show(ctx, |ui| {
                 let t_idx = if self.ui.shading.tab == ShadingTab::Separate { 1 } else { 0 };
                 if let Some(pick) = widgets::segmented_tabs(ui, &["Sombreado automático", "Separar línea"], t_idx) {
                     self.ui.shading.tab = if pick == 1 { ShadingTab::Separate } else { ShadingTab::Assist };
                 }
                 ui.add_space(6.0);
+                egui::ScrollArea::vertical().max_height((max_h - 60.0).max(160.0)).show(ui, |ui| {
 
                 match self.ui.shading.tab {
                     ShadingTab::Assist => {
@@ -195,6 +198,7 @@ impl OniriApp {
                     ui.add_space(4.0);
                     ui.label(egui::RichText::new(msg).size(11.0).color(pal::ACCENT_LAVENDER()));
                 }
+                });
             });
         self.ui.shading.open = open;
     }

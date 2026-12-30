@@ -1,5 +1,4 @@
-//! Espacios de trabajo: disposiciones con nombre, como en Adobe (Esencial, Clásico…) y en Clip
-//! Studio (Ventana › Espacio de trabajo). Cada uno recuerda los cambios que se le hacen
+//! Espacios de trabajo: disposiciones con nombre (Esencial, Clásico…). Cada uno recuerda los cambios que se le hacen
 //! (`layout`) y conserva la versión guardada (`saved`) a la que vuelve "Restablecer".
 //! Persisten en `%APPDATA%\Oniri\workspaces.json`; se exportan sueltos como `.oniriworkspace`.
 

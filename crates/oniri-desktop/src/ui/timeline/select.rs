@@ -214,6 +214,8 @@ pub(super) struct GridOut {
     pub goto: Option<i32>,
     /// Hubo clic derecho: capa y frame bajo él (`None` si no había pista).
     pub context: Option<Option<(usize, i32)>>,
+    /// Clic derecho en zona vacía (sin pista): frame bajo el puntero.
+    pub empty_context: Option<Option<i32>>,
 }
 
 impl OniriApp {
@@ -232,8 +234,10 @@ impl OniriApp {
         }
         if gr.secondary_clicked() {
             out.context = Some(None);
+            out.empty_context = Some(None);
             if let Some(pos) = gr.interact_pointer_pos() {
-                out.goto = Some(g.frame_at(pos.x));
+                let f = g.frame_at(pos.x);
+                out.goto = Some(f);
                 if let Some(h) = hit_test(&self.doc, g, pos) {
                     out.select = Some(h.idx);
                     out.context = Some(Some((h.idx, h.frame)));
@@ -241,6 +245,8 @@ impl OniriApp {
                         let (a, b) = h.interval();
                         tl.select_only(h.layer, a, b);
                     }
+                } else {
+                    out.empty_context = Some(Some(f));
                 }
             }
             return out;

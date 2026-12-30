@@ -159,7 +159,7 @@ impl OniriApp {
         }
     }
 
-    /// Selector de la barra de menús, como el de las aplicaciones de Adobe.
+    /// Selector de la barra de menús.
     pub(super) fn workspace_switcher(&mut self, ui: &mut egui::Ui) {
         let current = self.ui.panels.ws.current();
         let mark = if current.modified() { " •" } else { "" };
@@ -168,8 +168,56 @@ impl OniriApp {
         ui.menu_button(text, |ui| self.menu_workspaces(ui)).response.on_hover_text("Espacio de trabajo");
     }
 
-    /// Menú Ventana: paneles, barras, bloqueo y espacios de trabajo.
+    /// Menú Ventana: lienzos/pestañas, paneles, barras, bloqueo y espacios de trabajo.
     pub(super) fn menu_window(&mut self, ui: &mut egui::Ui) {
+        ui.menu_button("Lienzo", |ui| {
+            let active_id = self.active_doc_id();
+            let count = self.tab_count();
+            if ui.button("Nueva ventana de vista").clicked() {
+                self.open_detached_window(active_id, true);
+                ui.close_menu();
+            }
+            if ui.button("Desacoplar pestaña en ventana").clicked() {
+                self.open_detached_window(active_id, false);
+                ui.close_menu();
+            }
+            ui.separator();
+            let cur_layout = self.ui.tabs.layout;
+            for layout in [
+                super::tabs::CanvasLayout::Tabs,
+                super::tabs::CanvasLayout::TileHorizontal,
+                super::tabs::CanvasLayout::TileVertical,
+            ] {
+                let enabled = layout == super::tabs::CanvasLayout::Tabs || count >= 2;
+                if ui.add_enabled(enabled, egui::RadioButton::new(cur_layout == layout, layout.label())).clicked() {
+                    self.set_canvas_layout(layout);
+                    ui.close_menu();
+                }
+            }
+            ui.separator();
+            let next_sc = self.sc(crate::shortcuts::Action::NextTab);
+            if ui.add_enabled(count >= 2, egui::Button::new("Pestaña siguiente").shortcut_text(next_sc)).clicked() {
+                self.cycle_tab(1);
+                ui.close_menu();
+            }
+            let prev_sc = self.sc(crate::shortcuts::Action::PrevTab);
+            if ui.add_enabled(count >= 2, egui::Button::new("Pestaña anterior").shortcut_text(prev_sc)).clicked() {
+                self.cycle_tab(-1);
+                ui.close_menu();
+            }
+            ui.separator();
+            let active_idx = self.active_tab_index();
+            let titles: Vec<(usize, String, bool)> = (0..count)
+                .map(|i| (i, self.tab_title(i), self.tab_is_dirty(i)))
+                .collect();
+            for (i, title, dirty) in titles {
+                let lbl = if dirty { format!("• {title}") } else { title };
+                if ui.selectable_label(i == active_idx, lbl).clicked() {
+                    self.switch_tab(i);
+                    ui.close_menu();
+                }
+            }
+        });
         ui.menu_button("Espacio de trabajo", |ui| self.menu_workspaces(ui));
         ui.separator();
         for p in PanelKind::ALL {
@@ -202,7 +250,7 @@ impl OniriApp {
         }
     }
 
-    /// Tab (como CSP): oculta todos los paneles; otra vez los devuelve.
+    /// Tab: oculta todos los paneles; otra vez los devuelve.
     pub(crate) fn toggle_all_panels(&mut self) {
         self.ui.panels.hidden = !self.ui.panels.hidden;
     }

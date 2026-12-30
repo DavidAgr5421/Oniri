@@ -6,8 +6,9 @@
 
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
+pub mod cels;
 #[cfg(windows)]
 mod win;
 #[cfg(windows)]
@@ -19,7 +20,17 @@ mod linux;
 pub(super) const MAX_FILE_BYTES: u64 = 256 << 20;
 const IMAGE_EXTS: [&str; 4] = ["png", "jpg", "jpeg", "gif"];
 
+/// Orden de portapapeles de grupo de cels capturada por el gancho de teclas.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrameClipKey {
+    Copy,
+    Cut,
+    Paste,
+    PasteInsert,
+}
+
 static PASTE_KEY: AtomicBool = AtomicBool::new(false);
+static FRAME_CLIP_KEY: AtomicU8 = AtomicU8::new(0);
 
 /// Recuerda que se pulsó Ctrl+V / Mayús+Insert; la consume `edit_shortcuts`.
 #[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
@@ -30,6 +41,45 @@ pub fn request_paste() {
 /// Devuelve si había una petición de pegado pendiente y la limpia.
 pub fn take_paste_request() -> bool {
     PASTE_KEY.swap(false, Ordering::Relaxed)
+}
+
+/// Recuerda que se pulsó Ctrl+Alt+C/X/V o Ctrl+Shift+Alt+V; la consume `edit_shortcuts`.
+pub fn request_frame_clip(k: FrameClipKey) {
+    let v = match k {
+        FrameClipKey::Copy => 1,
+        FrameClipKey::Cut => 2,
+        FrameClipKey::Paste => 3,
+        FrameClipKey::PasteInsert => 4,
+    };
+    FRAME_CLIP_KEY.store(v, Ordering::Relaxed);
+}
+
+/// Devuelve la orden de grupo de cels pendiente y la limpia.
+pub fn take_frame_clip_request() -> Option<FrameClipKey> {
+    match FRAME_CLIP_KEY.swap(0, Ordering::Relaxed) {
+        1 => Some(FrameClipKey::Copy),
+        2 => Some(FrameClipKey::Cut),
+        3 => Some(FrameClipKey::Paste),
+        4 => Some(FrameClipKey::PasteInsert),
+        _ => None,
+    }
+}
+
+/// ¿Es esta pulsación (no repetida) un atajo de portapapeles de grupo de cels?
+pub fn frame_clip_chord(vk: u32, ctrl: bool, shift: bool, alt: bool) -> Option<FrameClipKey> {
+    const VK_C: u32 = 0x43;
+    const VK_X: u32 = 0x58;
+    const VK_V: u32 = 0x56;
+    if !ctrl || !alt {
+        return None;
+    }
+    match (vk, shift) {
+        (VK_C, false) => Some(FrameClipKey::Copy),
+        (VK_X, false) => Some(FrameClipKey::Cut),
+        (VK_V, false) => Some(FrameClipKey::Paste),
+        (VK_V, true) => Some(FrameClipKey::PasteInsert),
+        _ => None,
+    }
 }
 
 /// ¿Es esta pulsación (no repetida) un atajo de pegado? `vk` es el código de tecla virtual de
@@ -214,6 +264,22 @@ mod tests {
         request_paste();
         assert!(take_paste_request());
         assert!(!take_paste_request());
+    }
+
+    #[test]
+    fn frame_clip_chords_stay_distinct_from_image_paste() {
+        assert_eq!(frame_clip_chord(0x43, true, false, true), Some(FrameClipKey::Copy));
+        assert_eq!(frame_clip_chord(0x58, true, false, true), Some(FrameClipKey::Cut));
+        assert_eq!(frame_clip_chord(0x56, true, false, true), Some(FrameClipKey::Paste));
+        assert_eq!(frame_clip_chord(0x56, true, true, true), Some(FrameClipKey::PasteInsert));
+        assert_eq!(frame_clip_chord(0x56, true, false, false), None);
+        assert!(is_paste_chord(0x56, true, false, false));
+        assert!(!is_paste_chord(0x56, true, false, true));
+        assert_eq!(frame_clip_chord(0x43, true, false, false), None);
+        assert_eq!(frame_clip_chord(0x43, true, true, true), None);
+        request_frame_clip(FrameClipKey::Paste);
+        assert_eq!(take_frame_clip_request(), Some(FrameClipKey::Paste));
+        assert_eq!(take_frame_clip_request(), None);
     }
 
     #[test]

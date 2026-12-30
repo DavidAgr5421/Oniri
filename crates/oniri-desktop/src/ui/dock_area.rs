@@ -1,5 +1,5 @@
 //! Paneles acoplables: columnas laterales, franja inferior y ventanas flotantes con pestañas que
-//! se arrastran para recolocarlas (como las paletas de Clip Studio y los paneles de Adobe).
+//! se arrastran para recolocarlas.
 //! El modelo está en `crate::workspace`; aquí se pinta y se traducen los gestos.
 
 use super::prelude::*;

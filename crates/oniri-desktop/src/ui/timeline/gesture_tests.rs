@@ -412,7 +412,8 @@ fn ctrl_v_over_the_timeline_yields_to_a_newer_system_clipboard() {
     assert!(!paste(&mut r), "el portapapeles del sistema es más reciente");
     r.a.ui.timeline.probe = || Some(ClipMark::Seq(1));
     r.a.doc.add_layer(false);
-    assert!(!paste(&mut r), "la capa activa no es de animación");
+    assert!(paste(&mut r), "pegar sobre capa no animada debe crear la pista de destino");
+    assert_eq!(r.a.doc.anim_tracks().len(), 2);
 }
 
 #[test]
@@ -707,4 +708,176 @@ fn delete_key_clears_raster_and_vector_cels() {
     assert_eq!(r.a.doc.active_vector_drawing().unwrap().strokes.len(), 1);
     r.key(Key::Backspace, NONE);
     assert!(r.a.doc.active_vector_drawing().unwrap().strokes.is_empty());
+}
+
+#[test]
+fn cel_group_and_drawing_clipboards_are_independent_across_tabs() {
+    use crate::document::ResampleMode;
+    use crate::tiles::Canvas;
+    let mut r = Rig::new(2);
+    r.cels(0, &[(1, 3)]);
+    r.cels(1, &[(2, 2)]);
+    // Pintar un píxel rojo en la pista 0, frame 1.
+    let top = r.a.doc.anim_tracks()[0];
+    r.a.doc.active = top;
+    r.a.set_frame(1);
+    r.a.doc.begin_stroke().unwrap();
+    r.a.doc.stroke_canvas().unwrap().for_each_chunk_mut([10, 10, 14, 14], true, &mut |b, st, ox, oy, a| {
+        for yy in a[1]..a[3] {
+            for xx in a[0]..a[2] {
+                let i = ((yy - oy) as usize * st + (xx - ox) as usize) * 4;
+                b[i..i + 4].copy_from_slice(&[220, 20, 40, 255]);
+            }
+        }
+    });
+    r.a.doc.end_stroke();
+
+    // 1. Copiar el DIBUJO del cel actual.
+    r.a.doc.copy_selection().unwrap();
+    r.a.ui.shared_clip.drawing = r.a.doc.clipboard_image().cloned();
+    r.a.ui.shared_clip.drawing_mark = crate::clipboard::quick_mark();
+
+    // 2. Copiar un GRUPO DE CELS (2 pistas) con la acción global Ctrl+Alt+C.
+    let mut s = FrameSel::single(r.a.doc.layers[r.a.doc.anim_tracks()[0]].id, 1, 4);
+    s.add(r.a.doc.layers[r.a.doc.anim_tracks()[1]].id, 2, 4);
+    r.a.ui.timeline.sel = s;
+    r.a.ui.timeline.sel_range = true;
+    r.a.run_key_action(crate::shortcuts::Action::CopyFrames);
+    assert!(r.a.ui.shared_clip.frames.is_some());
+    assert!(r.a.ui.shared_clip.drawing.is_some(), "copiar grupo de cels no debe borrar el dibujo copiado");
+
+    // 3. Abrir una segunda pestaña con un solo track y tamaño distinto.
+    let tab2 = Document::new(96, 96);
+    r.a.open_document_in_tab(tab2, 24, FrameRange::new(1, 24), None, Some("Tab2".into()));
+    r.a.set_frame(5);
+    assert_eq!(r.a.doc.anim_tracks().len(), 1);
+
+    // 4. Pegar el grupo de cels en Tab 2: debe crear la pista faltante y conservar los tramos.
+    r.a.run_key_action(crate::shortcuts::Action::PasteFrames);
+    assert_eq!(r.a.doc.anim_tracks().len(), 2);
+    let t0 = r.a.doc.anim_tracks()[0];
+    let t1 = r.a.doc.anim_tracks()[1];
+    assert_eq!(r.a.doc.layers[t0].spans_in(1, 24).iter().map(|s| (s.start, s.end)).collect::<Vec<_>>(), vec![(5, 8)]);
+    assert_eq!(r.a.doc.layers[t1].spans_in(1, 24).iter().map(|s| (s.start, s.end)).collect::<Vec<_>>(), vec![(6, 8)]);
+
+    // 5. El dibujo copiado antes sigue intacto y se puede pegar en otro cel.
+    r.a.doc.active = t0;
+    r.a.set_frame(12);
+    let shared_draw = r.a.ui.shared_clip.drawing.clone().unwrap();
+    r.a.doc.set_clipboard_image(shared_draw.rgba, shared_draw.w, shared_draw.h);
+    r.a.doc.paste_into_new_cel().unwrap();
+    r.a.doc.commit_transform(crate::document::XForm::default(), ResampleMode::Nearest);
+    assert_eq!(r.a.doc.layers[t0].surface_cow(12).unwrap().pixel(48, 48), [220, 20, 40, 255]);
+}
+
+#[test]
+fn cross_window_cel_group_paste_via_disk_clipboard() {
+    let path = std::env::temp_dir().join(format!("oniri_cross_win_{}.bin", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+
+    let mut r1 = Rig::new(2);
+    r1.a.init_shared_clipboard(path.clone());
+    r1.cels(0, &[(1, 2)]);
+    r1.cels(1, &[(3, 2)]);
+    let c0 = r1.a.doc.layers[r1.a.doc.anim_tracks()[0]].cel_at(1).unwrap();
+    r1.a.doc.anim_rename_cel(c0, "Walk_1".into());
+    let mut s = FrameSel::single(r1.a.doc.layers[r1.a.doc.anim_tracks()[0]].id, 1, 3);
+    s.add(r1.a.doc.layers[r1.a.doc.anim_tracks()[1]].id, 3, 5);
+    r1.a.ui.timeline.sel = s;
+    r1.a.ui.timeline.sel_range = true;
+    r1.a.run_key_action(crate::shortcuts::Action::CopyFrames);
+
+    // Segunda instancia independiente apuntando al mismo archivo en disco.
+    let mut r2 = Rig::new(1);
+    r2.a.init_shared_clipboard(path.clone());
+    r2.a.set_frame(7);
+    r2.a.run_key_action(crate::shortcuts::Action::PasteFrames);
+    let _ = std::fs::remove_file(&path);
+
+    assert_eq!(r2.a.doc.anim_tracks().len(), 2);
+    let t0 = r2.a.doc.anim_tracks()[0];
+    let t1 = r2.a.doc.anim_tracks()[1];
+    let pasted_id = r2.a.doc.layers[t0].cel_at(7).unwrap();
+    assert_eq!(r2.a.doc.layers[t0].cel(pasted_id).unwrap().name, "Walk_1");
+    assert_eq!(r2.a.doc.layers[t1].spans_in(1, 24).iter().map(|s| (s.start, s.end)).collect::<Vec<_>>(), vec![(9, 11)]);
+}
+
+#[test]
+fn ctrl_alt_v_does_not_trigger_canvas_drawing_paste() {
+    let mut r = Rig::new(1);
+    r.cels(0, &[(1, 2)]);
+    r.a.doc.set_clipboard_image(vec![255u8; 4 * 4 * 4], 4, 4);
+    let ctrl_alt = Modifiers { alt: true, ctrl: true, shift: false, mac_cmd: false, command: true };
+    let p = r.at(0, 1);
+    r.click(p, NONE);
+    r.key(Key::C, ctrl_alt);
+    assert!(r.a.ui.shared_clip.frames.is_some());
+    assert!(!r.a.doc.is_transforming());
+
+    r.a.set_frame(6);
+    r.key(Key::V, ctrl_alt);
+    assert!(!r.a.doc.is_transforming(), "Ctrl+Alt+V no debe pegar imagen en el lienzo");
+    assert_eq!(r.spans(0), vec![(1, 3), (6, 8)]);
+}
+
+#[test]
+fn ctrl_v_pastes_cel_group_into_other_file_with_no_animated_tracks() {
+    let mut r = Rig::new(2);
+    r.cels(0, &[(1, 3)]);
+    r.cels(1, &[(2, 2)]);
+    let mut s = FrameSel::single(r.a.doc.layers[r.a.doc.anim_tracks()[0]].id, 1, 4);
+    s.add(r.a.doc.layers[r.a.doc.anim_tracks()[1]].id, 2, 4);
+    r.a.ui.timeline.sel = s;
+    r.a.ui.timeline.sel_range = true;
+    r.a.run_key_action(crate::shortcuts::Action::CopyFrames);
+
+    // Segundo archivo sin ninguna pista animada (solo Papel + capa raster estática).
+    let mut tab2 = Document::new(128, 128);
+    tab2.layers[1].animated = false;
+    r.a.open_document_in_tab(tab2, 24, FrameRange::new(1, 24), None, Some("SinPistas".into()));
+    assert!(r.a.doc.anim_tracks().is_empty());
+    r.a.set_frame(4);
+    r.a.ui.timeline.hover_pass = Some(r.ctx.cumulative_pass_nr());
+    let ctx = r.ctx.clone();
+    assert!(r.a.timeline_clipboard(&ctx, false, false, true));
+    assert_eq!(r.a.doc.anim_tracks().len(), 2);
+    let t0 = r.a.doc.anim_tracks()[0];
+    let t1 = r.a.doc.anim_tracks()[1];
+    assert_eq!(r.a.doc.layers[t0].spans_in(1, 24).iter().map(|s| (s.start, s.end)).collect::<Vec<_>>(), vec![(4, 7)]);
+    assert_eq!(r.a.doc.layers[t1].spans_in(1, 24).iter().map(|s| (s.start, s.end)).collect::<Vec<_>>(), vec![(5, 7)]);
+
+    // Tercer archivo sin pistas animadas y sin imagen copiada: `edit_paste` (Ctrl+V) recurre al grupo de cels.
+    let mut tab3 = Document::new(128, 128);
+    tab3.layers[1].animated = false;
+    r.a.open_document_in_tab(tab3, 24, FrameRange::new(1, 24), None, Some("Fallback".into()));
+    assert!(r.a.doc.anim_tracks().is_empty());
+    r.a.ui.shared_clip.drawing = None;
+    r.a.ui.shared_clip.drawing_mark = crate::clipboard::quick_mark();
+    r.a.set_frame(2);
+    r.a.edit_paste();
+    assert_eq!(r.a.doc.anim_tracks().len(), 2);
+    assert!(!r.a.doc.is_transforming());
+}
+
+#[test]
+fn win_frame_clip_hook_pastes_across_files_without_double_fire() {
+    let mut r = Rig::new(1);
+    r.cels(0, &[(1, 2)]);
+    let p = r.at(0, 1);
+    r.click(p, NONE);
+    r.a.run_key_action(crate::shortcuts::Action::CopyFrames);
+
+    let tab2 = Document::new(128, 128);
+    r.a.open_document_in_tab(tab2, 24, FrameRange::new(1, 24), None, Some("Tab2".into()));
+    r.a.doc.set_clipboard_image(vec![255u8; 4 * 4 * 4], 4, 4);
+    r.a.set_frame(6);
+
+    let ctrl_alt = Modifiers { alt: true, ctrl: true, shift: false, mac_cmd: false, command: true };
+    crate::clipboard::request_frame_clip(crate::clipboard::FrameClipKey::Paste);
+    r.key(Key::V, ctrl_alt);
+
+    assert!(!r.a.doc.is_transforming(), "Ctrl+Alt+V no debe pegar imagen en el lienzo");
+    assert_eq!(r.a.doc.anim_tracks().len(), 1, "no debe pegar dos veces ni crear pistas duplicadas");
+    let t0 = r.a.doc.anim_tracks()[0];
+    assert_eq!(r.a.doc.layers[t0].spans_in(1, 24).iter().map(|s| (s.start, s.end)).collect::<Vec<_>>(), vec![(6, 8)]);
 }

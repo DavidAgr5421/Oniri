@@ -25,11 +25,16 @@ use std::path::Path;
 
 #[cfg(windows)]
 mod win;
+#[cfg(windows)]
+mod wintab;
 #[cfg(target_os = "linux")]
 mod wayland;
 
 /// Capacidad fija del búfer de muestras (más de 2 s de un lápiz a 240 Hz).
 pub const CAPACITY: usize = 512;
+/// Identificador reservado para muestras provenientes del controlador Wintab.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub const WINTAB_POINTER_ID: u64 = u64::MAX - 1;
 /// Inclinación (0..1) por debajo de la cual la dirección no es fiable (≈ 2.7°).
 pub const TILT_MIN: f32 = 0.03;
 /// Máximo de puntos aceptados en la curva leída de disco.
@@ -146,6 +151,11 @@ fn push(e: PenEntry) {
     });
 }
 
+#[cfg(test)]
+pub(crate) fn push_test_entry(e: PenEntry) {
+    push(e);
+}
+
 /// Instala la captura del lápiz (fuera de Windows no hace nada).
 pub fn install(options: &mut eframe::NativeOptions) {
     #[cfg(windows)]
@@ -154,18 +164,104 @@ pub fn install(options: &mut eframe::NativeOptions) {
     let _ = options;
 }
 
-/// Arranca el lector nativo de tableta una vez creada la ventana (Wayland `zwp_tablet_v2` en Linux).
+/// Backend preferido para lectura de tableta en Windows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[repr(u8)]
+pub enum TabletApi {
+    #[default]
+    Auto = 0,
+    WindowsInk = 1,
+    Wintab = 2,
+}
+
+impl TabletApi {
+    pub fn label(self) -> &'static str {
+        match self {
+            TabletApi::Auto => "Automático (Windows Ink / Wintab)",
+            TabletApi::WindowsInk => "Windows Ink (WM_POINTER)",
+            TabletApi::Wintab => "Wintab (wintab32.dll)",
+        }
+    }
+}
+
+/// Fuente activa de muestras de lápiz reportada en diagnósticos.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PenSource {
+    #[default]
+    None,
+    WindowsInk,
+    Wintab,
+    Wayland,
+}
+
+impl PenSource {
+    pub fn short_label(self) -> &'static str {
+        match self {
+            PenSource::None => "Sin detectar",
+            PenSource::WindowsInk => "Windows Ink",
+            PenSource::Wintab => "Wintab",
+            PenSource::Wayland => "Wayland",
+        }
+    }
+}
+
+/// Estado técnico del subsistema de tableta (mostrado en "Lápiz y tableta" y reportes de error).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TabletDiagnostics {
+    pub api: TabletApi,
+    pub active_source: PenSource,
+    pub wintab_dll_found: bool,
+    pub wintab_context_open: bool,
+    pub device_name: Option<String>,
+    pub pressure_levels: u32,
+    pub winink_packets: u64,
+    pub wintab_packets: u64,
+}
+
+/// Arranca el lector nativo de tableta una vez creada la ventana (Windows Wintab o Wayland tablet-v2).
 pub fn start(cc: &eframe::CreationContext) {
+    #[cfg(windows)]
+    win::start(cc);
     #[cfg(target_os = "linux")]
     wayland::start(cc);
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     let _ = cc;
 }
 
 /// Detiene el lector nativo de tableta antes de cerrar la ventana.
 pub fn shutdown() {
+    #[cfg(windows)]
+    win::shutdown();
     #[cfg(target_os = "linux")]
     wayland::shutdown();
+}
+
+/// Aplica en caliente los ajustes de backend de tableta sin reiniciar.
+pub fn apply_settings(settings: &PenSettings) {
+    #[cfg(windows)]
+    win::apply_mode(settings.tablet_api);
+    #[cfg(not(windows))]
+    let _ = settings;
+}
+
+/// Diagnóstico actual del controlador de tableta.
+pub fn diagnostics() -> TabletDiagnostics {
+    #[cfg(windows)]
+    {
+        win::diagnostics()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        TabletDiagnostics {
+            active_source: PenSource::Wayland,
+            ..Default::default()
+        }
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        TabletDiagnostics::default()
+    }
 }
 
 /// Inyecta las muestras nativas del lápiz en `egui::RawInput` antes de procesar el frame.
@@ -203,6 +299,13 @@ pub fn sample_for(entries: &[PenEntry], id: u64, k: usize, n: usize) -> Option<P
     of_id().nth(i).map(|e| e.sample)
 }
 
+/// Muestra para eventos de puntero acoplados a ratón (p. ej. Wintab `CXO_SYSTEM` o drivers que
+/// separan `WM_POINTER*` y `WM_LBUTTONDOWN` en frames distintos).
+pub fn sample_for_mouse(entries: &[PenEntry], k: usize, n: usize) -> Option<PenSample> {
+    let i = matched_index(k, n, entries.len())?;
+    entries.get(i).map(|e| e.sample)
+}
+
 /// Ajustes globales del lápiz (`%APPDATA%\Oniri\pen.json`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -213,11 +316,13 @@ pub struct PenSettings {
     pub use_tilt: bool,
     /// El extremo borrador del lápiz borra.
     pub eraser_end: bool,
+    /// Backend preferido en Windows (`Auto` usa Windows Ink y cae automáticamente a Wintab).
+    pub tablet_api: TabletApi,
 }
 
 impl Default for PenSettings {
     fn default() -> Self {
-        Self { curve: Curve::linear(), use_tilt: true, eraser_end: true }
+        Self { curve: Curve::linear(), use_tilt: true, eraser_end: true, tablet_api: TabletApi::Auto }
     }
 }
 
@@ -392,7 +497,7 @@ mod tests {
         let s = PenSettings::from_json("{\"eraser_end\": false, \"curve\": {\"pts\": []}}");
         assert_eq!(s, PenSettings { eraser_end: false, ..Default::default() });
         // Ida y vuelta, por debajo de 1 KB.
-        let s = PenSettings { curve: Curve::gamma(2.0), use_tilt: false, eraser_end: false };
+        let s = PenSettings { curve: Curve::gamma(2.0), use_tilt: false, eraser_end: false, tablet_api: TabletApi::Wintab };
         let text = serde_json::to_string(&s).unwrap();
         assert!(text.len() < 1024);
         assert_eq!(PenSettings::from_json(&text), s);

@@ -1,4 +1,4 @@
-//! Selección en dos herramientas, como en Clip Studio: Área de selección (M: rectángulo, elipse,
+//! Selección en dos herramientas: Área de selección (M: rectángulo, elipse,
 //! lazo, polilínea, pincel) y Selección automática (W: varita según la imagen de referencia).
 #![allow(unused_imports, unused_variables)]
 use super::rail::{Glyph, ToolIcon};

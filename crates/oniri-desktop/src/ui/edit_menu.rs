@@ -1,4 +1,4 @@
-//! Fase 1 de comandos de CSP: portapapeles (interno + del sistema), rellenar/borrar selección,
+//! Comandos de edición: portapapeles (interno + del sistema), rellenar/borrar selección,
 //! conversiones de color, voltear/rotar capa, orden de capas, menús Ver y Ventana.
 use super::prelude::*;
 use crate::shortcuts::Action;
@@ -21,12 +21,28 @@ pub(crate) enum PasteTarget {
     NewCel,
 }
 
+/// Portapapeles compartido entre todas las pestañas y ventanas de Oniri.
+/// Vive en `UiState` (fuera de `DocTabSnapshot`) y mantiene **separados** el portapapeles de
+/// dibujo/cel único del portapapeles de grupo de cels (`frames`).
 #[derive(Default)]
-pub(crate) struct EditMenuUi {
-    /// Estado del portapapeles del sistema tras la última copia de Oniri (o la última imagen
-    /// importada de él). Si coincide con el actual, la copia interna es la más reciente.
-    copy_mark: Option<ClipMark>,
+pub(crate) struct SharedClipboard {
+    pub frames: Option<std::sync::Arc<crate::document::FrameClip>>,
+    /// Marca del portapapeles del sistema al copiar `frames` en este proceso.
+    pub frames_mark: Option<ClipMark>,
+    /// Último `clip_id` observado en `disk_path` (para detectar copias desde otra ventana).
+    pub last_disk_id: Option<u64>,
+    /// Copia compartida del dibujo/selección entre pestañas (nunca pisada por `frames`).
+    pub drawing: Option<crate::document::Floating>,
+    /// Marca del portapapeles del sistema tras la última copia o importación de dibujo.
+    pub drawing_mark: Option<ClipMark>,
+    /// Copia compartida de cel único (`Copiar cel` / `Pegar cel`) entre pestañas.
+    pub single_cel: Option<crate::tiles::TiledSurface>,
+    /// Ruta del archivo binario compartido entre procesos (`None` en pruebas unitarias).
+    pub disk_path: Option<std::path::PathBuf>,
 }
+
+#[derive(Default)]
+pub(crate) struct EditMenuUi {}
 
 impl OniriApp {
     fn draw_rgb(&self) -> [u8; 3] {
@@ -52,10 +68,11 @@ impl OniriApp {
         let mut msg = if cut { "Cortado" } else { "Copiado" }.to_string();
         if r.is_ok() {
             if let Some(f) = self.doc.clipboard_image() {
+                self.ui.shared_clip.drawing = Some(f.clone());
                 let written = clipboard::write_system_image(f.w, f.h, &f.rgba);
                 // Si no se pudo escribir, el portapapeles del sistema sigue siendo el de antes: su
                 // marca actual basta para que Ctrl+V use la copia interna.
-                self.ui.edit.copy_mark = if written { Some(clipboard::mark(&f.rgba)) } else { clipboard::quick_mark() };
+                self.ui.shared_clip.drawing_mark = if written { Some(clipboard::mark(&f.rgba)) } else { clipboard::quick_mark() };
                 if !written {
                     msg.push_str(" (no se pudo copiar al portapapeles del sistema; Ctrl+V pega la copia interna)");
                 }
@@ -68,15 +85,16 @@ impl OniriApp {
     /// (bitmap o primer archivo de imagen copiado en el Explorador) al portapapeles interno.
     /// Sin imagen utilizable no hace nada y se pega la copia interna.
     fn import_system_clipboard(&mut self) -> Result<(), String> {
-        if clipboard::unchanged_since(self.ui.edit.copy_mark) {
+        if clipboard::unchanged_since(self.ui.shared_clip.drawing_mark) {
             return Ok(());
         }
         let image = clipboard::read_system_image()?;
         if let Some(px) = image {
             let mark = clipboard::mark(&px.rgba);
-            if Some(mark) != self.ui.edit.copy_mark {
+            if Some(mark) != self.ui.shared_clip.drawing_mark {
                 self.doc.set_clipboard_image(px.rgba, px.w, px.h);
-                self.ui.edit.copy_mark = Some(mark);
+                self.ui.shared_clip.drawing = self.doc.clipboard_image().cloned();
+                self.ui.shared_clip.drawing_mark = Some(mark);
             }
         }
         Ok(())
@@ -138,6 +156,15 @@ impl OniriApp {
             return;
         }
         if self.doc.clipboard_image().is_none() {
+            if let Some(shared) = self.ui.shared_clip.drawing.clone() {
+                self.doc.set_clipboard_image(shared.rgba, shared.w, shared.h);
+            }
+        }
+        if self.doc.clipboard_image().is_none() {
+            if target == PasteTarget::Auto && self.has_any_frame_clipboard() {
+                self.frame_command(crate::ui::timeline::FrameCmd::Paste);
+                return;
+            }
             self.status_msg = "No hay ninguna imagen copiada en Oniri ni en el portapapeles del sistema".into();
             return;
         }
@@ -171,21 +198,51 @@ impl OniriApp {
     /// mensajes (`clipboard`). La petición se consume siempre; si no se aplica aquí, se descarta.
     pub(crate) fn edit_shortcuts(&mut self, ctx: &egui::Context) {
         let key_paste = clipboard::take_paste_request();
+        let mut frame_req = clipboard::take_frame_clip_request();
         if self.doc.is_transforming() || ctx.wants_keyboard_input() {
             return;
         }
         let (mut copy, mut cut, mut paste) = (false, false, key_paste);
         ctx.input(|i| {
+            let no_alt = !i.modifiers.alt;
             for e in &i.events {
                 match e {
-                    egui::Event::Copy => copy = true,
-                    egui::Event::Cut => cut = true,
-                    egui::Event::Paste(_) => paste = true,
-                    egui::Event::Key { key: egui::Key::V, pressed: true, modifiers, .. } if modifiers.command => paste = true,
+                    egui::Event::Copy if no_alt => copy = true,
+                    egui::Event::Cut if no_alt => cut = true,
+                    egui::Event::Paste(_) if no_alt => paste = true,
+                    egui::Event::Copy if frame_req.is_none() => frame_req = Some(clipboard::FrameClipKey::Copy),
+                    egui::Event::Cut if frame_req.is_none() => frame_req = Some(clipboard::FrameClipKey::Cut),
+                    egui::Event::Paste(_) if frame_req.is_none() => {
+                        frame_req = Some(if i.modifiers.shift {
+                            clipboard::FrameClipKey::PasteInsert
+                        } else {
+                            clipboard::FrameClipKey::Paste
+                        });
+                    }
+                    egui::Event::Key { key: egui::Key::V, pressed: true, modifiers, .. }
+                        if modifiers.command && !modifiers.alt && !modifiers.shift =>
+                    {
+                        paste = true;
+                    }
                     _ => {}
                 }
             }
         });
+        if let Some(req) = frame_req {
+            use clipboard::FrameClipKey as K;
+            use crate::ui::timeline::FrameCmd as C;
+            let (mods, key, cmd) = match req {
+                K::Copy => (egui::Modifiers::COMMAND | egui::Modifiers::ALT, egui::Key::C, C::Copy),
+                K::Cut => (egui::Modifiers::COMMAND | egui::Modifiers::ALT, egui::Key::X, C::Cut),
+                K::Paste => (egui::Modifiers::COMMAND | egui::Modifiers::ALT, egui::Key::V, C::Paste),
+                K::PasteInsert => (egui::Modifiers::COMMAND | egui::Modifiers::ALT | egui::Modifiers::SHIFT, egui::Key::V, C::PasteInsert),
+            };
+            ctx.input_mut(|i| {
+                let _ = i.consume_key(mods, key);
+            });
+            self.frame_command(cmd);
+            return;
+        }
         if (copy || cut || paste) && self.timeline_clipboard(ctx, copy, cut, paste) {
             return;
         }
@@ -226,6 +283,11 @@ impl OniriApp {
         }
         if menu_item(ui, "Pegar como capa nueva", "", true).clicked() {
             self.edit_paste_as_layer();
+            ui.close_menu();
+        }
+        let paste_frames_sc = self.sc(Action::PasteFrames);
+        if menu_item(ui, "Pegar grupo de cels", &paste_frames_sc, self.has_any_frame_clipboard()).clicked() {
+            self.frame_command(crate::ui::timeline::FrameCmd::Paste);
             ui.close_menu();
         }
         ui.separator();

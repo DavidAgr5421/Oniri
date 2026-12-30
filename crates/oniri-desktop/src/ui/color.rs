@@ -544,7 +544,7 @@ fn chips_and_hex(cx: &mut Cx, secondary: [f32; 3], ui: &mut egui::Ui) -> bool {
     swap
 }
 
-/// Tira de 7 tonos (3 sombras → color activo → 3 luces) estilo CSP/Procreate para sombreado rápido.
+/// Tira de 7 tonos (3 sombras → color activo → 3 luces) para sombreado rápido.
 fn value_strip(cx: &mut Cx, ui: &mut egui::Ui) {
     let (h, s, v) = (cx.st.h, cx.st.s, cx.st.v);
     let steps = [-0.42_f32, -0.28, -0.14, 0.0, 0.14, 0.28, 0.42];

@@ -4,7 +4,6 @@
 
 use super::prelude::*;
 use super::rail::RailTool;
-use super::session::PendingAction;
 use super::timeline::FrameCmd;
 use crate::shortcuts::Action;
 
@@ -75,15 +74,19 @@ impl OniriApp {
         if self.doc.is_transforming() {
             self.tf_cancel();
             self.status_msg = "Transformación cancelada".into();
-        } else {
+        } else if self.doc.can_undo() {
             self.doc.undo();
+            self.ui.bug_report.telemetry.counters.undos += 1;
+            self.ui.bug_report.telemetry.record("edit", "undo");
         }
     }
 
     /// Rehace el último paso si no hay una transformación abierta.
     pub(crate) fn edit_redo(&mut self) {
-        if !self.doc.is_transforming() {
+        if !self.doc.is_transforming() && self.doc.can_redo() {
             self.doc.redo();
+            self.ui.bug_report.telemetry.counters.redos += 1;
+            self.ui.bug_report.telemetry.record("edit", "redo");
         }
     }
 
@@ -96,14 +99,18 @@ impl OniriApp {
     pub(crate) fn run_key_action(&mut self, a: Action) {
         use Action as A;
         match a {
-            A::New => { self.request_new_document(); }
-            A::Open => { self.request(PendingAction::Open); }
+            A::New => { self.open_new_doc_dialog(); }
+            A::NewWindow => { self.spawn_new_app_window(None); }
+            A::Open => { self.io_open_pick(); }
             A::Save => {
                 self.io_save(false);
             }
             A::SaveAs => {
                 self.io_save(true);
             }
+            A::CloseTab => { self.request_close_active_tab(); }
+            A::NextTab => { self.cycle_tab(1); }
+            A::PrevTab => { self.cycle_tab(-1); }
 
             A::Undo => { self.edit_undo(); }
             A::Redo => { self.edit_redo(); }
@@ -201,6 +208,10 @@ impl OniriApp {
             A::KeyCel => { self.frame_command(FrameCmd::Key); }
             A::BlankCel => { self.frame_command(FrameCmd::Blank); }
             A::UniqueCel => { self.frame_command(FrameCmd::Unique); }
+            A::CopyFrames => { self.frame_command(FrameCmd::Copy); }
+            A::CutFrames => { self.frame_command(FrameCmd::Cut); }
+            A::PasteFrames => { self.frame_command(FrameCmd::Paste); }
+            A::PasteFramesInsert => { self.frame_command(FrameCmd::PasteInsert); }
             A::AddMotionKey => { self.add_motion_key_active(); }
             A::ToggleOnion => {
                 self.doc.onion.enabled = !self.doc.onion.enabled;

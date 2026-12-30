@@ -48,14 +48,14 @@ pub enum Ease {
     BackOut,
     ElasticOut,
     BounceOut,
-    /// Clásica estilo Animate (-100..=100; negativo acelera, positivo frena).
+    /// Curva clásica de aceleración/frenado (-100..=100; negativo acelera, positivo frena).
     Classic(i8),
-    /// Curva Bézier cúbica CSS/Krita: `[x1, y1, x2, y2]` con `x1, x2` en `0..=1`.
+    /// Curva Bézier cúbica: `[x1, y1, x2, y2]` con `x1, x2` en `0..=1`.
     CubicBezier([f32; 4]),
 }
 
 impl Ease {
-    /// Curvas rápidas básicas (como los tres botones rápidos de CSP).
+    /// Curvas rápidas básicas (Mantener, Lineal y Suave).
     pub const ALL: [Ease; 3] = [Ease::Hold, Ease::Linear, Ease::Smooth];
 
     /// Catálogo completo de preajustes con nombre.
@@ -95,7 +95,7 @@ impl Ease {
         }
     }
 
-    /// Color de la clave en la línea de tiempo (como Clip Studio: amarillo, verde y azul,
+    /// Color de la clave en la línea de tiempo (amarillo, verde y azul,
     /// más violeta para Penner/Clásica y cian para Bézier cúbica).
     pub fn color(self) -> [u8; 3] {
         match self {

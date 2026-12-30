@@ -1,4 +1,4 @@
-//! Mesa de luz (como la de Clip Studio): dibujos de referencia que se ven debajo del lienzo
+//! Mesa de luz: dibujos de referencia que se ven debajo del lienzo
 //! mientras se trabaja, sin tocar nunca los originales.
 //!
 //! Hay dos tablas por pista de animación: la **general** (se ve en todos sus cels) y la **de cel**

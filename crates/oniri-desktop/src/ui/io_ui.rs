@@ -80,11 +80,22 @@ impl OniriApp {
     pub(crate) fn menu_file_project(&mut self, ui: &mut egui::Ui) {
         if menu_item(ui, "Abrir…", &self.sc(Action::Open), true).clicked() {
             ui.close_menu();
-            self.request(PendingAction::Open);
+            self.io_open_pick();
+        }
+        if menu_item(ui, "Abrir en ventana nueva…", "", true).clicked() {
+            ui.close_menu();
+            if let Some(p) = rfd::FileDialog::new()
+                .add_filter("Proyecto Oniri o Clip Studio", &["oniri", "clip", "zip"])
+                .add_filter("Proyecto Oniri (.oniri, .oniri.zip)", &["oniri", "zip"])
+                .add_filter("Clip Studio Paint", &["clip"])
+                .pick_file()
+            {
+                self.spawn_new_app_window(Some(&p));
+            }
         }
         if menu_item(ui, "Importar archivo de Clip Studio (.clip)…", "", self.ui.io.clip_job.is_none()).clicked() {
             ui.close_menu();
-            self.request(PendingAction::ImportClip);
+            self.io_open_clip(None);
         }
         if menu_item(ui, "Guardar", &self.sc(Action::Save), true).clicked() {
             ui.close_menu();
@@ -93,6 +104,15 @@ impl OniriApp {
         if menu_item(ui, "Guardar como…", &self.sc(Action::SaveAs), true).clicked() {
             ui.close_menu();
             self.io_save(true);
+        }
+        ui.separator();
+        if menu_item(ui, "Cerrar pestaña", &self.sc(Action::CloseTab), true).clicked() {
+            ui.close_menu();
+            self.request_close_active_tab();
+        }
+        if menu_item(ui, "Cerrar todas las pestañas", "", true).clicked() {
+            ui.close_menu();
+            self.request_close_all_tabs();
         }
     }
 
@@ -107,21 +127,28 @@ impl OniriApp {
         }
     }
 
-    /// Selector de "Abrir" (los cambios sin guardar ya se han resuelto).
+    /// Selector de "Abrir" (permite elegir varios archivos a la vez para abrirlos en pestañas).
     pub(super) fn io_open_pick(&mut self) {
-        let Some(path) = rfd::FileDialog::new()
+        let Some(paths) = rfd::FileDialog::new()
             .add_filter("Proyecto Oniri o Clip Studio", &["oniri", "clip", "zip"])
             .add_filter("Proyecto Oniri (.oniri, .oniri.zip)", &["oniri", "zip"])
             .add_filter("Clip Studio Paint", &["clip"])
-            .pick_file()
+            .pick_files()
         else {
             return;
         };
-        self.io_open_path(path);
+        for path in paths {
+            self.io_open_path(path);
+        }
     }
 
     /// Abre un `.oniri` o lanza la importación de un `.clip` desde una ruta dada.
     pub(crate) fn io_open_path(&mut self, path: PathBuf) {
+        if let Some(existing) = self.find_tab_by_path(&path) {
+            self.switch_tab(existing);
+            self.status_msg = format!("Ya abierto: {}", file_name(&path));
+            return;
+        }
         if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("clip")) {
             self.io_open_clip(Some(path));
             return;
@@ -130,7 +157,7 @@ impl OniriApp {
             Ok((doc, fps, range, ms)) => {
                 self.status_msg = format!("Abierto {} ({:.0} ms)", file_name(&path), ms);
                 self.record_recent(&path);
-                self.replace_document(doc, fps, range, Some(path), None);
+                self.open_document_in_tab(doc, fps, range, Some(path), None);
             }
             Err(e) => {
                 let msg = format!("Error al abrir: {e}");
@@ -184,14 +211,8 @@ impl OniriApp {
         match job.rx.try_recv() {
             Ok(Ok((doc, fps, total, report))) => {
                 let done = ClipDone { name: job.name.clone(), path: job.path.clone(), doc, fps, total, report };
-                let approved = job.discard_ok.clone();
                 self.ui.io.clip_job = None;
-                // Se pudo editar mientras se importaba: no se pisa sin preguntar.
-                if self.needs_discard_prompt(approved.as_ref()) {
-                    self.request(PendingAction::ApplyClip(Box::new(done)));
-                } else {
-                    self.apply_clip(done);
-                }
+                self.apply_clip(done);
             }
             Ok(Err(e)) => {
                 self.ui.io.clip_job = None;
@@ -218,7 +239,7 @@ impl OniriApp {
         // anteriores (pre-roll) quedan en la línea de tiempo, a la izquierda del inicio.
         let range = crate::document::FrameRange::new(1, total);
         let stem = std::path::Path::new(&name).file_stem().map(|s| s.to_string_lossy().into_owned());
-        self.replace_document(doc, fps, range, None, stem);
+        self.open_document_in_tab(doc, fps, range, None, stem);
         self.status_msg = format!(
             "Importado {name}: {} capas, {} carpetas, {} cels, {} máscaras, {} fps, {} frames ({:.0} ms{})",
             rep.layers,
@@ -341,7 +362,10 @@ mod tests {
         a.ui.io.clip_job = Some(ClipJob::finished(Document::new(40, 20)));
         a.doc.add_layer(false);
         a.io_poll_clip(&ctx);
-        assert!(a.modal_open() && a.doc.width == 1920 && a.doc.layers.len() == 3);
+        assert_eq!(a.tab_count(), 2);
+        assert_eq!(a.doc.width, 40);
+        a.switch_tab(0);
+        assert!(a.doc.width == 1920 && a.doc.layers.len() == 3);
     }
 
     #[test]

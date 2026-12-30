@@ -1,4 +1,4 @@
-//! Operaciones de lienzo (estilo Clip Studio): cambiar tamaño del lienzo, recortar a la
+//! Operaciones de lienzo: cambiar tamaño del lienzo, recortar a la
 //! selección, cambiar resolución de imagen y rotar / voltear el lienzo entero.
 //!
 //! Todas se deshacen como UN paso (`HistoryEntry::Canvas`): la entrada conserva el conjunto de
@@ -19,7 +19,7 @@ fn check_size(w: u32, h: u32, min: u32) -> Result<(), &'static str> {
 /// Traslada la superficie: el píxel `(x, y)` pasa a `(x+ox, y+oy)` en un lienzo `nw`×`nh`
 /// (recorta lo que cae fuera). Solo recorre teselas reservadas; con desplazamientos múltiplos
 /// de 64 copia teselas completas sin recomponer filas.
-fn translate_surface(s: &TiledSurface, nw: u32, nh: u32, ox: i32, oy: i32) -> TiledSurface {
+pub(super) fn translate_surface(s: &TiledSurface, nw: u32, nh: u32, ox: i32, oy: i32) -> TiledSurface {
     let mut out = TiledSurface::new(nw, nh);
     let ntx = out.tx;
     let aligned = ox.rem_euclid(TILE as i32) == 0 && oy.rem_euclid(TILE as i32) == 0;
@@ -179,12 +179,6 @@ impl Document {
         self.lt_cache.clear();
         self.lt_sig = 0;
         self.last_selection = None;
-        if self.cel_clipboard.as_ref().is_some_and(|c| c.w != self.width || c.h != self.height) {
-            self.cel_clipboard = None;
-        }
-        if self.frame_clipboard.as_ref().is_some_and(|c| c.w != self.width || c.h != self.height) {
-            self.frame_clipboard = None;
-        }
         self.selection_rev += 1;
         self.mark_all_dirty();
     }

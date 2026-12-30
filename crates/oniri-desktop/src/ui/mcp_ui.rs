@@ -44,10 +44,12 @@ impl OniriApp {
             return;
         }
         let mut open = self.ui.mcp.open;
+        let max_h = (ctx.screen_rect().height() - 60.0).max(240.0);
         egui::Window::new("Puente IA (MCP)")
             .open(&mut open)
             .resizable(true)
             .default_width(380.0)
+            .max_height(max_h)
             .show(ctx, |ui| {
                 let active = self.ui.mcp.bridge.enabled;
                 ui.horizontal(|ui| {
@@ -93,7 +95,7 @@ impl OniriApp {
                 let mut cfg = format!(
                     "{{\n  \"mcpServers\": {{\n    \"oniri\": {{\n      \"command\": \"{exe}\",\n      \"args\": [\"--mcp\"]\n    }}\n  }}\n}}"
                 );
-                ui.label(egui::RichText::new("Configuración para Claude Desktop / cliente MCP:").size(11.0).color(pal::TEXT_DIM()));
+                ui.label(egui::RichText::new("Configuración para cliente MCP:").size(11.0).color(pal::TEXT_DIM()));
                 ui.add(egui::TextEdit::multiline(&mut cfg).font(egui::TextStyle::Monospace).desired_rows(8).desired_width(f32::INFINITY));
                 if ui.small_button("Copiar JSON").clicked() {
                     ui.ctx().copy_text(cfg);

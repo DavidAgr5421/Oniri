@@ -1,4 +1,4 @@
-//! Motor de pincel estilo Clip Studio Paint.
+//! Motor de pincel nativo de Oniri.
 //!
 //! - `params`: `BrushParams` (serializable) con punta, efectores, textura, borde acuoso, espray, pincel doble…
 //! - `curve`: curvas lineales a trozos y `Effector` (presión / inclinación / velocidad / aleatorio).

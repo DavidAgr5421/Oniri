@@ -536,3 +536,145 @@ fn frame_paste_stays_linked_after_undo_and_redo() {
     let l = &d.layers[t[0]];
     assert_eq!((l.cel_at(10), l.cels.len()), (l.cel_at(1), 1));
 }
+
+#[test]
+fn cross_document_paste_preserves_cels_names_vectors_motion_and_tweens() {
+    use crate::brush::BrushPreset;
+    use crate::document::{Ease, MotionKey, VectorDrawing, VectorPoint, VectorStroke};
+
+    let mut src = Document::new(64, 64);
+    let r_idx = src.active;
+    src.layers[r_idx].name = "Personaje".into();
+    src.layers[r_idx].color_tag = Some([200, 100, 50]);
+    src.layers[r_idx].opacity = 0.8;
+    src.set_frame(1);
+    src.anim_new_cel(1).unwrap();
+    src.anim_set_duration(1, 2).unwrap();
+    let c1 = src.layers[r_idx].cel_at(1).unwrap();
+    src.anim_rename_cel(c1, "Blink_A".into());
+    dab(&mut src, 10, 12, ink(7));
+    src.anim_expose(4, c1).unwrap();
+    src.anim_set_duration(4, 2).unwrap();
+    src.layers[r_idx].motion.insert(
+        2,
+        MotionKey { pos: [5.0, 6.0], scale: [1.0, 1.0], rot: 0.0, anchor: [32.0, 32.0], opacity: 0.9, ease: Ease::Smooth, over: Default::default() },
+    );
+
+    src.add_vector_layer("LineaVec", true);
+    let v_idx = src.active;
+    src.set_frame(1);
+    src.anim_new_cel(1).unwrap();
+    src.anim_set_duration(1, 3).unwrap();
+    let vc = src.layers[v_idx].cel_at(1).unwrap();
+    src.anim_rename_cel(vc, "Vec_Key".into());
+    let vd = VectorDrawing {
+        strokes: vec![VectorStroke {
+            id: 1,
+            points: vec![VectorPoint::corner([10.0, 10.0], 2.0), VectorPoint::corner([20.0, 20.0], 4.0)],
+            closed: false,
+            color: [0, 0, 255, 255],
+            preset: BrushPreset::GPen,
+            base_size: 3.0,
+            params: None,
+            fill: None,
+            bone_weights: vec![],
+        }],
+        next_id: 2,
+        serial: 1,
+    };
+    src.layers[v_idx].cel_mut(vc).unwrap().set_vector(Some(vd));
+    src.layers[v_idx].vector_tween.insert(1, Ease::QuadOut);
+
+    let mut s = FrameSel::single(src.layers[r_idx].id, 1, 6);
+    s.add(src.layers[v_idx].id, 1, 4);
+    let clip = src.build_frame_clip(&s).unwrap();
+
+    // Destino más grande (128x128 => offset +32,+32) con solo 1 pista vectorial.
+    let mut dst = Document::new(128, 128);
+    dst.add_vector_layer("DestinoVec", true);
+    // Dejar solo una pista animada debajo de la cual faltará la segunda pista (Personaje).
+    dst.layers.retain(|l| l.paper.is_some() || l.vector);
+    dst.active = dst.anim_tracks()[0];
+    dst.undo.clear();
+    let before_count = dst.layers.len();
+
+    let opts = PasteFrameOptions { create_missing_tracks: true, insert: false, force_unique: false };
+    dst.anim_paste_clip(&clip, 10, opts).unwrap().unwrap();
+    assert_eq!(dst.layers.len(), before_count + 1);
+    let dst_tracks = dst.anim_tracks();
+    let dv = &dst.layers[dst_tracks[0]];
+    let dr = &dst.layers[dst_tracks[1]];
+    assert!(dv.vector);
+    let dvc = dv.cel_at(10).unwrap();
+    assert_eq!(dv.cel(dvc).unwrap().name, "Vec_Key");
+    assert_eq!(dv.vector_tween.get(&10), Some(&Ease::QuadOut));
+    assert_eq!(dv.cel(dvc).unwrap().vector().unwrap().strokes[0].points[0].pos, [42.0, 42.0]);
+
+    assert_eq!(dr.name, "Personaje");
+    assert_eq!(dr.color_tag, Some([200, 100, 50]));
+    assert!((dr.opacity - 0.8).abs() < 1e-5);
+    let c10 = dr.cel_at(10).unwrap();
+    let c13 = dr.cel_at(13).unwrap();
+    assert_eq!(c10, c13, "los cels vinculados se mantienen en destino");
+    assert_eq!(dr.cel(c10).unwrap().name, "Blink_A");
+    assert_eq!(dr.surface_cow(10).unwrap().pixel(42, 44), ink(7));
+    assert_eq!(dr.motion.get(&11).map(|m| (m.pos, m.anchor)), Some(([5.0, 6.0], [64.0, 64.0])));
+
+    // Un solo paso de deshacer retira tanto los cels pegados como la pista creada.
+    assert!(dst.undo());
+    assert_eq!(dst.layers.len(), before_count);
+    assert!(dst.layers[dst.anim_tracks()[0]].cels.is_empty());
+    assert!(!dst.undo());
+    assert!(dst.redo());
+    assert_eq!(dst.layers.len(), before_count + 1);
+    assert_eq!(dst.layers[dst.anim_tracks()[1]].surface_cow(10).unwrap().pixel(42, 44), ink(7));
+}
+
+#[test]
+fn paste_insert_shifts_existing_frames_and_undoes_in_one_step() {
+    let (mut d, t) = doc(1);
+    fill(&mut d, t[0], &[(1, 3, 1), (4, 6, 2)]);
+    let clip = d.build_frame_clip(&sel(&d, t[0], 4, 6)).unwrap();
+    d.undo.clear();
+    let before = state(&d);
+    let opts = PasteFrameOptions { create_missing_tracks: false, insert: true, force_unique: false };
+    d.anim_paste_clip(&clip, 2, opts).unwrap().unwrap();
+    assert_eq!(sheet(&d, t[0]), want(&[(1, 2, "1"), (2, 4, "2"), (4, 5, "1"), (6, 8, "2")]));
+    one_step(&mut d, &before);
+}
+
+#[test]
+fn paste_force_unique_breaks_same_track_link() {
+    let (mut d, t) = doc(1);
+    fill(&mut d, t[0], &[(1, 3, 1)]);
+    let clip = d.build_frame_clip(&sel(&d, t[0], 1, 3)).unwrap();
+    let opts = PasteFrameOptions { create_missing_tracks: false, insert: false, force_unique: true };
+    d.anim_paste_clip(&clip, 8, opts).unwrap().unwrap();
+    let l = &d.layers[t[0]];
+    assert_ne!(l.cel_at(1), l.cel_at(8));
+    assert_eq!(l.cels.len(), 2);
+}
+
+#[test]
+fn paste_raster_onto_vector_track_rejected_while_vector_onto_raster_rasterizes() {
+    let mut d = Document::new(64, 64);
+    let r_idx = d.active;
+    d.anim_new_cel(1).unwrap();
+    dab(&mut d, 5, 5, ink(3));
+    let raster_clip = d.build_frame_clip(&sel(&d, r_idx, 1, 2)).unwrap();
+
+    d.add_vector_layer("Vec", true);
+    let v_idx = d.active;
+    d.anim_new_cel(1).unwrap();
+    let vc = d.layers[v_idx].cel_at(1).unwrap();
+    d.layers[v_idx].cel_mut(vc).unwrap().set_vector(Some(crate::document::VectorDrawing::default()));
+    let vec_clip = d.build_frame_clip(&sel(&d, v_idx, 1, 2)).unwrap();
+
+    let opts = PasteFrameOptions { create_missing_tracks: true, insert: false, force_unique: false };
+    assert!(d.anim_paste_clip(&raster_clip, 5, opts).is_err());
+
+    d.active = r_idx;
+    d.anim_paste_clip(&vec_clip, 5, opts).unwrap().unwrap();
+    let c5 = d.layers[r_idx].cel_at(5).unwrap();
+    assert!(d.layers[r_idx].cel(c5).unwrap().vector().is_none());
+}

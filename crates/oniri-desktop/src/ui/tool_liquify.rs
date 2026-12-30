@@ -1,4 +1,4 @@
-//! Herramienta Licuar (ToolMode::Liquify): deformación local estilo CSP (Empujar, Expandir,
+//! Herramienta Licuar (ToolMode::Liquify): deformación local (Empujar, Expandir,
 //! Contraer, Girar, Empujar izq/der, Restaurar). La lógica de píxeles vive en `document/liquify.rs`;
 //! aquí solo hay entrada, cursor y paneles.
 use super::rail::{Glyph, ToolIcon};

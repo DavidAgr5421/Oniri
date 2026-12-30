@@ -1,4 +1,4 @@
-//! Pinceles de decoración (estilo CSP "Decoración"): puntas de patrón procedurales (estrellas, hojas,
+//! Pinceles de decoración: puntas de patrón procedurales (estrellas, hojas,
 //! flores, nubes, encaje, puntadas, tramas…), pinceles de cinta ("línea decorativa": el patrón se
 //! extiende de forma continua a lo largo del trazo) y el catálogo de presets de la categoría.
 //!

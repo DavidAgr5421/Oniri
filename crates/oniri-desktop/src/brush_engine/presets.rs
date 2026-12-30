@@ -1,4 +1,4 @@
-//! Valores de cada preset (adaptados de los parámetros de fábrica de CSP; puntas y texturas propias).
+//! Valores de cada preset de pincel (puntas y texturas procedurales propias).
 
 use super::curve::{Curve, Effector};
 use super::params::*;
@@ -49,7 +49,7 @@ pub fn params_for(preset: BrushPreset) -> BrushParams {
         },
         P::Calligraphy => BrushParams {
             size: 20.0, interval: 0.035, stabilization: 2.5, taper_start: 0.0, taper_min: 0.3,
-            // Plumilla elíptica "/" a 30° (ángulo observado en CSP): ancha en un sentido y fina en el otro.
+            // Plumilla elíptica "/" a 30°: ancha en un sentido y fina en el otro.
             tip: TipParams { thickness: 0.18, rotation: -30.0, ..TipParams::default() },
             size_fx: Effector::pressure(0.22),
             ..base

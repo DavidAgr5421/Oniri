@@ -2,7 +2,7 @@
 //! Modelo puro (sin pintar nada) para poder probarlo: `ui/dock_area.rs` lo dibuja y le aplica los
 //! arrastres; `profiles.rs` guarda varias disposiciones con nombre (espacios de trabajo).
 //!
-//! Estructura, al estilo de Clip Studio / Adobe:
+//! Estructura de paneles acoplables:
 //! - `left` / `right`: columnas acopladas a cada lado (el índice 0 es la pegada al borde);
 //! - cada columna apila grupos; cada grupo muestra sus paneles como pestañas;
 //! - `bottom`: franja inferior con grupos uno al lado del otro;
@@ -126,7 +126,7 @@ impl Group {
 pub struct Column {
     pub id: u32,
     pub width: f32,
-    /// Reducida a iconos (como "plegar a iconos" de Adobe o la vista simple de CSP).
+    /// Reducida a iconos.
     pub iconized: bool,
     pub groups: Vec<Group>,
 }

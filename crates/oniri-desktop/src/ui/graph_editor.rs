@@ -270,7 +270,7 @@ impl OniriApp {
                     }
                 });
 
-                // Selector de canal escalar con puntos de color (estilo Blender/CSP).
+                // Selector de canal escalar con puntos de color.
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
                     for ch in Channel::ALL {

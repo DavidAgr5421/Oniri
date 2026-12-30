@@ -5,7 +5,7 @@ use eframe::egui;
 use oniri_brush_core::StrokeStabilizerCore;
 use serde::{Deserialize, Serialize};
 
-/// Grupos de subherramientas (como en CSP).
+/// Grupos de subherramientas.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum BrushGroup {
     Pluma,
@@ -46,7 +46,7 @@ impl BrushGroup {
     }
 }
 
-/// Presets de pincel. Los 8 primeros son los originales; el resto, del catálogo CSP.
+/// Presets de pincel integrados.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
 pub enum BrushPreset {
     GPen,
@@ -449,7 +449,7 @@ mod tests {
 
     #[test]
     fn first_dab_is_visible() {
-        // El primer sello (presión 1) debe verse: al menos el 30 % del tamaño (CSP), no 0.5 px.
+        // El primer sello (presión 1) debe verse: al menos el 30 % del tamaño, no 0.5 px.
         let g = BrushSettings::from_preset(BrushPreset::GPen);
         let (w, h) = (64u32, 64u32);
         let mut buf = vec![0u8; (w * h * 4) as usize];

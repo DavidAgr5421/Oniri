@@ -6,7 +6,7 @@ pub struct ViewportState {
     pub pan: egui::Vec2,
     pub zoom: f32,
     pub rotation_rad: f32,
-    /// Volteo horizontal de la vista (espejo no destructivo, como "Voltear horizontal" de CSP).
+    /// Volteo horizontal de la vista (espejo no destructivo).
     pub flip_x: bool,
     /// Volteo vertical de la vista.
     pub flip_y: bool,

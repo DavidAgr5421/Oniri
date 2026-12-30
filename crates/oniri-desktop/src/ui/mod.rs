@@ -5,6 +5,7 @@
 mod actions;
 mod appearance_ui;
 mod autosave;
+mod bug_report;
 mod canvas_ui;
 mod color;
 mod dock;
@@ -38,6 +39,7 @@ mod rail;
 mod session;
 mod shading_ui;
 mod subtool_cfg;
+mod tabs;
 mod tool_memory;
 mod timeline;
 mod titlebar;
@@ -72,6 +74,8 @@ pub(crate) struct UiState {
     pub vector: tool_vector::VectorUi,
     pub bone: tool_bone::BoneUi,
     pub edit: edit_menu::EditMenuUi,
+    /// Portapapeles compartido entre pestañas y ventanas (fuera de `DocTabSnapshot`).
+    pub shared_clip: edit_menu::SharedClipboard,
     pub canvas: canvas_ui::CanvasUi,
     pub appearance: appearance_ui::AppearanceUi,
     pub titlebar: titlebar::TitlebarUi,
@@ -84,6 +88,8 @@ pub(crate) struct UiState {
     pub shading: shading_ui::ShadingUi,
     pub mcp: mcp_ui::McpUi,
     pub updater: updater_ui::UpdaterUi,
+    pub bug_report: bug_report::BugReportUi,
+    pub tabs: tabs::TabsUi,
     pub tools: tool_memory::ToolMemory,
     pub subtool: subtool_cfg::SubtoolUi,
     pub panels: dock_area::PanelsUi,

@@ -1,4 +1,4 @@
-//! Reglas del documento (estilo Clip Studio Paint): lineal, simetría, perspectiva (1/2/3 puntos de
+//! Reglas del documento: lineal, simetría, perspectiva (1/2/3 puntos de
 //! fuga), líneas paralelas, líneas radiales y círculo concéntrico.
 //!
 //! Aquí vive solo la geometría pura (sin UI): almacenamiento, ajuste magnético ("Ajustar a regla")
