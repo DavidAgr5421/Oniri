@@ -5,7 +5,7 @@
 
 #define AppName "Oniri"
 #ifndef AppVersion
-  #define AppVersion "0.1.0"
+  #define AppVersion "0.3.1"
 #endif
 #define AppExe "oniri-desktop.exe"
 

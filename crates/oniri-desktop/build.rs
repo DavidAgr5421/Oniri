@@ -58,7 +58,7 @@ fn main() {
     println!("cargo:rustc-env=ONIRI_GIT_SHORT_SHA={short_sha}");
 
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
-        let ver = std::env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.3.0".into());
+        let ver = std::env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.3.1".into());
         let mut res = winresource::WindowsResource::new();
         res.set_icon("assets/oniri.ico");
         res.set("ProductName", "Oniri");
