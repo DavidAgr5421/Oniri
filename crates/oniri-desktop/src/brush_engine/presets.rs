@@ -32,37 +32,37 @@ pub fn params_for(preset: BrushPreset) -> BrushParams {
     match preset {
         // ----- Los 8 presets originales ----------------------------------------------------
         P::GPen => BrushParams {
-            size: 10.0, interval: 0.08, stabilization: 2.5, taper_start: 0.0, taper_min: 0.3,
-            size_fx: Effector::pressure(0.12),
+            size: 10.0, interval: 0.08, stabilization: 2.0, stickness: 0.15, taper_start: 0.0, taper_min: 0.3,
+            size_fx: Effector::pressure(0.04).with_velocity(Curve::from_points(&[(0.0, 1.0), (0.35, 0.92), (0.75, 0.65), (1.0, 0.45)])),
             ..base
         },
         P::MaruPen => BrushParams {
-            size: 5.0, interval: 0.07, stabilization: 4.0, taper_start: 0.0, taper_min: 0.3,
-            size_fx: Effector::pressure_curve(Curve::gamma(1.1), 0.20),
+            size: 5.0, interval: 0.07, stabilization: 3.5, stickness: 0.15, taper_start: 0.0, taper_min: 0.3,
+            size_fx: Effector::pressure_curve(Curve::gamma(1.1), 0.06),
             ..base
         },
         P::TexturedPen => BrushParams {
-            size: 14.0, hardness: 0.95, interval: 0.09, stabilization: 2.5, taper_start: 0.0, taper_min: 0.3,
+            size: 14.0, hardness: 0.95, interval: 0.09, stabilization: 2.0, taper_start: 0.0, taper_min: 0.3,
             tip: TipParams { thickness: 0.6, ..TipParams::default() },
-            size_fx: Effector::pressure(0.18),
+            size_fx: Effector::pressure(0.12),
             ..base
         },
         P::Calligraphy => BrushParams {
-            size: 20.0, interval: 0.035, stabilization: 2.5, taper_start: 0.0, taper_min: 0.3,
+            size: 20.0, interval: 0.035, stabilization: 2.0, stickness: 0.15, taper_start: 0.0, taper_min: 0.3,
             // Plumilla elíptica "/" a 30°: ancha en un sentido y fina en el otro.
             tip: TipParams { thickness: 0.18, rotation: -30.0, ..TipParams::default() },
-            size_fx: Effector::pressure(0.22),
+            size_fx: Effector::pressure(0.18),
             ..base
         },
         P::Pencil => BrushParams {
-            size: 10.0, opacity: 0.85, flow: 0.60, hardness: 0.55, interval: 0.12, stabilization: 2.0,
+            size: 10.0, opacity: 0.85, flow: 0.60, hardness: 0.55, interval: 0.12, stabilization: 1.5, adjust_flow_by_interval: true,
             size_fx: Effector::pressure_curve(Curve::gamma(0.92), 0.35),
             flow_fx: Effector::pressure_curve(Curve::gamma(1.15), 0.0),
             texture: tex(PaperKind::Paper, 0.45, 1.0, 0.2, false),
             ..base
         },
         P::Airbrush => BrushParams {
-            size: 48.0, opacity: 0.45, flow: 0.25, hardness: 0.15, interval: 0.08, stabilization: 0.0,
+            size: 48.0, opacity: 0.45, flow: 0.25, hardness: 0.15, interval: 0.08, stabilization: 0.0, adjust_flow_by_interval: true,
             tip: tip(TipShape::Gauss),
             flow_fx: Effector::pressure_curve(Curve::gamma(1.25), 0.0),
             ..base
@@ -73,7 +73,7 @@ pub fn params_for(preset: BrushPreset) -> BrushParams {
             ..base
         },
         P::SoftEraser => BrushParams {
-            size: 36.0, opacity: 0.70, flow: 0.50, hardness: 0.35, interval: 0.12, stabilization: 0.0, blend: StrokeBlend::Erase,
+            size: 36.0, opacity: 0.70, flow: 0.50, hardness: 0.35, interval: 0.12, stabilization: 0.0, adjust_flow_by_interval: true, blend: StrokeBlend::Erase,
             tip: tip(TipShape::Quad),
             size_fx: Effector::pressure(0.30),
             flow_fx: Effector::pressure_curve(Curve::gamma(1.15), 0.0),
@@ -82,7 +82,7 @@ pub fn params_for(preset: BrushPreset) -> BrushParams {
 
         // ----- Lápiz -------------------------------------------------------------------------
         P::PencilCsp => BrushParams {
-            size: 10.0, opacity: 0.9, flow: 0.85, hardness: 0.8, interval: 0.10, stabilization: 2.0,
+            size: 10.0, opacity: 0.9, flow: 0.85, hardness: 0.8, interval: 0.10, stabilization: 1.5, stickness: 0.10,
             tip: TipParams {
                 tips: vec![img(ProcTip::PencilGrain1), img(ProcTip::PencilGrain2), img(ProcTip::PencilGrain3)],
                 cycle: TipCycle::Sequential,
@@ -95,7 +95,7 @@ pub fn params_for(preset: BrushPreset) -> BrushParams {
             ..base
         },
         P::MechPencil => BrushParams {
-            size: 5.0, opacity: 1.0, flow: 0.85, hardness: 0.9, interval: 0.05, stabilization: 3.0,
+            size: 5.0, opacity: 1.0, flow: 0.85, hardness: 0.9, interval: 0.05, stabilization: 2.0, adjust_flow_by_interval: true,
             tip: TipParams { tips: vec![img(ProcTip::PencilGrain2)], random_rotation: 0.1, ..TipParams::default() },
             size_fx: Effector::pressure_curve(Curve::from_points(&[(0.0, 0.0), (0.23, 0.0), (0.68, 1.0), (1.0, 1.0)]), 0.3),
             flow_fx: Effector::pressure_curve(Curve::from_points(&[(0.0, 0.0), (0.85, 0.12), (1.0, 1.0)]), 0.6),
@@ -103,7 +103,7 @@ pub fn params_for(preset: BrushPreset) -> BrushParams {
             ..base
         },
         P::Charcoal => BrushParams {
-            size: 20.0, flow: 1.0, hardness: 0.7, interval: 0.10, stabilization: 1.0, taper_start: 5.0, taper_min: 0.4,
+            size: 20.0, flow: 1.0, hardness: 0.7, interval: 0.10, stabilization: 0.0, taper_start: 5.0, taper_min: 0.4,
             tip: TipParams { tips: vec![img(ProcTip::Charcoal), img(ProcTip::Chalk)], cycle: TipCycle::Random, random_rotation: 1.0, ..TipParams::default() },
             size_fx: Effector::pressure_curve(Curve::from_points(&[(0.0, 0.0), (0.26, 0.0), (0.75, 1.0), (1.0, 1.0)]), 0.5),
             flow_fx: Effector::pressure_curve(Curve::from_points(&[(0.0, 0.0), (0.6, 0.35), (1.0, 1.0)]), 0.3),
@@ -113,7 +113,7 @@ pub fn params_for(preset: BrushPreset) -> BrushParams {
             ..base
         },
         P::Crayon => BrushParams {
-            size: 30.0, flow: 0.8, hardness: 0.6, interval: 0.20, stabilization: 1.0,
+            size: 30.0, flow: 0.8, hardness: 0.6, interval: 0.20, stabilization: 0.0,
             tip: TipParams { tips: vec![img(ProcTip::Chalk), img(ProcTip::PencilGrain3)], cycle: TipCycle::Random, thickness: 0.8, random_rotation: 0.8, ..TipParams::default() },
             size_fx: Effector::pressure(0.30),
             flow_fx: Effector::pressure_curve(Curve::from_points(&[(0.0, 0.0), (0.25, 0.08), (0.99, 0.72), (1.0, 1.0)]), 0.0).with_random(0.13),
@@ -122,7 +122,7 @@ pub fn params_for(preset: BrushPreset) -> BrushParams {
             ..base
         },
         P::Pastel => BrushParams {
-            size: 40.0, flow: 0.5, hardness: 0.3, interval: 0.10, stabilization: 1.0,
+            size: 40.0, flow: 0.5, hardness: 0.3, interval: 0.10, stabilization: 0.0,
             tip: TipParams { tips: vec![img(ProcTip::Pastel), img(ProcTip::Chalk)], cycle: TipCycle::Random, random_rotation: 1.0, ..TipParams::default() },
             size_fx: Effector::pressure(0.40),
             flow_fx: Effector::pressure(0.15).with_random(0.3),
@@ -131,7 +131,7 @@ pub fn params_for(preset: BrushPreset) -> BrushParams {
             ..base
         },
         P::Chalk => BrushParams {
-            size: 30.0, flow: 1.0, hardness: 0.81, interval: 0.10, stabilization: 1.0, taper_start: 5.0, taper_min: 0.5,
+            size: 30.0, flow: 1.0, hardness: 0.81, interval: 0.10, stabilization: 0.0, taper_start: 5.0, taper_min: 0.5,
             tip: TipParams { tips: vec![img(ProcTip::Chalk)], thickness: 0.5, random_rotation: 0.04, follow_direction: true, ..TipParams::default() },
             size_fx: Effector::pressure_curve(Curve::from_points(&[(0.0, 0.0), (0.14, 0.69), (0.75, 1.0), (1.0, 1.0)]), 0.5),
             flow_fx: Effector::pressure_curve(Curve::from_points(&[(0.0, 0.0), (0.6, 0.0), (0.69, 1.0), (1.0, 1.0)]), 0.5),
@@ -142,32 +142,33 @@ pub fn params_for(preset: BrushPreset) -> BrushParams {
 
         // ----- Pluma -------------------------------------------------------------------------
         P::RealGPen => BrushParams {
-            size: 10.0, interval: 0.10, stabilization: 3.0, taper_start: 0.0, taper_min: 0.25,
+            size: 10.0, interval: 0.10, stabilization: 2.5, stickness: 0.15, taper_start: 0.0, taper_min: 0.25,
             tip: shaped(ProcTip::RoughEdge, 0.85, 0.0, true),
-            size_fx: Effector::pressure_curve(Curve::from_points(&[(0.0, 0.0), (0.75, 0.25), (1.0, 1.0)]), 0.10),
+            size_fx: Effector::pressure_curve(Curve::from_points(&[(0.0, 0.0), (0.75, 0.25), (1.0, 1.0)]), 0.04)
+                .with_velocity(Curve::from_points(&[(0.0, 1.0), (0.4, 0.92), (0.8, 0.68), (1.0, 0.48)])),
             thickness_fx: Effector::pressure_curve(Curve::from_points(&[(0.0, 0.0), (0.35, 0.0), (0.66, 0.95), (1.0, 1.0)]), 0.35),
             ..base
         },
         P::NibPen => BrushParams {
-            size: 8.0, interval: 0.10, stabilization: 3.0, taper_start: 0.0, taper_min: 0.2,
-            size_fx: Effector::pressure_curve(Curve::from_points(&[(0.0, 0.0), (0.18, 0.4), (0.7, 0.96), (1.0, 1.0)]), 0.08),
+            size: 8.0, interval: 0.10, stabilization: 2.5, taper_start: 0.0, taper_min: 0.2,
+            size_fx: Effector::pressure_curve(Curve::from_points(&[(0.0, 0.0), (0.18, 0.4), (0.7, 0.96), (1.0, 1.0)]), 0.06),
             ..base
         },
         P::RoughPen => BrushParams {
             size: 12.0, hardness: 0.9, interval: 0.10, stabilization: 2.0, taper_start: 0.0, taper_min: 0.3,
             tip: TipParams { tips: vec![img(ProcTip::Bristle)], thickness: 0.9, follow_direction: true, ..TipParams::default() },
-            size_fx: Effector::pressure(0.30).with_velocity(Curve::from_points(&[(0.0, 1.0), (0.3, 1.0), (1.0, 0.45)])).with_random(0.15),
+            size_fx: Effector::pressure(0.25).with_velocity(Curve::from_points(&[(0.0, 1.0), (0.3, 1.0), (1.0, 0.45)])).with_random(0.15),
             ..base
         },
         P::Marker => BrushParams {
-            size: 20.0, interval: 0.10, stabilization: 3.0,
+            size: 20.0, interval: 0.10, stabilization: 2.0,
             tip: TipParams { thickness: 0.8, ..TipParams::default() },
             size_fx: Effector::pressure(0.70),
             flow_fx: Effector::velocity_inv(0.0).with_velocity(Curve::from_points(&[(0.0, 1.0), (0.5, 1.0), (0.8, 0.5), (1.0, 0.4)])),
             ..base
         },
         P::FlatMarker => BrushParams {
-            size: 50.0, opacity: 0.85, flow: 1.0, hardness: 0.7, interval: 0.05, stabilization: 3.0, blend: StrokeBlend::Multiply,
+            size: 50.0, opacity: 0.85, flow: 1.0, hardness: 0.7, interval: 0.05, stabilization: 2.0, blend: StrokeBlend::Multiply,
             tip: TipParams { thickness: 0.3, ..TipParams::default() },
             size_fx: Effector::pressure_curve(Curve::from_points(&[(0.0, 0.0), (0.56, 0.06), (0.93, 0.6), (1.0, 1.0)]), 0.6),
             texture: tex(PaperKind::Canvas, 0.44, 0.25, 0.0, false),
@@ -176,14 +177,14 @@ pub fn params_for(preset: BrushPreset) -> BrushParams {
 
         // ----- Acuarela ----------------------------------------------------------------------
         P::RoundWatercolor => BrushParams {
-            size: 80.0, opacity: 0.8, flow: 0.6, hardness: 0.6, interval: 0.10, stabilization: 3.0, blend: StrokeBlend::Multiply,
+            size: 80.0, opacity: 0.8, flow: 0.6, hardness: 0.6, interval: 0.10, stabilization: 0.0, blend: StrokeBlend::Multiply,
             texture: tex(PaperKind::RoughPaper, 0.7, 1.0, 0.0, true),
             water_edge: WaterEdge { enabled: true, radius: 2.0, alpha_power: 0.30, value_power: 0.25, blur: 0.0 },
             mix: MixParams { mix_color: 0.3, ..MixParams::default() },
             ..base
         },
         P::FlatWatercolor => BrushParams {
-            size: 100.0, opacity: 0.7, flow: 1.0, hardness: 0.5, interval: 0.05, stabilization: 3.0, blend: StrokeBlend::Multiply,
+            size: 100.0, opacity: 0.7, flow: 1.0, hardness: 0.5, interval: 0.05, stabilization: 0.0, blend: StrokeBlend::Multiply,
             tip: shaped(ProcTip::FlatBrush, 0.22, 90.0, false),
             texture: tex(PaperKind::RoughPaper, 0.6, 1.0, 0.0, true),
             water_edge: WaterEdge { enabled: true, radius: 2.0, alpha_power: 0.35, value_power: 0.25, blur: 0.0 },
@@ -191,7 +192,7 @@ pub fn params_for(preset: BrushPreset) -> BrushParams {
             ..base
         },
         P::SoftBleed => BrushParams {
-            size: 120.0, opacity: 0.8, flow: 0.5, hardness: 0.3, interval: 0.15, stabilization: 3.0, blend: StrokeBlend::Multiply,
+            size: 120.0, opacity: 0.8, flow: 0.5, hardness: 0.3, interval: 0.15, stabilization: 0.0, blend: StrokeBlend::Multiply,
             tip: tip(img(ProcTip::Bleed)),
             flow_fx: Effector::pressure(0.2),
             texture: tex(PaperKind::RoughPaper, 0.8, 1.0, 0.0, true),
@@ -200,7 +201,7 @@ pub fn params_for(preset: BrushPreset) -> BrushParams {
             ..base
         },
         P::WetWash => BrushParams {
-            size: 120.0, opacity: 0.7, flow: 1.0, hardness: 0.4, interval: 0.05, stabilization: 3.0, blend: StrokeBlend::Multiply,
+            size: 120.0, opacity: 0.7, flow: 1.0, hardness: 0.4, interval: 0.05, stabilization: 0.0, blend: StrokeBlend::Multiply,
             tip: tip(TipShape::Gauss),
             spray: SprayParams { enabled: true, particle_size: 16.0, density: 0.12, bias: -0.5, size_random: 0.4 },
             texture: tex(PaperKind::RoughPaper, 0.54, 1.0, 0.0, true),
@@ -209,7 +210,7 @@ pub fn params_for(preset: BrushPreset) -> BrushParams {
             ..base
         },
         P::WateryBrush => BrushParams {
-            size: 120.0, opacity: 0.75, flow: 0.7, hardness: 0.5, interval: 0.15, stabilization: 3.0,
+            size: 120.0, opacity: 0.75, flow: 0.7, hardness: 0.5, interval: 0.15, stabilization: 0.0,
             tip: tip(img(ProcTip::Bleed)),
             texture: tex(PaperKind::Paper, 0.7, 1.0, 0.0, true),
             water_edge: WaterEdge { enabled: true, radius: 2.0, alpha_power: 0.10, value_power: 0.35, blur: 0.0 },
@@ -266,13 +267,13 @@ pub fn params_for(preset: BrushPreset) -> BrushParams {
 
         // ----- Pintura gruesa (mezcla de color: ver brush_engine/mix.rs) ----------------------
         P::MixBrush => BrushParams {
-            size: 60.0, flow: 1.0, hardness: 0.7, interval: 0.06, stabilization: 3.0,
+            size: 60.0, flow: 1.0, hardness: 0.7, interval: 0.06, stabilization: 0.0,
             size_fx: Effector::pressure(0.3),
             mix: MixParams { mix_color: 0.6, paint_amount: 0.7, color_stretch: 0.5, blur: 0.0, perceptual: true },
             ..base
         },
         P::Gouache => BrushParams {
-            size: 50.0, flow: 1.0, hardness: 0.8, interval: 0.05, stabilization: 3.0,
+            size: 50.0, flow: 1.0, hardness: 0.8, interval: 0.05, stabilization: 0.0,
             tip: shaped(ProcTip::GouacheBlock, 1.0, 45.0, false),
             size_fx: Effector::pressure(0.4),
             texture: tex(PaperKind::Canvas, 0.2, 1.0, 0.0, false),
@@ -280,7 +281,7 @@ pub fn params_for(preset: BrushPreset) -> BrushParams {
             ..base
         },
         P::DryGouache => BrushParams {
-            size: 50.0, flow: 0.9, hardness: 0.8, interval: 0.05, stabilization: 3.0,
+            size: 50.0, flow: 0.9, hardness: 0.8, interval: 0.05, stabilization: 0.0,
             tip: shaped(ProcTip::GouacheBlock, 1.0, 45.0, false),
             size_fx: Effector::pressure(0.4),
             texture: tex(PaperKind::RoughPaper, 0.6, 1.0, 0.2, false),
@@ -288,7 +289,7 @@ pub fn params_for(preset: BrushPreset) -> BrushParams {
             ..base
         },
         P::OilPaint => BrushParams {
-            size: 60.0, flow: 1.0, hardness: 0.85, interval: 0.05, stabilization: 3.0,
+            size: 60.0, flow: 1.0, hardness: 0.85, interval: 0.05, stabilization: 0.0,
             tip: shaped(ProcTip::OilTufts, 0.65, 70.0, false),
             size_fx: Effector::pressure(0.4),
             texture: tex(PaperKind::Impasto, 0.25, 1.0, 0.0, false),
@@ -296,7 +297,7 @@ pub fn params_for(preset: BrushPreset) -> BrushParams {
             ..base
         },
         P::ThickOil => BrushParams {
-            size: 70.0, flow: 1.0, hardness: 0.9, interval: 0.04, stabilization: 3.0,
+            size: 70.0, flow: 1.0, hardness: 0.9, interval: 0.04, stabilization: 0.0,
             tip: shaped(ProcTip::OilBrush, 0.4, 70.0, false),
             size_fx: Effector::pressure(0.4),
             texture: tex(PaperKind::Impasto, 0.45, 1.0, 0.2, false),
@@ -310,7 +311,7 @@ pub fn params_for(preset: BrushPreset) -> BrushParams {
             ..base
         },
         P::PaintApply => BrushParams {
-            size: 50.0, flow: 1.0, hardness: 0.9, interval: 0.05, stabilization: 3.0,
+            size: 50.0, flow: 1.0, hardness: 0.9, interval: 0.05, stabilization: 0.0,
             size_fx: Effector::pressure(0.4),
             mix: MixParams { mix_color: 0.8, paint_amount: 0.5, color_stretch: 0.9, blur: 0.0, perceptual: true },
             ..base

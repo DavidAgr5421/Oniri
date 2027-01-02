@@ -129,6 +129,8 @@ impl ToolState {
             eraser: self.is_eraser,
             barrel: !self.held_buttons.is_empty(),
             in_contact,
+            client_pos_px: None,
+            time_us: super::now_us(),
         }
     }
 

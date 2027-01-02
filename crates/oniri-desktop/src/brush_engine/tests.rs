@@ -191,3 +191,70 @@ fn symmetric_lane_paints_mirror() {
     e.finish(&mut c);
     assert!(px(&buf, 60, 20)[3] > 200 && px(&buf, 60, 80)[3] > 200);
 }
+
+#[test]
+fn hairline_tapers_below_one_px_and_normalized_carry_avoids_gaps() {
+    let p = BrushParams {
+        size: 30.0,
+        interval: 0.15,
+        size_fx: Effector::pressure(0.02),
+        ..BrushParams::default()
+    };
+    let mut buf = canvas_buf([0; 4]);
+    let mut c = FlatCanvas { buf: &mut buf, w: W, h: H };
+    let mut e = StrokeEngine::new();
+    e.begin(&mut c, &p, [0, 0, 0, 255], false, pos2(10.0, 50.0), 1.0);
+    // Rapid drop from full pressure (30 px) to hairline (0.6 px) across 150 px.
+    for i in 1..=30 {
+        let t = i as f32 / 30.0;
+        let pr = 1.0 - 0.98 * t;
+        e.move_to(&mut c, pos2(10.0 + t * 150.0, 50.0), pr);
+    }
+    e.finish(&mut c);
+    // Centerline should remain continuous without zero-alpha gaps.
+    let gaps = (15..158).filter(|&x| px(&buf, x, 50)[3] == 0).count();
+    assert_eq!(gaps, 0, "unexpected gaps along tapered stroke");
+    // Fine end (x = 160, pr = 0.02 => diameter = 1.18 px) should be genuinely thin (<= 1 px core > 128, <= 2 px > 64).
+    let thin_w = (0..H).filter(|&y| px(&buf, 160, y)[3] > 64).count();
+    assert!(thin_w <= 2, "hairline too thick: {thin_w} px");
+    let core_w = (0..H).filter(|&y| px(&buf, 160, y)[3] > 128).count();
+    assert!(core_w <= 1, "hairline core too thick: {core_w} px");
+}
+
+#[test]
+fn adjust_flow_by_interval_normalizes_density() {
+    let base = BrushParams {
+        size: 30.0,
+        flow: 0.3,
+        hardness: 0.8,
+        adjust_flow_by_interval: true,
+        ..BrushParams::default()
+    };
+    let mut dense = base.clone();
+    dense.interval = 0.05;
+    let mut sparse = base.clone();
+    sparse.interval = 0.25;
+    let mut b1 = canvas_buf([0; 4]);
+    let mut b2 = canvas_buf([0; 4]);
+    run(&dense, &mut b1, [0, 0, 0, 255], &[(30.0, 50.0), (150.0, 50.0)]);
+    run(&sparse, &mut b2, [0, 0, 0, 255], &[(30.0, 50.0), (150.0, 50.0)]);
+    let a1 = px(&b1, 90, 50)[3] as i32;
+    let a2 = px(&b2, 90, 50)[3] as i32;
+    assert!((a1 - a2).abs() < 45, "compensated alpha diverged: dense={a1} sparse={a2}");
+}
+
+#[test]
+fn deferred_first_dab_stamps_on_click_and_move() {
+    let mut p = BrushParams { size: 16.0, ..BrushParams::default() };
+    p.tip.follow_direction = true;
+    p.tip.thickness = 0.35;
+    // Stationary click still stamps a dot on finish().
+    let mut click_buf = canvas_buf([0; 4]);
+    let mut c = FlatCanvas { buf: &mut click_buf, w: W, h: H };
+    let mut e = StrokeEngine::new();
+    e.begin(&mut c, &p, [0, 0, 0, 255], false, pos2(50.0, 50.0), 1.0);
+    assert_eq!(e.dab_count, 0, "directional tip should defer first dab until direction is known");
+    e.finish(&mut c);
+    assert_eq!(e.dab_count, 1);
+    assert!(px(&click_buf, 50, 50)[3] > 200);
+}

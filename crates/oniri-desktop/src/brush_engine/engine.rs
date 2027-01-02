@@ -289,10 +289,15 @@ struct Lane {
     last: [f32; 2],
     last_pressure: f32,
     path_len: f32,
+    /// Fracción normalizada (0..1) pendiente hasta el siguiente sello.
     carry: f32,
+    /// Paso efectivo (px) del último sello, para integrar espaciado normalizado.
+    last_step: f32,
     dir_angle: f32,
     have_dir: bool,
     speed: f32,
+    /// Primer sello diferido para puntas que siguen la dirección del trazo.
+    pending_first_dab: Option<([f32; 2], f32)>,
 }
 
 pub struct StrokeEngine {
@@ -320,6 +325,8 @@ pub struct StrokeEngine {
     hook: Option<Box<dyn DabHook>>,
     /// Modo reemplazo (ver `CompositeCfg::replace`); el llamante lo fija antes de `begin`.
     pub replace: bool,
+    /// Velocidad normalizada externa (0..1) desde el estabilizador temporal en pantalla.
+    pub external_speed: Option<f32>,
     /// Sellos estampados en el trazo actual (diagnóstico / tests).
     pub dab_count: u32,
 }
@@ -352,6 +359,7 @@ impl StrokeEngine {
             edge: None,
             hook: None,
             replace: false,
+            external_speed: None,
             dab_count: 0,
         }
     }
@@ -394,15 +402,23 @@ impl StrokeEngine {
             self.lut = texture_lut(&self.p.texture);
         }
         self.edge = None;
-        self.lane = Lane { last: [pos.x, pos.y], last_pressure: pressure, ..Lane::default() };
+        self.external_speed = None;
+        self.lane = Lane { last: [pos.x, pos.y], last_pressure: pressure, carry: 1.0, last_step: 1.0, ..Lane::default() };
         self.lanes.clear();
         self.tip_counter = 0;
         self.dirty = None;
         self.total = None;
         self.dab_count = 0;
         self.active = true;
+        // Para puntas direccionales (sin cinta), difiere el primer sello hasta conocer la dirección real.
+        let defer_first = self.p.tip.follow_direction && self.p.deco.ribbon.is_none() && self.hook.is_none();
+        if defer_first {
+            self.lane.pending_first_dab = Some(([pos.x, pos.y], pressure));
+            return None;
+        }
         let step = self.dab(canvas, pos.x, pos.y, pressure, 0.0);
-        self.lane.carry = step;
+        self.lane.last_step = step.max(0.25);
+        self.lane.carry = 1.0;
         self.flush(canvas)
     }
 
@@ -422,22 +438,50 @@ impl StrokeEngine {
         if self.lane.have_dir {
             let mut d = target - self.lane.dir_angle;
             d = (d + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI;
-            self.lane.dir_angle += d * 0.4;
+            // Suavizado angular basado en distancia (invariante a la densidad de subdivisión).
+            let dir_alpha = 1.0 - (-len / 4.0).exp();
+            self.lane.dir_angle += d * dir_alpha;
         } else {
             self.lane.dir_angle = target;
             self.lane.have_dir = true;
         }
-        // Velocidad: px por muestra de entrada normalizados (24 px ≈ rápido), suavizados.
-        self.lane.speed += ((len / 24.0).min(1.5) - self.lane.speed) * 0.3;
-        let p0 = self.lane.last_pressure;
-        let mut t = self.lane.carry;
-        while t <= len {
-            let f = t / len;
-            let pr = p0 + (pressure - p0) * f;
-            let step = self.dab(canvas, x0 + dx * f, y0 + dy * f, pr, self.lane.path_len + t);
-            t += step;
+        // Si se difirió el primer sello de una punta direccional, estamparlo ahora con dirección real.
+        if let Some((fp, fpr)) = self.lane.pending_first_dab.take() {
+            let step = self.dab(canvas, fp[0], fp[1], fpr, 0.0);
+            self.lane.last_step = step.max(0.25);
+            self.lane.carry = 1.0;
         }
-        self.lane.carry = t - len;
+        // Velocidad: usar velocidad real temporal del estabilizador cuando esté disponible.
+        if let Some(ext) = self.external_speed {
+            self.lane.speed = ext.clamp(0.0, 1.0);
+        } else {
+            self.lane.speed += ((len / 24.0).min(1.5) - self.lane.speed) * 0.3;
+        }
+        let p0 = self.lane.last_pressure;
+        // Integración normalizada del espaciado (estilo Krita KisDistanceInformation):
+        // evita huecos o acumulaciones bruscas cuando la presión cambia rápido.
+        let mut s = 0.0f32;
+        let mut carry = self.lane.carry.max(0.0);
+        let mut cur_step = self.lane.last_step.max(0.25);
+        while s < len {
+            let needed = carry * cur_step;
+            if needed <= len - s + 1e-4 {
+                s += needed.max(0.0);
+                let f = (s / len).clamp(0.0, 1.0);
+                let pr = p0 + (pressure - p0) * f;
+                let next_step = self.dab(canvas, x0 + dx * f, y0 + dy * f, pr, self.lane.path_len + s).max(0.25);
+                cur_step = next_step;
+                carry = 1.0;
+                if needed < 1e-4 {
+                    s += cur_step;
+                }
+            } else {
+                carry -= (len - s) / cur_step;
+                s = len;
+            }
+        }
+        self.lane.carry = carry.clamp(0.0, 1.0);
+        self.lane.last_step = cur_step;
         self.lane.path_len += len;
         self.lane.last = [pos.x, pos.y];
         self.lane.last_pressure = pressure;
@@ -449,11 +493,12 @@ impl StrokeEngine {
         if !self.active {
             return (0, None);
         }
-        self.lanes.push(Lane { last: [pos.x, pos.y], last_pressure: pressure, ..Lane::default() });
+        self.lanes.push(Lane { last: [pos.x, pos.y], last_pressure: pressure, carry: 1.0, last_step: 1.0, ..Lane::default() });
         let i = self.lanes.len();
         std::mem::swap(&mut self.lane, &mut self.lanes[i - 1]);
         let step = self.dab(canvas, pos.x, pos.y, pressure, 0.0);
-        self.lane.carry = step;
+        self.lane.last_step = step.max(0.25);
+        self.lane.carry = 1.0;
         std::mem::swap(&mut self.lane, &mut self.lanes[i - 1]);
         (i, self.flush(canvas))
     }
@@ -474,6 +519,10 @@ impl StrokeEngine {
     pub fn finish(&mut self, canvas: &mut dyn Canvas) -> Option<Rect> {
         if !self.active {
             return None;
+        }
+        // Si fue un clic estacionario con punta direccional, estampa el punto al soltar.
+        if let Some((fp, fpr)) = self.lane.pending_first_dab.take() {
+            self.dab(canvas, fp[0], fp[1], fpr, 0.0);
         }
         let mut out = self.flush(canvas);
         if self.p.water_edge.enabled && self.blend != StrokeBlend::Erase && compute_edges(&mut self.buf, &self.p.water_edge) {
@@ -556,15 +605,20 @@ impl StrokeEngine {
         } else {
             1.0
         };
-        let diameter = (p.size * size_f * taper).max(0.5);
+        let diameter = (p.size * size_f * taper).max(0.35);
         let thick = (p.tip.thickness * p.thickness_fx.factor(&inp, self.rng.next_f32())).clamp(0.05, 1.0);
-        let flow = p.flow * p.flow_fx.factor(&inp, self.rng.next_f32()) * p.opacity_fx.factor(&inp, self.rng.next_f32());
+        let mut flow = p.flow * p.flow_fx.factor(&inp, self.rng.next_f32()) * p.opacity_fx.factor(&inp, self.rng.next_f32());
         let tex_density = p.texture.density * p.texture_fx.factor(&inp, self.rng.next_f32());
         let rot_rand = if p.tip.random_rotation > 0.0 { self.rng.signed() * p.tip.random_rotation * std::f32::consts::PI } else { 0.0 };
         let follow = p.tip.follow_direction && self.lane.have_dir;
         let tilt_angle = if p.tip.follow_tilt && self.tilt > crate::pen::TILT_MIN { self.azimuth } else { 0.0 };
         let mut angle = p.tip.rotation.to_radians() + rot_rand + if follow { self.lane.dir_angle } else { 0.0 } + tilt_angle;
         let step = if p.deco.ribbon.is_some() { RIBBON_STEP } else { p.step_px(diameter) };
+        if p.adjust_flow_by_interval && flow < 0.999 && p.deco.ribbon.is_none() {
+            let ref_step = (diameter * 0.10).max(0.5);
+            let ratio = (step / ref_step).clamp(0.1, 4.0);
+            flow = 1.0 - (1.0 - flow.clamp(0.0, 1.0)).powf(ratio);
+        }
         let spray = p.spray.clone();
         let hardness = p.hardness.clamp(0.0, 1.0);
         let texture_on = p.texture.enabled && !p.texture.per_stroke;
@@ -672,7 +726,7 @@ impl StrokeEngine {
                 let pr = (pr0 * (1.0 - spray.size_random * self.rng.next_f32())).max(0.35);
                 let (px, py) = (x + a.cos() * rr, y + a.sin() * rr);
                 let rect = stamp_shape(&mut self.buf, canvas, px, py, pr + 1.5, flow, color, const_color, tex_ref, dual_ref, patch_ref, move |dx, dy| {
-                    edge_coverage(pr, (dx * dx + dy * dy).sqrt(), 0.75, 0.0)
+                    edge_coverage(pr, (dx * dx + dy * dy).sqrt(), 0.5, 0.0)
                 });
                 if let Some(rc) = rect {
                     dirty = Some(union(dirty, rc));
@@ -686,11 +740,16 @@ impl StrokeEngine {
                 TipShape::Round => {
                     let soft = (1.0 - hardness) * r;
                     let inv_thick = 1.0 / thick;
-                    let outer_r = r + 1.0;
+                    let outer_r = r + 0.75;
                     let outer_r2 = outer_r * outer_r;
-                    let inner_r = (r - soft - 1.0).max(0.0);
+                    let inner_r = (r - soft - 0.75).max(0.0);
                     let inner_r2 = inner_r * inner_r;
-                    stamp_shape(&mut self.buf, canvas, x, y, r + 2.0, flow, color, const_color, tex_ref, dual_ref, patch_ref, move |dx, dy| {
+                    let dab_flow = if diameter < 1.2 {
+                        flow * (diameter / 1.2).clamp(0.18, 1.0)
+                    } else {
+                        flow
+                    };
+                    stamp_shape(&mut self.buf, canvas, x, y, r + 1.5, dab_flow, color, const_color, tex_ref, dual_ref, patch_ref, move |dx, dy| {
                         let u = dx * cs + dy * sn;
                         let v = (-dx * sn + dy * cs) * inv_thick;
                         let d2 = u * u + v * v;
@@ -700,7 +759,7 @@ impl StrokeEngine {
                         if inner_r > 0.0 && d2 <= inner_r2 {
                             return 1.0;
                         }
-                        edge_coverage(r, d2.sqrt(), 0.75, soft)
+                        edge_coverage(r, d2.sqrt(), 0.5, soft)
                     })
                 }
                 TipShape::Gauss => stamp_shape(&mut self.buf, canvas, x, y, r * 1.6 + 2.0, flow, color, const_color, tex_ref, dual_ref, patch_ref, move |dx, dy| {

@@ -31,7 +31,7 @@ pub use history::HistoryCompressorCore;
 pub use resample::{ResampleMode, TransformResampleCore};
 pub use ruler::RulerCore;
 pub use selection::SelectionCore;
-pub use stabilizer::StrokeStabilizerCore;
+pub use stabilizer::{StabilizerConfig, StrokeStabilizerCore};
 pub use tile_canvas::SparseTileGrid;
 pub use timeline_core::TimelineCore;
 
@@ -1754,6 +1754,83 @@ mod tests {
         let (ax, ay) = stab.delay_anchor();
         assert!((ax - 20.0).abs() < 1e-4 && ay.abs() < 1e-4, "{ax}, {ay}");
         assert_eq!(stab_points(&stab), vec![[20.0, 0.0, 0.8]]);
+    }
+
+    #[test]
+    fn test_stabilizer_timed_rate_invariance() {
+        let cfg = StabilizerConfig {
+            stabilization: 6.0,
+            zoom: 1.0,
+            by_speed: true,
+            by_zoom: true,
+            smooth_pressure: true,
+            delay_radius_doc: 0.0,
+            finish_line: true,
+            stickness: 0.0,
+            is_pen: true,
+        };
+        let eval_at_hz = |hz: u64| {
+            let mut s = StrokeStabilizerCore::new();
+            s.begin_stroke_timed(0.0, 0.0, 0.5, 0);
+            let dur_us = 250_000u64; // 250 ms
+            let steps = (dur_us * hz) / 1_000_000;
+            for i in 1..=steps {
+                let t = (i * 1_000_000) / hz;
+                let frac = t as f32 / dur_us as f32;
+                let x = frac * 250.0;
+                let y = (frac * std::f32::consts::PI).sin() * 40.0;
+                s.add_raw_point_timed(x, y, 0.5 + 0.3 * frac, t, cfg);
+            }
+            (s.emitted_tip(), s.screen_speed_px_s())
+        };
+        let (tip60, spd60) = eval_at_hz(60);
+        let (tip240, spd240) = eval_at_hz(240);
+        let dx = (tip60.0 - tip240.0).abs();
+        let dy = (tip60.1 - tip240.1).abs();
+        assert!(dx < 6.0 && dy < 6.0, "60Hz={tip60:?} vs 240Hz={tip240:?}");
+        assert!((spd60 - spd240).abs() / spd240.max(1.0) < 0.15, "spd60={spd60} vs spd240={spd240}");
+    }
+
+    #[test]
+    fn test_stabilizer_timed_speed_attenuates_lag() {
+        let mut slow_by_spd = StrokeStabilizerCore::new();
+        let mut no_by_spd = StrokeStabilizerCore::new();
+        slow_by_spd.begin_stroke_timed(0.0, 0.0, 1.0, 0);
+        no_by_spd.begin_stroke_timed(0.0, 0.0, 1.0, 0);
+        let cfg_on = StabilizerConfig { stabilization: 12.0, zoom: 1.0, by_speed: true, ..Default::default() };
+        let cfg_off = StabilizerConfig { stabilization: 12.0, zoom: 1.0, by_speed: false, ..Default::default() };
+        for i in 1..=20u64 {
+            let t = i * 4_000; // 250 Hz
+            let x = i as f32 * 10.0; // 2500 px/s flick
+            slow_by_spd.add_raw_point_timed(x, 0.0, 1.0, t, cfg_on);
+            no_by_spd.add_raw_point_timed(x, 0.0, 1.0, t, cfg_off);
+        }
+        assert!(
+            slow_by_spd.emitted_tip().0 > no_by_spd.emitted_tip().0 + 15.0,
+            "by_speed={} should lead off={}",
+            slow_by_spd.emitted_tip().0,
+            no_by_spd.emitted_tip().0
+        );
+    }
+
+    #[test]
+    fn test_stabilizer_prediction_damps_sharp_turns() {
+        let mut s = StrokeStabilizerCore::new();
+        s.begin_stroke_timed(0.0, 0.0, 0.8, 0);
+        let cfg = StabilizerConfig { stabilization: 6.0, zoom: 1.0, by_speed: true, ..Default::default() };
+        let mut pts = Vec::new();
+        for i in 1..=10u64 {
+            s.add_raw_point_timed(i as f32 * 12.0, 0.0, 0.8, i * 4_000, cfg);
+        }
+        s.prediction_points(24.0, &mut pts);
+        let straight_last = *pts.last().unwrap();
+        assert!(straight_last[0] > s.raw_last().0 + 1.0, "straight should predict forward: {straight_last:?}");
+        // 90° sharp corner must cancel forward overshoot beyond raw_last.
+        s.add_raw_point_timed(120.0, 30.0, 0.8, 44_000, cfg);
+        s.prediction_points(24.0, &mut pts);
+        if let Some(last) = pts.last() {
+            assert!((last[0] - s.raw_last().0).abs() < 0.05 && (last[1] - s.raw_last().1).abs() < 0.05, "corner={last:?} raw={:?}", s.raw_last());
+        }
     }
 
     #[test]

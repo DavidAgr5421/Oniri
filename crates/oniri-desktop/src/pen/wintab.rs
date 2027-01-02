@@ -28,13 +28,55 @@ const PK_TIME: u32 = 0x0004;
 const PK_CHANGED: u32 = 0x0008;
 const PK_CURSOR: u32 = 0x0020;
 const PK_BUTTONS: u32 = 0x0040;
+const PK_X: u32 = 0x0080;
+const PK_Y: u32 = 0x0100;
 const PK_NORMAL_PRESSURE: u32 = 0x0400;
 const PK_ORIENTATION: u32 = 0x1000;
 
 /// Packet fields requested from Wintab. Omitting `PK_CONTEXT` keeps every field 4-byte aligned
-/// (36 bytes total on both x86 and x64 with zero handle padding ambiguity).
-const PKT_DATA: u32 =
-    PK_STATUS | PK_TIME | PK_CHANGED | PK_CURSOR | PK_BUTTONS | PK_NORMAL_PRESSURE | PK_ORIENTATION;
+/// (44 bytes total on both x86 and x64 with zero handle padding ambiguity).
+const PKT_DATA: u32 = PK_STATUS
+    | PK_TIME
+    | PK_CHANGED
+    | PK_CURSOR
+    | PK_BUTTONS
+    | PK_X
+    | PK_Y
+    | PK_NORMAL_PRESSURE
+    | PK_ORIENTATION;
+
+const SM_XVIRTUALSCREEN: i32 = 76;
+const SM_YVIRTUALSCREEN: i32 = 77;
+const SM_CXVIRTUALSCREEN: i32 = 78;
+const SM_CYVIRTUALSCREEN: i32 = 79;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct WinPoint {
+    x: i32,
+    y: i32,
+}
+
+#[link(name = "user32")]
+extern "system" {
+    fn ClientToScreen(hwnd: isize, lp_point: *mut WinPoint) -> i32;
+    fn GetSystemMetrics(n_index: i32) -> i32;
+}
+
+pub(super) fn client_origin_screen(hwnd: isize) -> Option<[f32; 2]> {
+    if hwnd == 0 {
+        return None;
+    }
+    let mut pt = WinPoint { x: 0, y: 0 };
+    // SAFETY: `pt` is a valid stack POINT passed to Win32 `ClientToScreen`.
+    unsafe {
+        if ClientToScreen(hwnd, &mut pt) != 0 {
+            Some([pt.x as f32, pt.y as f32])
+        } else {
+            None
+        }
+    }
+}
 
 const MAX_BATCH: usize = 64;
 
@@ -95,7 +137,7 @@ struct LogContextW {
     lc_sys_sens_y: u32,
 }
 
-/// Exact Wintab packet matching `PKT_DATA` ascending bit order (36 bytes).
+/// Exact Wintab packet matching `PKT_DATA` ascending bit order (44 bytes).
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 struct Packet {
@@ -104,6 +146,8 @@ struct Packet {
     pk_changed: u32,
     pk_cursor: u32,
     pk_buttons: u32,
+    pk_x: i32,
+    pk_y: i32,
     pk_normal_pressure: u32,
     pk_orientation: Orientation,
 }
@@ -151,11 +195,18 @@ impl WintabLib {
 pub(super) struct WintabState {
     lib: WintabLib,
     hctx: isize,
+    hwnd: isize,
     pub device_name: String,
     pub pressure_min: i32,
     pub pressure_max: i32,
     orient_az_max: i32,
     orient_alt_max: i32,
+    out_org: [i32; 2],
+    out_ext: [i32; 2],
+    sys_org: [i32; 2],
+    sys_ext: [i32; 2],
+    last_pkt_time_ms: Option<u32>,
+    last_time_us: u64,
     pub in_proximity: bool,
     pub packets_received: u64,
 }
@@ -187,6 +238,27 @@ impl WintabState {
             lc.lc_move_mask = PKT_DATA;
             lc.lc_btn_dn_mask = u32::MAX;
             lc.lc_btn_up_mask = u32::MAX;
+
+            // Preserve full hardware resolution in output axes and map onto virtual desktop.
+            let sys_org = if lc.lc_sys_ext_x > 0 && lc.lc_sys_ext_y > 0 {
+                [lc.lc_sys_org_x, lc.lc_sys_org_y]
+            } else {
+                [GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN)]
+            };
+            let sys_ext = if lc.lc_sys_ext_x > 0 && lc.lc_sys_ext_y > 0 {
+                [lc.lc_sys_ext_x, lc.lc_sys_ext_y]
+            } else {
+                [GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1), GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1)]
+            };
+            let out_org = [0, 0];
+            let out_ext = [
+                lc.lc_in_ext_x.abs().max(sys_ext[0]),
+                lc.lc_in_ext_y.abs().max(sys_ext[1]),
+            ];
+            lc.lc_out_org_x = out_org[0];
+            lc.lc_out_org_y = out_org[1];
+            lc.lc_out_ext_x = out_ext[0];
+            lc.lc_out_ext_y = out_ext[1];
 
             // Query device name (UTF-16).
             let mut name_buf = [0u16; 128];
@@ -224,11 +296,18 @@ impl WintabState {
             Some(Self {
                 lib,
                 hctx,
+                hwnd,
                 device_name,
                 pressure_min,
                 pressure_max,
                 orient_az_max,
                 orient_alt_max,
+                out_org,
+                out_ext,
+                sys_org,
+                sys_ext,
+                last_pkt_time_ms: None,
+                last_time_us: 0,
                 in_proximity: false,
                 packets_received: 0,
             })
@@ -260,13 +339,15 @@ impl WintabState {
             return;
         }
         // SAFETY: `buf` holds `MAX_BATCH` initialized `Packet` structs matching `PKT_DATA`.
+        let origin = client_origin_screen(self.hwnd);
+        let now = super::now_us();
         unsafe {
             let mut buf = [Packet::default(); MAX_BATCH];
             let got = (self.lib.wt_packets_get)(self.hctx, MAX_BATCH as i32, buf.as_mut_ptr() as *mut c_void);
             if got > 0 {
                 let n = (got as usize).min(MAX_BATCH);
                 for pkt in &buf[..n] {
-                    out.push(self.packet_to_sample(pkt));
+                    out.push(self.packet_to_sample(pkt, origin, now));
                 }
                 self.packets_received = self.packets_received.saturating_add(n as u64);
                 return;
@@ -274,13 +355,30 @@ impl WintabState {
             let target_ctx = if hctx_msg != 0 { hctx_msg } else { self.hctx };
             let mut single = Packet::default();
             if (self.lib.wt_packet)(target_ctx, serial, &mut single as *mut Packet as *mut c_void) != 0 {
-                out.push(self.packet_to_sample(&single));
+                out.push(self.packet_to_sample(&single, origin, now));
                 self.packets_received = self.packets_received.saturating_add(1);
             }
         }
     }
 
-    fn packet_to_sample(&self, pkt: &Packet) -> PenSample {
+    fn packet_time_us(&mut self, pk_time_ms: u32, fallback_now_us: u64) -> u64 {
+        let t = match self.last_pkt_time_ms {
+            Some(prev_ms) if self.last_time_us > 0 => {
+                let dms = pk_time_ms.wrapping_sub(prev_ms);
+                if dms <= 500 {
+                    self.last_time_us.saturating_add(dms as u64 * 1000).max(fallback_now_us.saturating_sub(250_000))
+                } else {
+                    fallback_now_us
+                }
+            }
+            _ => fallback_now_us,
+        };
+        self.last_pkt_time_ms = Some(pk_time_ms);
+        self.last_time_us = t;
+        t
+    }
+
+    fn packet_to_sample(&mut self, pkt: &Packet, origin: Option<[f32; 2]>, fallback_now_us: u64) -> PenSample {
         let pressure = normalize_wintab_pressure(pkt.pk_normal_pressure, self.pressure_min, self.pressure_max);
         let in_contact = (pkt.pk_buttons & 0x01) != 0 || pressure > 0.0;
         let (tilt_x_deg, tilt_y_deg) = if self.orient_az_max > 0 && self.orient_alt_max > 0 {
@@ -293,6 +391,11 @@ impl WintabState {
         } else {
             (0.0, 0.0)
         };
+        let client_pos_px = origin.and_then(|o| {
+            wintab_xy_to_screen(pkt.pk_x, pkt.pk_y, self.out_org, self.out_ext, self.sys_org, self.sys_ext)
+                .map(|s| [s[0] - o[0], s[1] - o[1]])
+        });
+        let time_us = self.packet_time_us(pkt.pk_time, fallback_now_us);
         PenSample {
             pressure,
             tilt_x_deg,
@@ -301,6 +404,8 @@ impl WintabState {
             eraser: (pkt.pk_status & TPS_INVERT) != 0,
             barrel: (pkt.pk_buttons & 0x06) != 0,
             in_contact,
+            client_pos_px,
+            time_us,
         }
     }
 
@@ -318,6 +423,29 @@ impl WintabState {
 impl Drop for WintabState {
     fn drop(&mut self) {
         self.close();
+    }
+}
+
+/// Maps Wintab `(pk_x, pk_y)` (Y-up in output axis space) into sub-pixel virtual screen coords (Y-down).
+pub(crate) fn wintab_xy_to_screen(
+    pk_x: i32,
+    pk_y: i32,
+    out_org: [i32; 2],
+    out_ext: [i32; 2],
+    sys_org: [i32; 2],
+    sys_ext: [i32; 2],
+) -> Option<[f32; 2]> {
+    if out_ext[0] <= 0 || out_ext[1] <= 0 || sys_ext[0] <= 0 || sys_ext[1] <= 0 {
+        return None;
+    }
+    let nx = (pk_x - out_org[0]) as f64 / out_ext[0] as f64;
+    let ny = (pk_y - out_org[1]) as f64 / out_ext[1] as f64;
+    let sx = sys_org[0] as f64 + nx * sys_ext[0] as f64;
+    let sy = sys_org[1] as f64 + (1.0 - ny) * sys_ext[1] as f64;
+    if sx.is_finite() && sy.is_finite() {
+        Some([sx as f32, sy as f32])
+    } else {
+        None
     }
 }
 
@@ -387,6 +515,25 @@ mod tests {
         assert_eq!(size_of::<LogContextW>(), 212);
         assert_eq!(size_of::<Axis>(), 16);
         assert_eq!(size_of::<Orientation>(), 12);
-        assert_eq!(size_of::<Packet>(), 36);
+        assert_eq!(size_of::<Packet>(), 44);
+    }
+
+    #[test]
+    fn wintab_xy_maps_with_y_inversion_and_subpixel_precision() {
+        let out_org = [0, 0];
+        let out_ext = [19200, 10800];
+        let sys_org = [0, 0];
+        let sys_ext = [1920, 1080];
+        // Bottom-left in Wintab (0, 0) => (0, 1080) in Y-down screen coords.
+        let bl = wintab_xy_to_screen(0, 0, out_org, out_ext, sys_org, sys_ext).unwrap();
+        assert!((bl[0] - 0.0).abs() < 1e-3 && (bl[1] - 1080.0).abs() < 1e-3);
+        // Sub-pixel position: 100.5, 540.25.
+        let mid = wintab_xy_to_screen(1005, 5397, out_org, out_ext, sys_org, sys_ext).unwrap();
+        assert!((mid[0] - 100.5).abs() < 0.01 && (mid[1] - 540.3).abs() < 0.01, "{mid:?}");
+        // Negative multi-monitor virtual desktop origin.
+        let mm = wintab_xy_to_screen(9600, 10800, out_org, out_ext, [-1920, 0], [3840, 1080]).unwrap();
+        assert!((mm[0] - 0.0).abs() < 1e-3 && (mm[1] - 0.0).abs() < 1e-3, "{mm:?}");
+        // Degenerate extents rejected.
+        assert!(wintab_xy_to_screen(0, 0, out_org, [0, 100], sys_org, sys_ext).is_none());
     }
 }

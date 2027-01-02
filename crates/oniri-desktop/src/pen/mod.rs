@@ -42,6 +42,12 @@ const MAX_CURVE_POINTS: usize = 32;
 /// `pen.json` ocupa menos de 1 KB; un archivo mucho mayor se considera corrupto.
 const MAX_FILE_BYTES: u64 = 16 * 1024;
 
+/// Reloj monótono compartido en microsegundos para marcas de tiempo del lápiz.
+pub fn now_us() -> u64 {
+    static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    EPOCH.get_or_init(std::time::Instant::now).elapsed().as_micros() as u64
+}
+
 /// Una muestra del lápiz.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct PenSample {
@@ -60,6 +66,10 @@ pub struct PenSample {
     pub barrel: bool,
     /// Tocando la tableta (false = flotando).
     pub in_contact: bool,
+    /// Coordenadas sub-píxel de cliente en píxeles físicos (`None` si no están disponibles).
+    pub client_pos_px: Option<[f32; 2]>,
+    /// Marca de tiempo monótona en microsegundos (`0` si es sintética).
+    pub time_us: u64,
 }
 
 impl PenSample {
@@ -237,6 +247,14 @@ pub fn shutdown() {
     wayland::shutdown();
 }
 
+/// Activa o desactiva el temporizador de alta precisión (1 ms) en Windows durante trazos activos.
+pub fn set_high_res_timer(active: bool) {
+    #[cfg(windows)]
+    win::set_high_res_timer(active);
+    #[cfg(not(windows))]
+    let _ = active;
+}
+
 /// Aplica en caliente los ajustes de backend de tableta sin reiniciar.
 pub fn apply_settings(settings: &PenSettings) {
     #[cfg(windows)]
@@ -306,6 +324,10 @@ pub fn sample_for_mouse(entries: &[PenEntry], k: usize, n: usize) -> Option<PenS
     entries.get(i).map(|e| e.sample)
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// Ajustes globales del lápiz (`%APPDATA%\Oniri\pen.json`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -318,11 +340,24 @@ pub struct PenSettings {
     pub eraser_end: bool,
     /// Backend preferido en Windows (`Auto` usa Windows Ink y cae automáticamente a Wintab).
     pub tablet_api: TabletApi,
+    /// Vista previa curva de baja latencia entre la tinta confirmada y el cursor.
+    #[serde(default = "default_true")]
+    pub stroke_prediction: bool,
+    /// Temporizador de alta precisión (1 ms) durante trazos activos en Windows.
+    #[serde(default = "default_true")]
+    pub low_latency_timer: bool,
 }
 
 impl Default for PenSettings {
     fn default() -> Self {
-        Self { curve: Curve::linear(), use_tilt: true, eraser_end: true, tablet_api: TabletApi::Auto }
+        Self {
+            curve: Curve::linear(),
+            use_tilt: true,
+            eraser_end: true,
+            tablet_api: TabletApi::Auto,
+            stroke_prediction: true,
+            low_latency_timer: true,
+        }
     }
 }
 
@@ -497,7 +532,14 @@ mod tests {
         let s = PenSettings::from_json("{\"eraser_end\": false, \"curve\": {\"pts\": []}}");
         assert_eq!(s, PenSettings { eraser_end: false, ..Default::default() });
         // Ida y vuelta, por debajo de 1 KB.
-        let s = PenSettings { curve: Curve::gamma(2.0), use_tilt: false, eraser_end: false, tablet_api: TabletApi::Wintab };
+        let s = PenSettings {
+            curve: Curve::gamma(2.0),
+            use_tilt: false,
+            eraser_end: false,
+            tablet_api: TabletApi::Wintab,
+            stroke_prediction: false,
+            low_latency_timer: false,
+        };
         let text = serde_json::to_string(&s).unwrap();
         assert!(text.len() < 1024);
         assert_eq!(PenSettings::from_json(&text), s);

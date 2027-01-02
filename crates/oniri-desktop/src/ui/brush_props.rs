@@ -196,6 +196,9 @@ fn advanced(ui: &mut Ui, s: &mut BrushParams) {
         ui.selectable_value(&mut s.interval_mode, IntervalMode::Pixels, "Píxeles");
         ui.selectable_value(&mut s.interval_mode, IntervalMode::Auto, "Automático");
     });
+    widgets::check(ui, &mut s.adjust_flow_by_interval, "Ajustar densidad al intervalo");
+    widgets::check(ui, &mut s.stabilize_by_zoom, "Escalar estabilización con el zoom");
+    pct_slider(ui, "Afinado al levantar", &mut s.stickness, 0.0, 1.0);
 
     fold(ui, "bp_tip", "Punta", |ui| {
         let n = s.tip.tips.len();

@@ -443,6 +443,10 @@ impl OniriApp {
         }
         ui.checkbox(&mut self.pen_settings.use_tilt, "Usar la inclinación del lápiz");
         ui.checkbox(&mut self.pen_settings.eraser_end, "El extremo borrador borra");
+        ui.checkbox(&mut self.pen_settings.stroke_prediction, "Predicción visual de trazo (baja latencia)");
+        if cfg!(windows) {
+            ui.checkbox(&mut self.pen_settings.low_latency_timer, "Temporizador de alta precisión (1 ms)");
+        }
         ui.add_space(2.0);
         if ui.small_button("Reportar problema de tableta…").clicked() {
             open_bug = true;

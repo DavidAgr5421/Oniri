@@ -306,6 +306,21 @@ pub struct BrushParams {
     pub interval: f32,
     pub interval_mode: IntervalMode,
     pub stabilization: f32,
+    /// Reduce el retraso de estabilización al dibujar rápido (estilo CSP FlickerReductionBySpeed).
+    #[serde(default = "default_true")]
+    pub stabilize_by_speed: bool,
+    /// Escala el umbral mínimo de estabilización según el zoom (estilo CSP BrushRevisionByViewScale).
+    #[serde(default = "default_true")]
+    pub stabilize_by_zoom: bool,
+    /// Suaviza la presión en fase con la posición estabilizada.
+    #[serde(default = "default_true")]
+    pub smooth_pressure: bool,
+    /// Inercia / afinado suave al levantar rápido el lápiz (0..1, estilo CSP Stickness).
+    #[serde(default)]
+    pub stickness: f32,
+    /// Compensa la densidad por sello según el intervalo efectivo (estilo CSP AdjustFlowByInterval).
+    #[serde(default)]
+    pub adjust_flow_by_interval: bool,
     /// Retraso de línea (círculo de zona muerta).
     #[serde(default)]
     pub delay_enabled: bool,
@@ -348,6 +363,11 @@ impl Default for BrushParams {
             interval: 0.08,
             interval_mode: IntervalMode::Ratio,
             stabilization: 2.0,
+            stabilize_by_speed: true,
+            stabilize_by_zoom: true,
+            smooth_pressure: true,
+            stickness: 0.0,
+            adjust_flow_by_interval: false,
             delay_enabled: false,
             delay_radius: default_delay_radius(),
             finish_line: true,
@@ -380,7 +400,8 @@ impl BrushParams {
             IntervalMode::Pixels => self.interval,
             IntervalMode::Auto => diameter * (0.05 + 0.2 * (1.0 - self.hardness.clamp(0.0, 1.0))),
         };
-        s.max(0.75)
+        let floor = (diameter * 0.15).clamp(0.25, 0.75);
+        s.max(floor)
     }
 }
 

@@ -106,7 +106,7 @@ fn stroke_erase(blend_tool: bool, eraser_preset: bool, transparent: bool, editin
 struct TouchPoint {
     id: egui::TouchId,
     phase: egui::TouchPhase,
-    /// Posición en pantalla.
+    /// Posición en pantalla (sub-píxel cuando la muestra nativa lo informa).
     pos: egui::Pos2,
     /// Presión efectiva (con la curva global si es un lápiz).
     pressure: f32,
@@ -116,6 +116,16 @@ struct TouchPoint {
     tilt: pen::StrokeTilt,
     /// Extremo borrador del lápiz.
     eraser: bool,
+    /// Marca de tiempo monótona en microsegundos (`0` si no está disponible).
+    time_us: u64,
+}
+
+/// Evento de puntero/ratón del frame en estricto orden cronológico.
+#[derive(Clone, Copy, Debug)]
+enum PointerStep {
+    Down(egui::Pos2),
+    Move(egui::Pos2),
+    Up(egui::Pos2),
 }
 
 /// Datos del lápiz del trazo en curso (por defecto: ratón, sin inclinación ni borrador).
@@ -389,6 +399,10 @@ impl OniriApp {
     }
 
     pub(crate) fn stroke_begin(&mut self, pos: egui::Pos2, pressure: f32) {
+        self.stroke_begin_timed(pos, pressure, pen::now_us());
+    }
+
+    pub(crate) fn stroke_begin_timed(&mut self, pos: egui::Pos2, pressure: f32, time_us: u64) {
         // La goma, la tinta transparente y las herramientas de difuminar solo actúan sobre lo que
         // ya hay: en un frame vacío no crean cel.
         let eraser = self.brush_settings.preset.is_eraser() || self.pen_stroke.eraser;
@@ -411,8 +425,11 @@ impl OniriApp {
             if self.is_vector_freehand_active() && !self.is_vector_freehand_erasing() {
                 let [lx, ly] = self.doc.screen_doc_to_active_layer([pos.x, pos.y]);
                 let lp = self.ruler_begin_stroke(egui::pos2(lx, ly));
-                self.stroke_tracker.begin(lp, pressure);
+                self.stroke_tracker.begin_timed(lp, pressure, time_us);
                 self.stroke_tracker.stabilizer.set_finish_line(self.brush_settings.finish_line);
+                if self.pen_settings.low_latency_timer {
+                    pen::set_high_res_timer(true);
+                }
             }
             return;
         }
@@ -422,12 +439,15 @@ impl OniriApp {
             self.pen_stroke = PenStroke::default();
             return;
         }
+        if self.pen_settings.low_latency_timer {
+            pen::set_high_res_timer(true);
+        }
         self.stroke_tracker.engine.tilt = self.pen_stroke.tilt.amount;
         self.stroke_tracker.engine.azimuth = self.pen_stroke.tilt.azimuth;
         let [lx, ly] = self.doc.screen_doc_to_active_layer([pos.x, pos.y]);
         let pos = self.ruler_begin_stroke(egui::pos2(lx, ly)); // gancho regla: ajuste al inicio
         let t0 = Instant::now();
-        self.stroke_tracker.begin(pos, pressure);
+        self.stroke_tracker.begin_timed(pos, pressure, time_us);
         self.stroke_tracker.stabilizer.set_finish_line(self.brush_settings.finish_line);
         let color = self.color_u8();
         // Herramienta Difuminar: parámetros propios; si no, gancho de mezcla de color del pincel.
@@ -447,28 +467,39 @@ impl OniriApp {
         self.metrics.record_stroke_ms(t0.elapsed().as_secs_f32() * 1000.0);
     }
 
+    fn stabilizer_cfg(&self, is_pen: bool) -> oniri_brush_core::StabilizerConfig {
+        let s = &self.brush_settings;
+        let delay_doc = if s.delay_enabled {
+            s.delay_radius.clamp(5.0, 200.0) / self.viewport.zoom.max(0.01)
+        } else {
+            0.0
+        };
+        oniri_brush_core::StabilizerConfig {
+            stabilization: s.stabilization,
+            zoom: self.viewport.zoom.max(0.05),
+            by_speed: s.stabilize_by_speed,
+            by_zoom: s.stabilize_by_zoom,
+            smooth_pressure: s.smooth_pressure,
+            delay_radius_doc: delay_doc,
+            finish_line: s.finish_line,
+            stickness: s.stickness,
+            is_pen,
+        }
+    }
+
     pub(crate) fn stroke_move(&mut self, pos: egui::Pos2, pressure: f32, is_pen: bool) {
+        self.stroke_move_timed(pos, pressure, is_pen, pen::now_us());
+    }
+
+    pub(crate) fn stroke_move_timed(&mut self, pos: egui::Pos2, pressure: f32, is_pen: bool, time_us: u64) {
+        let cfg = self.stabilizer_cfg(is_pen);
         if self.is_vector_freehand_active() {
             if self.is_vector_freehand_erasing() {
                 self.vector_freehand_move(pos, pressure);
             } else {
                 let [lx, ly] = self.doc.screen_doc_to_active_layer([pos.x, pos.y]);
                 let lp = self.ruler_snap(egui::pos2(lx, ly));
-                let stab = self.brush_settings.stabilization;
-                let delay_doc = if self.brush_settings.delay_enabled {
-                    self.brush_settings.delay_radius.clamp(5.0, 200.0) / self.viewport.zoom.max(0.01)
-                } else {
-                    0.0
-                };
-                let n = self.stroke_tracker.stabilizer.add_raw_point_with_delay(
-                    lp.x,
-                    lp.y,
-                    pressure,
-                    stab,
-                    delay_doc,
-                    self.brush_settings.finish_line,
-                    is_pen,
-                );
+                let n = self.stroke_tracker.stabilizer.add_raw_point_timed(lp.x, lp.y, pressure, time_us, cfg);
                 self.push_stabilized_to_vector(n);
             }
             return;
@@ -478,28 +509,16 @@ impl OniriApp {
         }
         let [lx, ly] = self.doc.screen_doc_to_active_layer([pos.x, pos.y]);
         let pos = self.ruler_snap(egui::pos2(lx, ly)); // gancho regla: ajuste magnético
-        let stab = self.brush_settings.stabilization;
-        let delay_doc = if self.brush_settings.delay_enabled {
-            self.brush_settings.delay_radius.clamp(5.0, 200.0) / self.viewport.zoom.max(0.01)
-        } else {
-            0.0
-        };
-        let n = self.stroke_tracker.stabilizer.add_raw_point_with_delay(
-            pos.x,
-            pos.y,
-            pressure,
-            stab,
-            delay_doc,
-            self.brush_settings.finish_line,
-            is_pen,
-        );
+        let n = self.stroke_tracker.stabilizer.add_raw_point_timed(pos.x, pos.y, pressure, time_us, cfg);
+        self.stroke_tracker.engine.external_speed = Some((self.stroke_tracker.stabilizer.screen_speed_px_s() / 1600.0).clamp(0.0, 1.0));
         self.stamp_emitted(n);
     }
 
     pub(crate) fn stroke_end(&mut self) {
+        pen::set_high_res_timer(false);
         if self.is_vector_freehand_active() {
             if !self.is_vector_freehand_erasing() {
-                let n = self.stroke_tracker.stabilizer.flush_tail();
+                let n = self.stroke_tracker.stabilizer.flush_tail_timed();
                 self.push_stabilized_to_vector(n);
             }
             self.vector_freehand_end();
@@ -508,7 +527,7 @@ impl OniriApp {
             return;
         }
         if self.doc.is_stroking() {
-            let n = self.stroke_tracker.stabilizer.flush_tail();
+            let n = self.stroke_tracker.stabilizer.flush_tail_timed();
             self.stamp_emitted(n);
             // Borde acuoso y recomposición final del trazo.
             let fin = {
@@ -940,11 +959,47 @@ impl OniriApp {
         self.vector_overlay(&painter, &response, cv);
         self.bone_overlay(&painter, cv);
         self.decoration_overlay(ctx, &painter, cv);
+        self.stroke_prediction_overlay(&painter, cv);
         self.brush_cursor_overlay(&painter, &response, cv);
 
         if self.show_metrics {
             self.metrics.draw_overlay(&painter, rect);
         }
+    }
+
+    /// Vista previa temporal curva (baja latencia) entre la última tinta confirmada y el cursor/predicción.
+    /// No modifica píxeles del documento; desaparece al converger el estabilizador.
+    fn stroke_prediction_overlay(&self, painter: &egui::Painter, cv: CanvasView) {
+        if !self.pen_settings.stroke_prediction
+            || !self.doc.is_stroking()
+            || self.brush_settings.delay_enabled
+            || self.tool_mode != ToolMode::Brush
+            || self.brush_settings.preset.is_eraser()
+            || self.ink_transparent()
+            || self.brush_settings.spray.enabled
+            || self.doc.editing_mask()
+        {
+            return;
+        }
+        let max_lead_doc = 20.0 / self.viewport.zoom.max(0.05);
+        let mut pts = Vec::with_capacity(6);
+        self.stroke_tracker.stabilizer.prediction_points(max_lead_doc, &mut pts);
+        if pts.len() < 2 {
+            return;
+        }
+        let screen_pts: Vec<egui::Pos2> = pts.iter().map(|p| self.to_screen(cv, egui::pos2(p[0], p[1]))).collect();
+        let size_f = if self.brush_settings.size_fx.pressure.is_some() {
+            let p = self.pen_pressure.clamp(0.0, 1.0);
+            let min_f = self.brush_settings.size_fx.min.clamp(0.0, 1.0);
+            min_f + (1.0 - min_f) * p
+        } else {
+            1.0
+        };
+        let width = (self.brush_settings.size * size_f * self.viewport.zoom).clamp(1.0, 48.0);
+        let c = self.color_u8();
+        let alpha = (self.brush_settings.opacity * 210.0).clamp(24.0, 220.0) as u8;
+        let col = egui::Color32::from_rgba_unmultiplied(c[0], c[1], c[2], alpha);
+        painter.add(egui::Shape::line(screen_pts, egui::Stroke::new(width, col)));
     }
 
     /// Cursor de pincel: contorno según la punta (doble línea), cruz central y, al redimensionar,
@@ -1177,6 +1232,7 @@ impl OniriApp {
         }
         self.touch_points.clear();
         let mut mouse_moved = false;
+        let ppp = ctx.pixels_per_point().max(0.5);
         ctx.input(|i| {
             let id_of = |ev: &egui::Event| match ev {
                 egui::Event::Touch { id, .. } => Some(*id),
@@ -1202,7 +1258,23 @@ impl OniriApp {
                     self.pen_pressure = pressure;
                 }
                 let raw = sample.filter(|s| contact && s.in_contact).map(|s| s.pressure);
-                self.touch_points.push(TouchPoint { id: *id, phase: *phase, pos: *pos, pressure, raw, tilt, eraser: sample.is_some_and(|s| s.eraser) });
+                // Preferir coordenadas sub-píxel nativas si coinciden razonablemente con `Touch.pos`.
+                let subpx_pos = sample
+                    .and_then(|s| s.client_pos_px)
+                    .map(|px| egui::pos2(px[0] / ppp, px[1] / ppp))
+                    .filter(|&sp| sp.distance(*pos) <= 48.0)
+                    .unwrap_or(*pos);
+                let time_us = sample.map_or(0, |s| s.time_us);
+                self.touch_points.push(TouchPoint {
+                    id: *id,
+                    phase: *phase,
+                    pos: subpx_pos,
+                    pressure,
+                    raw,
+                    tilt,
+                    eraser: sample.is_some_and(|s| s.eraser),
+                    time_us,
+                });
             }
         });
         if !self.touch_points.is_empty() || !self.pen_frame.is_empty() {
@@ -1215,62 +1287,88 @@ impl OniriApp {
 
     /// Trazo con pincel/borrador:
     /// - empieza en el instante del clic (no al superar el umbral de arrastre);
-    /// - usa TODAS las muestras del puntero/lápiz del frame (no solo la última), cada una con su presión;
+    /// - procesa los eventos en estricto orden cronológico (sin ganchos pre-pulsación o post-suelta);
+    /// - usa TODAS las muestras sub-píxel y marcas de tiempo del lápiz (Wintab / Windows Ink);
     /// - termina al soltar el botón aunque el puntero salga del lienzo.
     fn brush_input(&mut self, ctx: &egui::Context, response: &egui::Response, _canvas_rect: egui::Rect, center: egui::Pos2, doc_w: f32, doc_h: f32) {
-        let mut pressed_at: Option<egui::Pos2> = None;
-        let mut released = false;
-        let mut moves: Vec<egui::Pos2> = Vec::new();
-        let primary_down = ctx.input(|i| {
+        let mut steps: Vec<PointerStep> = Vec::new();
+        let (primary_down, ppp, latest_pos) = ctx.input(|i| {
             for ev in &i.events {
                 match ev {
-                    egui::Event::PointerMoved(p) => moves.push(*p),
-                    egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, .. } => pressed_at = Some(*pos),
-                    egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed: false, .. } => released = true,
+                    egui::Event::PointerMoved(p) => steps.push(PointerStep::Move(*p)),
+                    egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, .. } => steps.push(PointerStep::Down(*pos)),
+                    egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, .. } => steps.push(PointerStep::Up(*pos)),
                     _ => {}
                 }
             }
-            i.pointer.primary_down()
+            (i.pointer.primary_down(), i.pixels_per_point.max(0.5), i.pointer.latest_pos())
         });
         let to_doc = |vp: &ViewportState, p: egui::Pos2| vp.screen_to_doc_unclamped(p, center, doc_w, doc_h);
         let doc_tilt = |vp: &ViewportState, t: pen::StrokeTilt| pen::StrokeTilt { azimuth: vp.screen_angle_to_doc(t.azimuth), ..t };
-        // Los `Touch` anteriores al apoyo (lápiz flotando) no forman parte del trazo. Sin
-        // `Start` en el frame, la pulsación es del ratón.
         let start = self.touch_points.iter().rposition(|t| t.phase == egui::TouchPhase::Start);
         let mut first_touch = 0;
 
-        // 1) Inicio inmediato al presionar sobre el lienzo.
-        if let Some(sp) = pressed_at {
-            if !self.doc.is_stroking() && !self.is_vector_freehand_active() && response.hovered() {
-                if let Some(t) = start.map(|i| self.touch_points[i]) {
-                    self.pen_stroke = PenStroke {
-                        touch: Some(t.id),
-                        pen_mouse: false,
-                        tilt: doc_tilt(&self.viewport, t.tilt),
-                        eraser: t.eraser && self.pen_settings.eraser_end,
-                    };
-                    first_touch = start.map_or(0, |i| i + 1);
-                    self.stroke_begin(to_doc(&self.viewport, sp), t.pressure);
-                } else if let Some(s) = self.mouse_pen_sample(0, 1) {
-                    let tilt = if self.pen_settings.use_tilt {
-                        doc_tilt(&self.viewport, pen::StrokeTilt { amount: s.tilt_amount(), azimuth: s.azimuth_rad() })
-                    } else {
-                        pen::StrokeTilt::default()
-                    };
-                    self.pen_stroke = PenStroke {
-                        touch: None,
-                        pen_mouse: true,
-                        tilt,
-                        eraser: s.eraser && self.pen_settings.eraser_end,
-                    };
-                    let p = self.pen_settings.map_pressure(s.pressure);
-                    self.pen_pressure = p;
-                    self.stroke_begin(to_doc(&self.viewport, sp), p);
-                } else {
-                    self.pen_stroke = PenStroke::default();
-                    first_touch = 0;
-                    self.stroke_begin(to_doc(&self.viewport, sp), 1.0);
+        let mut began_this_frame = false;
+        let mut released = false;
+        let mut in_stroke_moves: Vec<egui::Pos2> = Vec::new();
+        let mut active_now = self.doc.is_stroking() || self.is_vector_freehand_active();
+        let mut stroke_down_pos: Option<egui::Pos2> = None;
+
+        // 1) Recorrido cronológico estricto: solo los `Move` entre `Down` y `Up` pertenecen al trazo.
+        for step in steps {
+            match step {
+                PointerStep::Down(sp) => {
+                    if !active_now && response.hovered() {
+                        stroke_down_pos = Some(sp);
+                        began_this_frame = true;
+                        active_now = true;
+                        released = false;
+                    }
                 }
+                PointerStep::Move(p) => {
+                    if active_now && !released {
+                        in_stroke_moves.push(p);
+                    }
+                }
+                PointerStep::Up(_) => {
+                    if active_now {
+                        released = true;
+                    }
+                }
+            }
+        }
+
+        if let Some(sp) = stroke_down_pos {
+            if let Some(t) = start.map(|i| self.touch_points[i]) {
+                self.pen_stroke = PenStroke {
+                    touch: Some(t.id),
+                    pen_mouse: false,
+                    tilt: doc_tilt(&self.viewport, t.tilt),
+                    eraser: t.eraser && self.pen_settings.eraser_end,
+                };
+                first_touch = start.map_or(0, |i| i + 1);
+                let time_us = if t.time_us > 0 { t.time_us } else { pen::now_us() };
+                self.stroke_begin_timed(to_doc(&self.viewport, t.pos), t.pressure, time_us);
+            } else if let Some(s) = self.mouse_pen_sample(0, 1) {
+                let tilt = if self.pen_settings.use_tilt {
+                    doc_tilt(&self.viewport, pen::StrokeTilt { amount: s.tilt_amount(), azimuth: s.azimuth_rad() })
+                } else {
+                    pen::StrokeTilt::default()
+                };
+                self.pen_stroke = PenStroke {
+                    touch: None,
+                    pen_mouse: true,
+                    tilt,
+                    eraser: s.eraser && self.pen_settings.eraser_end,
+                };
+                let p = self.pen_settings.map_pressure(s.pressure);
+                self.pen_pressure = p;
+                let time_us = if s.time_us > 0 { s.time_us } else { pen::now_us() };
+                self.stroke_begin_timed(to_doc(&self.viewport, sp), p, time_us);
+            } else {
+                self.pen_stroke = PenStroke::default();
+                first_touch = 0;
+                self.stroke_begin_timed(to_doc(&self.viewport, sp), 1.0, pen::now_us());
             }
         }
 
@@ -1289,36 +1387,70 @@ impl OniriApp {
                     }
                     self.pen_stroke.tilt = doc_tilt(&self.viewport, t.tilt);
                     let d = to_doc(&self.viewport, t.pos);
-                    self.stroke_move(d, t.pressure, true);
+                    let time_us = if t.time_us > 0 { t.time_us } else { pen::now_us() };
+                    self.stroke_move_timed(d, t.pressure, true, time_us);
                 }
             } else {
                 if !self.pen_stroke.pen_mouse && !self.pen_frame.is_empty() {
                     self.pen_stroke.pen_mouse = true;
                 }
-                let n = moves.len();
-                for (k, p) in moves.into_iter().enumerate() {
-                    let d = to_doc(&self.viewport, p);
-                    if self.pen_stroke.pen_mouse {
-                        if let Some(s) = self.mouse_pen_sample(k, n) {
+                // Si Wintab entregó coordenadas sub-píxel nativas alineadas con el puntero,
+                // transmitir TODOS los paquetes de alta frecuencia sin aplastarlos a 60 Hz.
+                let ref_pos = in_stroke_moves.last().copied().or(latest_pos).or(stroke_down_pos);
+                let mut wt_streamed = false;
+                if self.pen_stroke.pen_mouse && !self.pen_frame.is_empty() {
+                    let wt_samples: Vec<(egui::Pos2, pen::PenSample)> = self
+                        .pen_frame
+                        .iter()
+                        .filter(|e| e.pointer_id == pen::WINTAB_POINTER_ID && e.sample.in_contact)
+                        .filter_map(|e| {
+                            let px = e.sample.client_pos_px?;
+                            let lp = egui::pos2(px[0] / ppp, px[1] / ppp);
+                            Some((lp, e.sample))
+                        })
+                        .collect();
+                    let aligned = !wt_samples.is_empty()
+                        && ref_pos.is_some_and(|rp| wt_samples.last().is_some_and(|(lp, _)| lp.distance(rp) <= 96.0));
+                    if aligned {
+                        wt_streamed = true;
+                        for (lp, s) in wt_samples {
                             if self.pen_settings.use_tilt {
                                 self.pen_stroke.tilt = doc_tilt(&self.viewport, pen::StrokeTilt { amount: s.tilt_amount(), azimuth: s.azimuth_rad() });
                             }
                             let pr = self.pen_settings.map_pressure(s.pressure);
                             self.pen_pressure = pr;
-                            self.stroke_move(d, pr, true);
-                        } else {
-                            self.stroke_move(d, self.pen_pressure, true);
+                            let time_us = if s.time_us > 0 { s.time_us } else { pen::now_us() };
+                            self.stroke_move_timed(to_doc(&self.viewport, lp), pr, true, time_us);
                         }
-                    } else {
-                        self.stroke_move(d, 1.0, false);
+                    }
+                }
+                if !wt_streamed {
+                    let n = in_stroke_moves.len();
+                    for (k, p) in in_stroke_moves.into_iter().enumerate() {
+                        let d = to_doc(&self.viewport, p);
+                        if self.pen_stroke.pen_mouse {
+                            if let Some(s) = self.mouse_pen_sample(k, n) {
+                                if self.pen_settings.use_tilt {
+                                    self.pen_stroke.tilt = doc_tilt(&self.viewport, pen::StrokeTilt { amount: s.tilt_amount(), azimuth: s.azimuth_rad() });
+                                }
+                                let pr = self.pen_settings.map_pressure(s.pressure);
+                                self.pen_pressure = pr;
+                                let time_us = if s.time_us > 0 { s.time_us } else { pen::now_us() };
+                                self.stroke_move_timed(d, pr, true, time_us);
+                            } else {
+                                self.stroke_move_timed(d, self.pen_pressure, true, pen::now_us());
+                            }
+                        } else {
+                            self.stroke_move_timed(d, 1.0, false, pen::now_us());
+                        }
                     }
                 }
             }
             // 3) Fin al soltar (o si el botón ya no está pulsado).
-            if released || !primary_down {
+            if released || (!primary_down && !began_this_frame) {
                 self.stroke_end();
                 ctx.request_repaint();
-            } else if !self.touch_points[first_touch..].is_empty() {
+            } else if !self.touch_points[first_touch..].is_empty() || !self.pen_frame.is_empty() {
                 ctx.request_repaint();
             }
         }
@@ -1871,5 +2003,51 @@ mod tests {
         app.tool_mode = ToolMode::Brush;
         app.ensure_stroke_layer_for_mode(false);
         assert!(!app.doc.active_is_vector());
+    }
+
+    #[test]
+    fn brush_input_ignores_pre_press_and_post_release_moves() {
+        let ctx = egui::Context::default();
+        let mut app = OniriApp::new(None, appearance::Appearance::default());
+        app.brush_settings.size = 10.0;
+        app.brush_settings.stabilization = 0.0;
+        app.viewport.zoom = 1.0;
+        app.viewport.pan = egui::Vec2::ZERO;
+        app.viewport_initialized = true;
+        let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(400.0, 300.0));
+        let center = rect.center();
+        // Warm up layout/response rect.
+        let mut raw = egui::RawInput { screen_rect: Some(rect), ..Default::default() };
+        let _ = ctx.run(raw.clone(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                app.paint_active_canvas(ctx, ui);
+            });
+        });
+        // Single frame: hover move far left -> Down at center -> Move right -> Up -> post-lift drift far down.
+        let p_hover = egui::pos2(60.0, 150.0);
+        let p_down = egui::pos2(200.0, 150.0);
+        let p_mid = egui::pos2(240.0, 150.0);
+        let p_post = egui::pos2(240.0, 260.0);
+        raw.events = vec![
+            egui::Event::PointerMoved(p_hover),
+            egui::Event::PointerButton { pos: p_down, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() },
+            egui::Event::PointerMoved(p_mid),
+            egui::Event::PointerButton { pos: p_mid, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() },
+            egui::Event::PointerMoved(p_post),
+        ];
+        let _ = ctx.run(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                app.paint_active_canvas(ctx, ui);
+            });
+        });
+        // Stroke should have ended cleanly, painted between p_down and p_mid, and NOT touched hover or post-lift coords.
+        assert!(!app.doc.is_stroking());
+        let doc_hover = app.viewport.screen_to_doc_unclamped(p_hover, center, app.doc.width as f32, app.doc.height as f32);
+        let doc_mid = app.viewport.screen_to_doc_unclamped(p_mid, center, app.doc.width as f32, app.doc.height as f32);
+        let doc_post = app.viewport.screen_to_doc_unclamped(p_post, center, app.doc.width as f32, app.doc.height as f32);
+        let surf = app.doc.layers[app.doc.active].surface(app.doc.frame).unwrap();
+        assert_eq!(surf.pixel(doc_hover.x as u32, doc_hover.y as u32)[3], 0, "pre-press hover leaked into stroke");
+        assert!(surf.pixel(doc_mid.x as u32, doc_mid.y as u32)[3] > 180, "single-frame flick missing");
+        assert_eq!(surf.pixel(doc_post.x as u32, doc_post.y as u32)[3], 0, "post-release drift leaked into stroke");
     }
 }

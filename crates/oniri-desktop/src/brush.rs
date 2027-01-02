@@ -233,6 +233,11 @@ impl StrokeTracker {
         self.stabilizer.begin_stroke(pos.x, pos.y, pressure);
     }
 
+    /// Inicia el estabilizador con marca de tiempo monótona en microsegundos.
+    pub fn begin_timed(&mut self, pos: egui::Pos2, pressure: f32, time_us: u64) {
+        self.stabilizer.begin_stroke_timed(pos.x, pos.y, pressure, time_us);
+    }
+
     pub fn reset(&mut self) {
         if self.engine.is_active() {
             self.engine.abort();

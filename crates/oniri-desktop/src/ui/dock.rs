@@ -579,6 +579,10 @@ impl OniriApp {
         if widgets::num_slider(ui, "Estabilización", &mut s.stabilization, 0.0..=40.0, "", 1).changed() {
             s.stabilization = (s.stabilization * 2.0).round() / 2.0;
         }
+        widgets::check(ui, &mut s.stabilize_by_speed, "Ajustar por velocidad")
+            .on_hover_text("Reduce el retraso automáticamente en trazos rápidos (estilo CSP)");
+        widgets::check(ui, &mut s.smooth_pressure, "Suavizar presión")
+            .on_hover_text("Mantiene la presión en fase con la punta estabilizada");
         widgets::check(ui, &mut s.delay_enabled, "Retraso de línea (círculo)")
             .on_hover_text("Círculo de zona muerta: el trazo espera hasta salir del radio");
         if s.delay_enabled {
