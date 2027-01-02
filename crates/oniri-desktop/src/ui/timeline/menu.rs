@@ -108,6 +108,8 @@ impl OniriApp {
 
     /// Opciones del cel automático (cabecera y menú contextual de la línea de tiempo).
     pub(super) fn auto_cel_options(&mut self, ui: &mut egui::Ui) {
+        ui.set_min_width(240.0);
+        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
         let mut p = self.doc.auto_cel;
         ui.label(egui::RichText::new("Al dibujar en un frame retenido").color(pal::TEXT_DIM()));
         ui.radio_value(&mut p.held, HeldFrame::EditCel, "Editar el cel retenido");
@@ -123,6 +125,7 @@ impl OniriApp {
     /// Entradas de frames (menú Animación y menú contextual). Devuelve la elegida.
     pub(crate) fn frame_menu_items(&mut self, ui: &mut egui::Ui) -> Option<FrameCmd> {
         use FrameCmd as C;
+        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
         let mut out = None;
         let groups: [&[(FrameCmd, &str, Option<Action>, &str)]; 2] = [
             &[
@@ -167,6 +170,8 @@ impl OniriApp {
             ui.close_menu();
             return;
         }
+        ui.set_min_width(290.0);
+        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
         let has_group = self.has_any_frame_clipboard();
         let mut chosen = None;
         for (cmd, label, action) in [
@@ -202,6 +207,7 @@ impl OniriApp {
             ui.close_menu();
             return;
         }
+        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
         let Some(layer) = self.doc.layers.get(idx) else { return };
         let playback_end = self.frame_range().end;
         let span = layer.span_at(frame);
@@ -213,110 +219,135 @@ impl OniriApp {
         let has_vec_tween = layer.vector_tween_at(frame).is_some();
         let cur_tween_ease = span.and_then(|s| layer.vector_tween.get(&s.start).copied());
         let has_clip = self.doc.has_cel_clipboard() || self.ui.shared_clip.single_cel.is_some();
+        let mut cmd: Option<FrameCmd> = None;
         let mut act: Option<Act> = None;
-        // Las órdenes de frames trabajan sobre el estado del panel, que aquí está en `tl`.
-        std::mem::swap(tl, &mut self.ui.timeline);
-        let cmd = self.frame_menu_items(ui);
+
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 10.0;
+            ui.allocate_ui_with_layout(
+                egui::vec2(280.0, 0.0),
+                egui::Layout::top_down_justified(egui::Align::LEFT),
+                |ui| {
+                    ui.set_width(280.0);
+                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+                    ui.label(egui::RichText::new("Frames y grupo de cels").size(10.5).color(pal::TEXT_DIM()));
+                    ui.add_space(2.0);
+                    // Las órdenes de frames trabajan sobre el estado del panel, que aquí está en `tl`.
+                    std::mem::swap(tl, &mut self.ui.timeline);
+                    cmd = self.frame_menu_items(ui);
+                    std::mem::swap(tl, &mut self.ui.timeline);
+                },
+            );
+            ui.separator();
+            ui.allocate_ui_with_layout(
+                egui::vec2(240.0, 0.0),
+                egui::Layout::top_down_justified(egui::Align::LEFT),
+                |ui| {
+                    ui.set_width(240.0);
+                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+                    ui.label(egui::RichText::new("Cel y pista").size(10.5).color(pal::TEXT_DIM()));
+                    ui.add_space(2.0);
+                    if ui.button("Nuevo cel de animación").clicked() {
+                        act = Some(Act::New);
+                    }
+                    ui.menu_button("Cel automático", |ui| self.auto_cel_options(ui));
+                    if ui.add_enabled(span.is_some(), egui::Button::new("Quitar cel")).clicked() {
+                        act = Some(Act::Clear);
+                    }
+                    if ui.add_enabled(span.is_some(), egui::Button::new("Copiar cel")).clicked() {
+                        act = Some(Act::Copy);
+                    }
+                    if ui.add_enabled(has_clip, egui::Button::new("Pegar cel")).clicked() {
+                        act = Some(Act::Paste);
+                    }
+                    if ui.add_enabled(span.is_some(), egui::Button::new("Duplicar cel")).clicked() {
+                        act = Some(Act::Dup);
+                    }
+                    if !is_vec {
+                        ui.separator();
+                        if ui.button("Pegar imagen en este cel").clicked() {
+                            act = Some(Act::PasteImage);
+                        }
+                        if ui.button("Pegar imagen en cel nuevo").clicked() {
+                            act = Some(Act::PasteImageNewCel);
+                        }
+                        if ui.button("Importar imagen en este cel…").clicked() {
+                            act = Some(Act::ImportImage);
+                        }
+                    }
+                    ui.separator();
+                    ui.add_enabled_ui(!cels.is_empty(), |ui| {
+                        ui.menu_button("Asignar cel", |ui| {
+                            for (id, name, _) in &cels {
+                                if ui.button(name).clicked() {
+                                    act = Some(Act::Assign(*id));
+                                }
+                            }
+                        });
+                    });
+                    ui.add_enabled_ui(span.is_some(), |ui| {
+                        ui.menu_button("Duración", |ui| {
+                            if ui.button("+1 frame").clicked() {
+                                act = Some(Act::DurDelta(1));
+                            }
+                            if ui.button("−1 frame").clicked() {
+                                act = Some(Act::DurDelta(-1));
+                            }
+                            for n in [2, 3, 4, 6, 8] {
+                                if ui.button(format!("{} frames", n)).clicked() {
+                                    act = Some(Act::Dur(n));
+                                }
+                            }
+                        });
+                    });
+                    if is_vec_anim {
+                        ui.separator();
+                        ui.add_enabled_ui(span.is_some(), |ui| {
+                            ui.menu_button("Interpolación vectorial", |ui| {
+                                if ui.selectable_label(cur_tween_ease.is_none(), "Desactivada").clicked() {
+                                    act = Some(Act::VecTween(None));
+                                }
+                                ui.separator();
+                                for e in crate::document::Ease::PRESETS {
+                                    if ui.selectable_label(cur_tween_ease == Some(e), e.name()).clicked() {
+                                        act = Some(Act::VecTween(Some(e)));
+                                    }
+                                }
+                            });
+                        });
+                        if ui.add_enabled(has_vec_tween, egui::Button::new("Hornear intermedio a cel")).clicked() {
+                            act = Some(Act::VecBake);
+                        }
+                    }
+                    ui.separator();
+                    if ui.add_enabled(span.is_some(), egui::Button::new("Añadir a la mesa de luz")).clicked() {
+                        act = span.map(|s| Act::AddLight(s.cel));
+                    }
+                    if ui.button("Registrar papel cebolla en la mesa de luz").clicked() {
+                        act = Some(Act::RegisterOnion);
+                    }
+                    ui.separator();
+                    let del = span.map(|s| s.cel);
+                    if ui
+                        .add_enabled(del.is_some(), egui::Button::new(egui::RichText::new("Eliminar cel de la carpeta").color(pal::DANGER())))
+                        .clicked()
+                    {
+                        if let Some(c) = del {
+                            act = Some(Act::Delete(c));
+                        }
+                    }
+                },
+            );
+        });
+
         if let Some(cmd) = cmd {
             ui.close_menu();
+            std::mem::swap(tl, &mut self.ui.timeline);
             self.doc.active = idx;
             self.set_frame(frame);
             self.frame_command(cmd);
-        }
-        std::mem::swap(tl, &mut self.ui.timeline);
-        if cmd.is_some() {
+            std::mem::swap(tl, &mut self.ui.timeline);
             return;
-        }
-        ui.separator();
-        if ui.button("Nuevo cel de animación").clicked() {
-            act = Some(Act::New);
-        }
-        ui.menu_button("Cel automático", |ui| self.auto_cel_options(ui));
-        if ui.add_enabled(span.is_some(), egui::Button::new("Quitar cel")).clicked() {
-            act = Some(Act::Clear);
-        }
-        if ui.add_enabled(span.is_some(), egui::Button::new("Copiar cel")).clicked() {
-            act = Some(Act::Copy);
-        }
-        if ui.add_enabled(has_clip, egui::Button::new("Pegar cel")).clicked() {
-            act = Some(Act::Paste);
-        }
-        if ui.add_enabled(span.is_some(), egui::Button::new("Duplicar cel")).clicked() {
-            act = Some(Act::Dup);
-        }
-        if !is_vec {
-            ui.separator();
-            if ui.button("Pegar imagen en este cel").clicked() {
-                act = Some(Act::PasteImage);
-            }
-            if ui.button("Pegar imagen en cel nuevo").clicked() {
-                act = Some(Act::PasteImageNewCel);
-            }
-            if ui.button("Importar imagen en este cel…").clicked() {
-                act = Some(Act::ImportImage);
-            }
-        }
-        ui.separator();
-        ui.add_enabled_ui(!cels.is_empty(), |ui| {
-            ui.menu_button("Asignar cel", |ui| {
-                for (id, name, _) in &cels {
-                    if ui.button(name).clicked() {
-                        act = Some(Act::Assign(*id));
-                    }
-                }
-            });
-        });
-        ui.separator();
-        if ui.add_enabled(span.is_some(), egui::Button::new("Añadir a la mesa de luz")).clicked() {
-            act = span.map(|s| Act::AddLight(s.cel));
-        }
-        if ui.button("Registrar papel cebolla en la mesa de luz").clicked() {
-            act = Some(Act::RegisterOnion);
-        }
-        ui.separator();
-        ui.add_enabled_ui(span.is_some(), |ui| {
-            ui.menu_button("Duración", |ui| {
-                if ui.button("+1 frame").clicked() {
-                    act = Some(Act::DurDelta(1));
-                }
-                if ui.button("−1 frame").clicked() {
-                    act = Some(Act::DurDelta(-1));
-                }
-                for n in [2, 3, 4, 6, 8] {
-                    if ui.button(format!("{} frames", n)).clicked() {
-                        act = Some(Act::Dur(n));
-                    }
-                }
-            });
-        });
-        if is_vec_anim {
-            ui.separator();
-            ui.add_enabled_ui(span.is_some(), |ui| {
-                ui.menu_button("Interpolación vectorial", |ui| {
-                    if ui.selectable_label(cur_tween_ease.is_none(), "Desactivada").clicked() {
-                        act = Some(Act::VecTween(None));
-                    }
-                    ui.separator();
-                    for e in crate::document::Ease::PRESETS {
-                        if ui.selectable_label(cur_tween_ease == Some(e), e.name()).clicked() {
-                            act = Some(Act::VecTween(Some(e)));
-                        }
-                    }
-                });
-            });
-            if ui.add_enabled(has_vec_tween, egui::Button::new("Hornear intermedio a cel")).clicked() {
-                act = Some(Act::VecBake);
-            }
-        }
-        ui.separator();
-        let del = span.map(|s| s.cel);
-        if ui
-            .add_enabled(del.is_some(), egui::Button::new(egui::RichText::new("Eliminar cel de la carpeta").color(pal::DANGER())))
-            .clicked()
-        {
-            if let Some(c) = del {
-                act = Some(Act::Delete(c));
-            }
         }
 
         let Some(act) = act else { return };

@@ -259,7 +259,8 @@ impl OniriApp {
         });
 
         ui.menu_button("Animación", |ui| {
-            ui.set_min_width(240.0);
+            ui.set_min_width(300.0);
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
             if menu_item(ui, if self.is_playing { "Pausar" } else { "Reproducir" }, "Espacio", true).clicked() {
                 self.toggle_play();
                 ui.close_menu();

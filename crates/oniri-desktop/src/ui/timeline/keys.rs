@@ -356,6 +356,8 @@ impl OniriApp {
 
     /// Menú contextual de la fila de claves.
     pub(super) fn key_menu(&mut self, ui: &mut egui::Ui, tl: &mut TimelineUi, layer: u32, frame: i32) {
+        ui.set_min_width(230.0);
+        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
         let has = self.doc.layers.iter().any(|l| l.id == layer && l.motion.contains_key(&frame));
         if !has {
             if ui.button("Añadir clave aquí").clicked() {

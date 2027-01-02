@@ -316,8 +316,8 @@ fn right_click_below_the_tracks_forgets_the_previous_context() {
     assert!(r.a.ui.timeline.ctx.is_some());
     r.key(Key::Escape, NONE);
     // Lejos del menú que se abrió: se cierra con un clic y se pulsa bajo la última pista.
+    r.click(pos2(10.0, 10.0), NONE);
     let p = r.at(2, 20);
-    r.click(p, NONE);
     secondary(&mut r, p);
     assert_eq!(r.a.ui.timeline.ctx, None);
 }
@@ -632,7 +632,7 @@ fn right_clicking_a_key_opens_its_menu_state_and_double_click_opens_the_inspecto
     r.frame(NONE, vec![Event::PointerButton { pos: q, button: PointerButton::Secondary, pressed: false, modifiers: NONE }]);
     assert!(r.a.ui.timeline.key_ctx.is_none());
     // Doble clic sobre una clave abre el inspector (el primer clic fuera cierra el menú abierto).
-    r.click(r.at(0, 30), NONE);
+    r.click(pos2(10.0, 10.0), NONE);
     assert!(!r.a.ui.timeline.kinspect);
     r.click(p, NONE);
     r.click(p, NONE);
@@ -880,4 +880,36 @@ fn win_frame_clip_hook_pastes_across_files_without_double_fire() {
     assert_eq!(r.a.doc.anim_tracks().len(), 1, "no debe pegar dos veces ni crear pistas duplicadas");
     let t0 = r.a.doc.anim_tracks()[0];
     assert_eq!(r.a.doc.layers[t0].spans_in(1, 24).iter().map(|s| (s.start, s.end)).collect::<Vec<_>>(), vec![(6, 8)]);
+}
+
+#[test]
+fn timeline_context_menu_is_wide_two_column_not_narrow_tower() {
+    let mut r = Rig::new(1);
+    r.cels(0, &[(1, 3)]);
+    let idx = r.a.doc.anim_tracks()[0];
+    let mut main_rect = egui::Rect::NOTHING;
+    let mut empty_rect = egui::Rect::NOTHING;
+    let mut tl = std::mem::take(&mut r.a.ui.timeline);
+    let _ = r.ctx.run(
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0))),
+            ..Default::default()
+        },
+        |ctx| {
+            let a1 = egui::Area::new(egui::Id::new("test_tl_menu")).fixed_pos(pos2(20.0, 20.0)).show(ctx, |ui| {
+                r.a.timeline_menu(ui, &mut tl, idx, 1);
+            });
+            main_rect = a1.response.rect;
+            let a2 = egui::Area::new(egui::Id::new("test_empty_tl_menu")).fixed_pos(pos2(20.0, 420.0)).show(ctx, |ui| {
+                r.a.empty_timeline_menu(ui, &mut tl, 1);
+            });
+            empty_rect = a2.response.rect;
+        },
+    );
+    r.a.ui.timeline = tl;
+    assert!(
+        main_rect.width() >= 500.0 && main_rect.width() <= 640.0 && main_rect.width() > main_rect.height(),
+        "expected wide bounded two-column timeline menu, got {main_rect:?}"
+    );
+    assert!(empty_rect.width() >= 280.0, "expected wide empty timeline menu, got {empty_rect:?}");
 }

@@ -678,3 +678,55 @@ fn paste_raster_onto_vector_track_rejected_while_vector_onto_raster_rasterizes()
     let c5 = d.layers[r_idx].cel_at(5).unwrap();
     assert!(d.layers[r_idx].cel(c5).unwrap().vector().is_none());
 }
+
+#[test]
+fn cross_file_paste_renames_colliding_numeric_cels_and_preserves_drawings() {
+    let mut src = Document::new(64, 64);
+    let st = src.active;
+    for (f, px) in [(1, ink(10)), (2, ink(20)), (3, ink(30))] {
+        src.frame = f;
+        src.anim_new_cel(f).unwrap();
+        dab(&mut src, f as u32, 4, px);
+    }
+    assert_eq!(
+        src.layers[st].cel_list().into_iter().map(|(_, n, _)| n).collect::<Vec<_>>(),
+        vec!["1", "2", "3"]
+    );
+    let clip = src.build_frame_clip(&sel(&src, st, 1, 4)).unwrap();
+
+    // Destino con pista animada cuyos cels ya usan los nombres "1", "2", "3" con otros dibujos.
+    let mut dst_existing = Document::new(64, 64);
+    let dt = dst_existing.active;
+    for (f, px) in [(1, ink(101)), (2, ink(102)), (3, ink(103))] {
+        dst_existing.frame = f;
+        dst_existing.anim_new_cel(f).unwrap();
+        dab(&mut dst_existing, f as u32, 4, px);
+    }
+    let opts = PasteFrameOptions { create_missing_tracks: true, insert: false, force_unique: false };
+    dst_existing.anim_paste_clip(&clip, 10, opts).unwrap().unwrap();
+
+    let l = &dst_existing.layers[dt];
+    for (f, orig_px, src_f, src_px) in [(1, ink(101), 10, ink(10)), (2, ink(102), 11, ink(20)), (3, ink(103), 12, ink(30))] {
+        let orig_id = l.cel_at(f).unwrap();
+        assert_eq!(l.cel(orig_id).unwrap().name, f.to_string());
+        assert_eq!(l.surface_cow(f).unwrap().pixel(f as u32, 4), orig_px);
+        let pasted_id = l.cel_at(src_f).unwrap();
+        assert_eq!(l.cel(pasted_id).unwrap().name, (f + 3).to_string());
+        assert_eq!(l.surface_cow(src_f).unwrap().pixel(f as u32, 4), src_px);
+    }
+
+    // Destino sin ninguna pista animada: se crea automáticamente al pegar con los dibujos intactos.
+    let mut dst_no_anim = Document::new(64, 64);
+    dst_no_anim.layers[1].animated = false;
+    assert!(dst_no_anim.anim_tracks().is_empty());
+    dst_no_anim.anim_paste_clip(&clip, 5, opts).unwrap().unwrap();
+    assert_eq!(dst_no_anim.anim_tracks().len(), 1);
+    let nt = dst_no_anim.anim_tracks()[0];
+    let nl = &dst_no_anim.layers[nt];
+    for (f, px) in [(1, ink(10)), (2, ink(20)), (3, ink(30))] {
+        let pf = f + 4;
+        let cid = nl.cel_at(pf).unwrap();
+        assert_eq!(nl.cel(cid).unwrap().name, f.to_string());
+        assert_eq!(nl.surface_cow(pf).unwrap().pixel(f as u32, 4), px);
+    }
+}

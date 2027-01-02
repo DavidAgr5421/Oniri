@@ -796,6 +796,8 @@ impl OniriApp {
                 }
 
                 resp.context_menu(|ui| {
+                    ui.set_min_width(230.0);
+                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
                     let paper = l.paper.is_some();
                     if ui.button("Nueva carpeta").clicked() {
                         acts.push(Act::Select(i));
@@ -1035,6 +1037,8 @@ impl OniriApp {
                             acts.push(Act::Select(i));
                         }
                         cresp.context_menu(|ui| {
+                            ui.set_min_width(230.0);
+                            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
                             if ui.button("Asignar al frame actual").clicked() {
                                 acts.push(Act::CelExpose(i, cid));
                                 ui.close_menu();
